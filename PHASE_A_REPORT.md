@@ -132,3 +132,72 @@ contract shape, `POST /mcp tools/list` → the 9 calorie tools.
 5. Tyler's real user-1 token issued at deploy time (seed script pattern),
    then Pip re-runs the 32-point acceptance checklist + isolation tests
    against the live endpoint before anything switches over.
+
+## Addendum — scope update (open source, CI/CD, wrangler route)
+
+Added after the initial Phase A commit, per Tyler via Pip:
+
+- **Open source / open spec.** MIT `LICENSE` added. Public docs in
+  `docs/`: `architecture.md` (modular monolith, token-minimal design),
+  `contracts.md` (the full core + calories MCP/REST contracts, adapted
+  from the v1 contracts with the Toolbox tenancy changes marked),
+  `tenancy-and-auth.md` (tenancy rules, enablement, bearer tokens now,
+  OAuth slot-in design). README rewritten as a public-facing document.
+  The repo was audited for public release while doing this: no secrets,
+  no credentials, no personal data; the only person-specific value is
+  the documented local seed user (user 1 in `src/local/seed.js`), and
+  dev tokens are generated at seed time, never hardcoded.
+- **GitHub Actions.** `.github/workflows/ci.yml` runs on push/PR:
+  `npm ci`, a `node --check` syntax pass over all sources (no
+  typechecker is configured — plain ESM, no build step — so there is no
+  typecheck step to run), and the full test suite. A `package-lock.json`
+  was generated so `npm ci` works. `.github/workflows/deploy.yml` runs
+  on `workflow_dispatch` and push to `main`: tests first, then D1
+  migrations via the official `cloudflare/wrangler-action@v3`
+  (`d1 migrations apply toolbox --remote`), then `wrangler deploy`.
+  It reads `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` from
+  GitHub secrets (repo or org level; both names documented in the
+  README). The workflows have NOT been run — there is no GitHub remote
+  yet — and no deploy was attempted.
+- **Wrangler config.** `wrangler.toml` now carries the route
+  `toolbox.txe.app` (custom domain) plus the D1 binding; the
+  `database_id` remains a clearly marked placeholder pending
+  `wrangler d1 create toolbox`. No Cloudflare resources were created.
+
+## Note — original calorie source located
+
+The original calorie service source has since been located at
+**github.com/plarea/calorie** (Pip will arrange a separate audit of it).
+This Phase A implementation is a spec-driven port from the contracts and
+stands on its own tests; I did not read or copy the original code.
+Places where access to the original would plausibly change this
+implementation, flagged for Pip's audit to check:
+
+1. **Upstream provider parsing** (`src/tools/calories/providers.js`) —
+   written from the documented USDA / Open Food Facts API shapes and
+   never live-tested. The original's field mapping, and in particular
+   its fixed `search_food` behaviour of returning the label serving
+   instead of per-100g values, is the most likely place my mapping
+   differs (my OFF provider prefers the declared serving and falls back
+   to per-100g labelled "100g", which may not match the original's
+   exact normalisation).
+2. **MCP transport details** — the original was integrated with a live
+   MCP connector; my minimal JSON-RPC-over-POST implementation
+   (initialize / tools/list / tools/call) may differ from whatever
+   transport/session handling the original used, and the connector
+   config that worked against the original is the reference for what
+   clients actually need.
+3. **Production auth mechanism** — the original runs behind whatever
+   auth its deployment uses (the v1 spec mentioned Cloudflare Access or
+   a service token). My per-user bearer-token design is a Phase A
+   local/dev choice; the audit may show the original's deployed auth is
+   worth mirroring for the toolbox.txe.app cutover.
+4. **Schema details** — column types, index choices, and the original's
+   idempotency storage (if any) were inferred from the contracts; if a
+   data migration from the live calorie D1 is ever wanted, the
+   original's real schema decides the migration mapping, not mine.
+5. **Settings/targets already live** — the live service holds Tyler's
+   real targets (set after v1 shipped). My port starts all targets
+   null per contract; a cutover would need those values carried over
+   from the original's data, which only the original source/data can
+   confirm.

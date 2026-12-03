@@ -2,13 +2,20 @@ name = "toolbox"
 main = "src/index.js"
 compatibility_date = "2025-11-01"
 
+# Public route for the suite. The existing calorie service keeps its own
+# domain; Toolbox deploys in parallel and does not touch it.
+routes = [
+  { pattern = "toolbox.txe.app", custom_domain = true }
+]
+
 # One D1 database for the whole suite. Tables are prefixed per tool module
-# (core_, cal_, task_, exp_, maint_). Create with:
+# (core_, cal_, task_, exp_, maint_). One-time setup:
 #   wrangler d1 create toolbox
-# then paste the returned database_id below and run:
-#   wrangler d1 migrations apply toolbox --remote
+# then replace the placeholder below with the returned database_id.
+# Migrations live in migrations/ and are applied by the deploy workflow
+# (or manually: wrangler d1 migrations apply toolbox --remote).
 [[d1_databases]]
 binding = "DB"
 database_name = "toolbox"
-database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID"
+database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID" # <-- replace after `wrangler d1 create toolbox`
 migrations_dir = "migrations"
