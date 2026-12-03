@@ -130,11 +130,12 @@ npm run setup:infra       # creates D1, writes database_id into wrangler.toml,
 The script (`scripts/setup-infra.sh`) is idempotent — safe to re-run
 any time — and supports `--dry-run` and `--no-deploy`. The same
 bootstrap is available in GitHub Actions as the manual-dispatch
-**Setup infrastructure** workflow. After a first run that creates the
-database, commit the updated `wrangler.toml`: the Deploy workflow reads
-the `database_id` from the committed file, and until then it is a
-clearly marked placeholder. Full details:
-[`docs/infrastructure.md`](docs/infrastructure.md).
+**Setup infrastructure** workflow. The `database_id` in the committed
+`wrangler.toml` stays a clearly marked placeholder on purpose: the real
+id is a random UUID assigned at creation, and both the setup script and
+the Deploy workflow resolve it by database name at run time
+(`wrangler d1 list --json` always returns `uuid` + `name`). Full
+details: [`docs/infrastructure.md`](docs/infrastructure.md).
 
 ## License
 
