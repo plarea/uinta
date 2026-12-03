@@ -66,16 +66,17 @@ npm run setup:infra -- --dry-run
 npm run setup:infra -- --no-deploy
 ```
 
-### After the first successful run: commit `wrangler.toml`
+### The `database_id` in `wrangler.toml` stays a placeholder
 
-The script writes the real `database_id` into `wrangler.toml`, and the
-ongoing Deploy workflow reads the id from the committed file. So after a
-first run that created the database, **commit the `wrangler.toml`
-change**. If you bootstrapped via GitHub Actions, the updated file only
-exists inside that run — copy the database_id from the run log into
-`wrangler.toml` and commit it (or just run the script locally, where the
-updated file is already in your working tree). Until that commit lands,
-the Deploy workflow will keep failing on the placeholder id.
+A D1 `database_id` is a random UUID Cloudflare assigns at creation time;
+it cannot be chosen or derived from the database name. Nothing needs it
+committed, though: `wrangler d1 list --json` always returns each
+database's `uuid` alongside its `name`, so every consumer resolves the
+id by name at run time. The setup script does this locally (and updates
+your working-tree `wrangler.toml` as a convenience), and the Deploy
+workflow patches its own runner copy the same way before migrating and
+deploying. The committed placeholder is therefore permanent and
+harmless.
 
 ## Re-running safely
 
