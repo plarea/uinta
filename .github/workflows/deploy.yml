@@ -4,12 +4,15 @@ name: Deploy
 # organization) secrets:
 #   CLOUDFLARE_API_TOKEN   - token with Workers + D1 edit permissions
 #   CLOUDFLARE_ACCOUNT_ID  - the Cloudflare account that owns the Worker/D1
-# See README "CI/CD" for details. Also requires the D1 database to exist
-# and its real database_id to be set in wrangler.toml. One-time bootstrap
-# (creates the database, fills in the id, migrates, deploys, verifies):
+# See README "CI/CD" for details. Also requires the D1 database to exist.
+# One-time bootstrap (creates the database, migrates, deploys, verifies):
 # run the manual "Setup infrastructure" workflow, or locally
 # `npm run setup:infra` — see docs/infrastructure.md. This Deploy
 # workflow is the ongoing path once that bootstrap has been done.
+# The committed wrangler.toml intentionally keeps a placeholder
+# database_id: the real id is a random UUID Cloudflare assigns at
+# creation, so the "Resolve D1 database_id" step below looks it up by
+# database NAME at run time and patches only the runner's copy.
 
 on:
   workflow_dispatch:
@@ -35,6 +38,19 @@ jobs:
 
       - name: Run tests before deploying
         run: npm test
+
+      # `wrangler d1 list --json` always returns each database's uuid
+      # alongside its name, so look the id up by name and patch only this
+      # runner's copy of wrangler.toml. Fails loudly if the database does
+      # not exist yet (run the Setup workflow first).
+      - name: Resolve D1 database_id by name
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          DB_ID=$(npx --yes wrangler d1 list --json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const db=JSON.parse(s).find(x=>x.name==='toolbox');if(!db){console.error('D1 database toolbox not found. Run the Setup workflow first.');process.exit(1)}console.log(db.uuid||db.id)})")
+          sed -i -E "s/^database_id = \".*\"/database_id = \"$DB_ID\"/" wrangler.toml
+          grep '^database_id' wrangler.toml
 
       # Apply D1 migrations BEFORE the new Worker code goes live, so the
       # code never runs against an older schema.
