@@ -1,0 +1,14 @@
+name = "toolbox"
+main = "src/index.js"
+compatibility_date = "2025-11-01"
+
+# One D1 database for the whole suite. Tables are prefixed per tool module
+# (core_, cal_, task_, exp_, maint_). Create with:
+#   wrangler d1 create toolbox
+# then paste the returned database_id below and run:
+#   wrangler d1 migrations apply toolbox --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "toolbox"
+database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID"
+migrations_dir = "migrations"

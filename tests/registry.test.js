@@ -1,0 +1,62 @@
+// Registry / enablement / auth: only enabled tools are exposed, and every
+// route requires auth.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { setup, RITZ } from "./helpers.js";
+
+test("disabled tools are not exposed: user with nothing enabled gets an empty MCP tool list", async () => {
+  const { client, tokens } = await setup();
+  const toolsC = await client.mcpList(tokens.c);
+  assert.deepEqual(toolsC, []);
+  const toolsA = await client.mcpList(tokens.a);
+  assert.ok(toolsA.length > 0, "enabled user sees tools");
+  assert.ok(toolsA.every((t) => typeof t.name === "string"));
+});
+
+test("disabled tools cannot be called: tools/call for a disabled module errors", async () => {
+  const { client, tokens } = await setup();
+  const r = await client.mcp(tokens.c, "tools/call", { name: "log_entry", arguments: RITZ });
+  assert.ok(r.json.error, "JSON-RPC error returned");
+  assert.match(r.json.error.message, /not enabled/);
+});
+
+test("disabled module REST routes are blocked (404 tool_not_enabled)", async () => {
+  const { client, tokens } = await setup();
+  const r = await client.req("GET", "/api/v1/today?date=2026-11-29", { token: tokens.c });
+  assert.equal(r.status, 404);
+  assert.equal(r.json.error.code, "tool_not_enabled");
+});
+
+test("stub modules expose no tools even when listed in /api/v1/tools", async () => {
+  const { client, tokens } = await setup();
+  const r = await client.req("GET", "/api/v1/tools", { token: tokens.a });
+  assert.equal(r.status, 200);
+  const byKey = Object.fromEntries(r.json.tools.map((t) => [t.key, t]));
+  assert.equal(byKey.calories.enabled, true);
+  assert.equal(byKey.calories.implemented, true);
+  for (const key of ["tasks", "expenses", "maintenance"]) {
+    assert.equal(byKey[key].implemented, false);
+    assert.equal(byKey[key].enabled, false);
+  }
+  const names = (await client.mcpList(tokens.a)).map((t) => t.name);
+  assert.ok(!names.some((n) => /task|expense|maint/.test(n)), "no stub tools in MCP list");
+});
+
+test("auth on everything: no token or bad token is 401 with the standard error shape", async () => {
+  const { client, tokens } = await setup();
+  for (const [method, path] of [
+    ["GET", "/api/v1/today"],
+    ["GET", "/api/v1/settings"],
+    ["GET", "/api/v1/tools"],
+    ["POST", "/api/v1/entries"],
+    ["POST", "/mcp"],
+  ]) {
+    const noTok = await client.req(method, path, { body: method === "POST" ? {} : undefined });
+    assert.equal(noTok.status, 401, `${method} ${path} without token`);
+    assert.equal(noTok.json.error.code, "unauthorized");
+    const badTok = await client.req(method, path, { token: "tb_bogus", body: method === "POST" ? {} : undefined });
+    assert.equal(badTok.status, 401, `${method} ${path} with bad token`);
+  }
+  assert.ok(tokens.a); // sanity: valid tokens were issued by setup
+});
