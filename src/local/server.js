@@ -1,0 +1,29 @@
+// Local dev server: serves the same app over node:http using the local
+// SQLite-backed D1 adapter. Run `npm run seed` first, then `npm run dev`.
+
+import { createServer } from "node:http";
+import { existsSync } from "node:fs";
+import { createLocalDb, applyMigrations } from "./d1-adapter.js";
+import { createApp } from "../index.js";
+
+const dbPath = process.env.TOOLBOX_DB ?? "./toolbox-dev.db";
+const fresh = !existsSync(dbPath);
+const db = createLocalDb(dbPath);
+if (fresh) await applyMigrations(db, new URL("../../migrations", import.meta.url).pathname);
+
+const app = createApp({ db, env: process.env });
+const port = Number(process.env.PORT ?? 8787);
+
+createServer(async (req, res) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const body = chunks.length ? Buffer.concat(chunks) : undefined;
+  const request = new Request(`http://localhost:${port}${req.url}`, {
+    method: req.method,
+    headers: req.headers,
+    body: ["GET", "HEAD"].includes(req.method) ? undefined : body,
+  });
+  const response = await app.handle(request);
+  res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
+  res.end(await response.text());
+}).listen(port, () => console.log(`toolbox dev server on http://localhost:${port} (db: ${dbPath})`));

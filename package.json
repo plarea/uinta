@@ -1,0 +1,1 @@
+{"description":"Toolbox: agent-first MCP tool suite (modular monolith, one Worker, one MCP endpoint)","engines":{"node":">=22"},"name":"toolbox","private":true,"scripts":{"dev":"node src/local/server.js","seed":"node src/local/seed.js","test":"node --test tests/*.test.js"},"type":"module","version":"0.1.0"}

@@ -1,0 +1,224 @@
+# API Contracts — Core + Calories
+
+Toolbox exposes every operation twice with identical names, arguments,
+and return shapes: as REST endpoints and as MCP tools. This document is
+the public contract. (It supersedes the single-user calorie service v1
+contracts; the only changes are the Toolbox tenancy rules — see
+`tenancy-and-auth.md`. Request/response bodies are unchanged.)
+
+## Conventions
+
+- Base: `https://<domain>/api/v1` (REST), `POST https://<domain>/mcp` (MCP, JSON-RPC 2.0).
+- Auth: every request requires `Authorization: Bearer <token>`. The
+  token identifies the user; there is no `user_id` in any body.
+  Unauthenticated requests return 401.
+- Timezone: `America/Denver` for all day boundaries.
+- Dates: `date` is `YYYY-MM-DD` (local). Timestamps are RFC 3339 UTC.
+- Numbers: kcal is an integer >= 0. Macros are numbers >= 0 in grams,
+  max 1 decimal place. Weight is a number > 0 in lb, max 1 decimal
+  place. Quantities are numbers > 0.
+- IDs: server-generated opaque strings (UUIDs). Clients never invent IDs
+  except `idempotency_key`.
+- Idempotency: `log_entry` and `log_weight` accept a client-generated
+  `idempotency_key` (unique per logical operation, per user). Replaying
+  the same key with the same payload returns the original result with
+  HTTP 200 and `idempotent_replay: true` and creates no duplicate.
+  Same key + different payload returns 409 `idempotency_conflict`.
+- Errors: all errors use this shape with an appropriate HTTP status
+  (400 validation, 401 unauthenticated, 404 not found, 409 idempotency
+  conflict, 502 upstream failure where specified):
+  ```json
+  { "error": { "code": "validation_error", "message": "kcal must be >= 0" } }
+  ```
+  `code` is a stable snake_case string; `message` is human-readable and
+  not parsed by clients. Over MCP, handler errors surface as a tool
+  result with `isError: true` and the same object as its content.
+- Soft delete: deletes are soft. Deleted entries never appear in totals,
+  lists, or `undo_last` eligibility.
+- Enablement: a module's routes and tools exist only for users who have
+  that module enabled. Disabled module routes return 404
+  `tool_not_enabled`; its tools are absent from MCP `tools/list`.
+
+## Core operations
+
+### GET /api/v1/tools
+
+Lists all modules with the caller's state:
+
+```json
+{ "tools": [
+  { "key": "calories", "name": "Calories", "implemented": true, "enabled": true },
+  { "key": "tasks", "name": "Tasks", "implemented": false, "enabled": false }
+] }
+```
+
+### MCP endpoint
+
+`POST /mcp` speaks JSON-RPC 2.0: `initialize`, `tools/list`,
+`tools/call`, `ping`. `tools/list` returns only the caller's enabled
+modules' tools. Each MCP tool below has exactly the name, arguments, and
+return value of its REST counterpart; arguments are the request fields
+as a JSON object and returns are the response body as a JSON object.
+
+## Shared types
+
+```ts
+type Meal = "breakfast" | "lunch" | "dinner" | "snack";
+type Source = "usda" | "openfoodfacts" | "estimate" | "manual" | "cache";
+
+interface Nutrition {
+  kcal: number;        // integer, >= 0
+  protein_g: number;   // >= 0, 1dp
+  carbs_g: number;     // >= 0, 1dp
+  fat_g: number;       // >= 0, 1dp
+}
+
+interface Entry {
+  id: string;
+  date: string;              // YYYY-MM-DD, local
+  occurred_at: string;       // RFC 3339 UTC
+  meal: Meal;
+  description: string;       // non-empty
+  quantity: number;          // > 0, in units of serving_label
+  serving_label: string;     // e.g. "5 crackers (16g)"
+  nutrition: Nutrition;      // TOTALS for the quantity logged, not per-serving
+  source: Source;
+  upc: string | null;        // GTIN/UPC digits only
+  food_ref: string | null;   // foods_cache key or USDA fdcId, if resolved
+  note: string | null;
+  created_at: string;
+  deleted_at: string | null;
+}
+
+interface DayTotals {
+  date: string;
+  nutrition: Nutrition;      // sum over non-deleted entries for the date
+  entry_count: number;
+  target_kcal: number | null;
+  remaining_kcal: number | null;  // null if no target set; may be negative
+  target_protein_g: number | null;
+}
+
+interface FoodCandidate {
+  food_ref: string;
+  name: string;
+  brand: string | null;
+  upc: string | null;
+  serving_label: string;
+  nutrition_per_serving: Nutrition;
+  source: Exclude<Source, "estimate" | "manual">;
+}
+```
+
+## Calories operations
+
+### log_entry — `POST /api/v1/entries` · MCP `log_entry`
+
+Creates one entry. The caller has already resolved nutrition — this
+endpoint does NOT look foods up. Totals in the request are for the full
+quantity logged.
+
+Request:
+```json
+{
+  "idempotency_key": "uuid (optional)",
+  "date": "2026-11-29 (optional; default: Denver date of occurred_at)",
+  "occurred_at": "RFC 3339 (optional, default: now)",
+  "meal": "snack",
+  "description": "Ritz Original Crackers",
+  "quantity": 2,
+  "serving_label": "5 crackers (16g)",
+  "nutrition": { "kcal": 160, "protein_g": 2, "carbs_g": 20, "fat_g": 9 },
+  "source": "usda",
+  "upc": "044000031114 (optional)",
+  "food_ref": "string (optional)",
+  "note": "string (optional)"
+}
+```
+Response `201`: `{ "entry": Entry, "today": DayTotals, "idempotent_replay": false }`.
+Validation failures: 400.
+
+### get_today — `GET /api/v1/today` · MCP `get_today`
+
+Optional `?date=YYYY-MM-DD` overrides today.
+Response `200`: `{ "day": DayTotals, "entries": Entry[] }` — non-deleted,
+for that date, sorted by `occurred_at` ascending.
+
+### get_range — `GET /api/v1/range?from=&to=` · MCP `get_range`
+
+Inclusive on both ends; `from <= to`, max span 366 days, else 400.
+Response `200`: `{ "days": DayTotals[], "entries": Entry[] }`. Every
+calendar day in the range appears in `days`, including zero-entry days.
+
+### search_food — `GET /api/v1/foods/search?q=|upc=&limit=` · MCP `search_food`
+
+Exactly one of `q` or `upc` is required, else 400. `limit` optional,
+default 5, max 10. Lookup order (mandatory): 1) `foods_cache` by UPC or
+normalized name, 2) USDA FoodData Central, 3) Open Food Facts (fallback,
+and primary for UPC misses in USDA). Successful upstream results are
+written to `foods_cache` before responding. This operation NEVER creates
+an entry.
+
+Response `200`: `{ "candidates": FoodCandidate[], "cached": boolean }`.
+No matches is NOT an error (`200`, `candidates: []`). If all upstreams
+are unreachable AND the cache misses: `502 upstream_unavailable`.
+
+### log_weight — `POST /api/v1/weights` · MCP `log_weight`
+
+Upserts one weight per local date; logging again for the same date
+replaces it. Request: `{ "idempotency_key": "uuid (optional)",
+"date": "YYYY-MM-DD (optional, default today)", "weight_lb": 185.4 }`.
+
+Response `201` (`200` when an existing date was replaced):
+```json
+{ "weight": { "date": "2026-11-29", "weight_lb": 185.4 }, "trend_7d_avg_lb": 186.1 }
+```
+`trend_7d_avg_lb` is the mean of logged weights in the 7 days ending on
+`date` inclusive, 1dp.
+
+Also: `GET /api/v1/weights?from=&to=` returns
+`{ "weights": [{ "date": "...", "weight_lb": 0 }] }` sorted ascending,
+same range validation as `get_range`.
+
+### undo_last — `POST /api/v1/entries/undo-last` · MCP `undo_last`
+
+No body. Soft-deletes the caller's most recent non-deleted entry (by
+`created_at`, across all dates). Response `200`:
+`{ "undone": Entry, "today": DayTotals }` where `today` is the totals
+for the undone entry's date after the delete. Nothing to undo: `404`
+`nothing_to_undo`.
+
+### delete_entry — `DELETE /api/v1/entries/{id}` · MCP `delete_entry { entry_id }`
+
+Soft-deletes that entry. Response `200`: `{ "deleted": Entry }`.
+Unknown, already-deleted, or **another user's** id: `404 entry_not_found`.
+
+### get_settings / update_target — `GET|PATCH /api/v1/settings` · MCP same names
+
+`GET` response `200`:
+```json
+{ "settings": { "target_kcal": null, "target_protein_g": null, "goal": null, "timezone": "America/Denver" } }
+```
+`goal` is `"lose" | "maintain" | "gain" | null`. All target fields start
+`null`; the server NEVER invents a target.
+
+`PATCH` takes a partial object; only provided fields change, and any
+field may be set to `null` to clear it. Response `200` with the full
+updated settings. Validation: target_kcal integer > 0 if non-null;
+target_protein_g >= 0 if non-null; goal in enum if non-null. Else 400.
+
+## Invariants
+
+1. DayTotals always equals the sum of that date's non-deleted entries.
+   No stored/cached totals that can drift.
+2. `search_food` never writes an entry; `log_entry` never calls an
+   upstream nutrition source.
+3. Every upstream nutrition result is cached before it is returned,
+   keyed by UPC when present, else normalized name + brand.
+4. Entry nutrition is stored as logged totals for the quantity — clients
+   never re-derive it from per-serving values.
+5. No target, goal, or weight is ever defaulted, guessed, or backfilled.
+6. All day-boundary logic uses America/Denver regardless of server
+   timezone.
+7. Every query is scoped to the authenticated user; other users' data
+   is indistinguishable from nonexistent data.
