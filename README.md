@@ -33,6 +33,8 @@ after release. The spec is public too — see [`docs/`](docs/).
   for core + calories, including invariants.
 - [`docs/tenancy-and-auth.md`](docs/tenancy-and-auth.md) — tenancy rules,
   tool enablement, bearer tokens now, and where OAuth slots in later.
+- [`docs/infrastructure.md`](docs/infrastructure.md) — the Cloudflare
+  resources, how to bootstrap them, and how to re-run setup safely.
 
 ## Run locally (no dependencies, Node >= 22)
 
@@ -87,8 +89,9 @@ src/tools/{tasks,expenses,maintenance}/   stubs
 src/local/              node:sqlite D1 adapter, dev server, seed script
 migrations/             D1 migrations (core_, cal_ prefixed tables)
 tests/                  node:test suites
-docs/                   architecture, contracts, tenancy/auth design
-.github/workflows/      CI (tests on PR/push) + Deploy (Cloudflare)
+docs/                   architecture, contracts, tenancy/auth, infrastructure
+scripts/setup-infra.sh  idempotent infrastructure bootstrap (D1, migrations, deploy, verify)
+.github/workflows/      CI (tests on PR/push) + Deploy + Setup (manual bootstrap)
 wrangler.toml           Worker route (toolbox.txe.app) + D1 binding
 ```
 
@@ -101,6 +104,9 @@ wrangler.toml           Worker route (toolbox.txe.app) + D1 binding
   manual dispatch — runs the tests, applies D1 migrations
   (`wrangler d1 migrations apply toolbox --remote`), then deploys the
   Worker, using the official `cloudflare/wrangler-action`.
+- **Setup infrastructure** (`.github/workflows/setup.yml`): manual
+  dispatch only — runs the same idempotent bootstrap as
+  `npm run setup:infra` (below) in CI.
 
 ### Required GitHub secrets
 
@@ -116,11 +122,19 @@ are needed; `USDA_API_KEY`, if used, is a Worker secret set with
 ### One-time Cloudflare setup (before the first deploy)
 
 ```sh
-wrangler d1 create toolbox        # then paste the database_id into wrangler.toml
+wrangler login            # or export CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID
+npm run setup:infra       # creates D1, writes database_id into wrangler.toml,
+                          # applies migrations, deploys, health-checks
 ```
 
-The `database_id` in `wrangler.toml` is a clearly marked placeholder
-until this is done. Nothing in CI/CD creates Cloudflare resources.
+The script (`scripts/setup-infra.sh`) is idempotent — safe to re-run
+any time — and supports `--dry-run` and `--no-deploy`. The same
+bootstrap is available in GitHub Actions as the manual-dispatch
+**Setup infrastructure** workflow. After a first run that creates the
+database, commit the updated `wrangler.toml`: the Deploy workflow reads
+the `database_id` from the committed file, and until then it is a
+clearly marked placeholder. Full details:
+[`docs/infrastructure.md`](docs/infrastructure.md).
 
 ## License
 

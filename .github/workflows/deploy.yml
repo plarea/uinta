@@ -5,8 +5,11 @@ name: Deploy
 #   CLOUDFLARE_API_TOKEN   - token with Workers + D1 edit permissions
 #   CLOUDFLARE_ACCOUNT_ID  - the Cloudflare account that owns the Worker/D1
 # See README "CI/CD" for details. Also requires the D1 database to exist
-# and its real database_id to be set in wrangler.toml
-# (one-time: `wrangler d1 create toolbox`).
+# and its real database_id to be set in wrangler.toml. One-time bootstrap
+# (creates the database, fills in the id, migrates, deploys, verifies):
+# run the manual "Setup infrastructure" workflow, or locally
+# `npm run setup:infra` — see docs/infrastructure.md. This Deploy
+# workflow is the ongoing path once that bootstrap has been done.
 
 on:
   workflow_dispatch:
