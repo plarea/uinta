@@ -4,8 +4,10 @@
 //   MCP:  POST /mcp          (JSON-RPC 2.0: initialize, tools/list, tools/call)
 //   Core: GET /api/v1/tools  (module list + this user's enablement state)
 //
-// Everything requires auth (core/auth.js). Only a user's ENABLED modules
-// expose routes or MCP tools to that user.
+// Everything requires auth (core/auth.js), with one exception: GET /health
+// is public so the infra setup script (and any uptime monitor) can verify
+// the deployed Worker is responding. It returns no user data. Only a
+// user's ENABLED modules expose routes or MCP tools to that user.
 
 import { authenticate } from "./core/auth.js";
 import { errorResponse, jsonResponse, HttpError, notFound } from "./core/errors.js";
@@ -20,8 +22,12 @@ export const registry = new Registry([caloriesModule, tasksModule, expensesModul
 
 export function createApp({ db, foodProviders = null, env = {} }) {
   async function handle(request) {
+    const url = new URL(request.url);
+    // Health check: the only unauthenticated route (see header comment).
+    if (url.pathname === "/health" && request.method === "GET") {
+      return jsonResponse(200, { ok: true, service: "toolbox", version: "0.1.0" });
+    }
     try {
-      const url = new URL(request.url);
       const user = await authenticate(db, request);
       const ctx = {
         db,
