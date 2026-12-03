@@ -1,0 +1,127 @@
+# Toolbox
+
+Agent-first MCP tool suite for personal-life admin: one Cloudflare Worker,
+one MCP endpoint, small tools as modules. The suite is the persistent
+layer — switch assistants (Claude, ChatGPT, any MCP client), reconnect,
+and pick up where you left off.
+
+Design constraints: easy for agents to use, **minimal token use**. Only a
+user's **enabled** modules expose MCP tools or REST routes to that user,
+so the tool list stays small as the suite grows.
+
+Source-available under the [Functional Source License 1.1](LICENSE)
+(FSL-1.1-ALv2): free to use, modify, and self-host for any purpose except
+a competing commercial use; each version converts to Apache 2.0 two years
+after release. The spec is public too — see [`docs/`](docs/).
+
+## Status (Phase A)
+
+- **Core**: multi-tenancy (`user_id` on every user-data table), per-user
+  bearer-token auth, tool registry with per-user enablement.
+- **Calories**: implemented to the public contracts in
+  [`docs/contracts.md`](docs/contracts.md) — `log_entry`, `get_today`,
+  `get_range`, `search_food`, `log_weight`, `undo_last`, `delete_entry`,
+  `get_settings`, `update_target` — over REST (`/api/v1/...`) and MCP
+  (`POST /mcp`) with identical names, arguments, and return shapes.
+- **Tasks / Expenses / Maintenance**: registered stubs only, no tools yet.
+
+## Docs
+
+- [`docs/architecture.md`](docs/architecture.md) — modular monolith,
+  token-minimal design, request flow, storage, deployment shape.
+- [`docs/contracts.md`](docs/contracts.md) — the full MCP/REST contracts
+  for core + calories, including invariants.
+- [`docs/tenancy-and-auth.md`](docs/tenancy-and-auth.md) — tenancy rules,
+  tool enablement, bearer tokens now, and where OAuth slots in later.
+
+## Run locally (no dependencies, Node >= 22)
+
+```sh
+npm test          # 28 tests: contracts, tenant isolation, registry/auth
+npm run seed      # creates ./toolbox-dev.db, prints local dev tokens
+npm run dev       # http://localhost:8787 (PORT / TOOLBOX_DB overridable)
+```
+
+Example:
+
+```sh
+curl -H "Authorization: Bearer <seed token>" \
+  -H 'content-type: application/json' \
+  -d '{"meal":"snack","description":"Ritz Original Crackers","quantity":2,
+       "serving_label":"5 crackers (16g)",
+       "nutrition":{"kcal":160,"protein_g":2,"carbs_g":20,"fat_g":9},
+       "source":"usda"}' \
+  http://localhost:8787/api/v1/entries
+```
+
+Local storage is SQLite via `node:sqlite` behind a D1-shaped adapter
+(`src/local/d1-adapter.js`); in production the same code runs against a
+real D1 binding with zero changes. The seed script creates a demo user 1
+with the calories module enabled, plus a second user with nothing
+enabled, so tenant isolation is easy to try by hand.
+
+## Auth
+
+Every request requires `Authorization: Bearer <token>`. Tokens are
+per-user; only SHA-256 hashes are stored (`core_api_tokens`). Phase A
+tokens are for local/dev, issued out-of-band. For remote MCP, an OAuth
+2.1 flow will mint tokens into the same table — the auth middleware
+already just resolves token → user, so nothing downstream changes. See
+[`docs/tenancy-and-auth.md`](docs/tenancy-and-auth.md).
+
+## Env
+
+- `USDA_API_KEY` (optional): enables USDA FoodData Central in
+  `search_food`. Without it, search falls back to the foods cache + Open
+  Food Facts (no key needed). Search results are cached in
+  `cal_foods_cache` before being returned; `log_entry` never calls an
+  upstream source.
+
+## Layout
+
+```
+src/index.js            Worker entry: REST routing + MCP endpoint
+src/core/               auth, registry, db helpers, time (America/Denver), errors
+src/tools/calories/     calories module (+ upstream providers)
+src/tools/{tasks,expenses,maintenance}/   stubs
+src/local/              node:sqlite D1 adapter, dev server, seed script
+migrations/             D1 migrations (core_, cal_ prefixed tables)
+tests/                  node:test suites
+docs/                   architecture, contracts, tenancy/auth design
+.github/workflows/      CI (tests on PR/push) + Deploy (Cloudflare)
+wrangler.toml           Worker route (toolbox.txe.app) + D1 binding
+```
+
+## CI/CD
+
+- **CI** (`.github/workflows/ci.yml`): on every push and pull request —
+  install, syntax check (no typechecker is configured; the codebase is
+  plain ESM JavaScript with no build step), and the full test suite.
+- **Deploy** (`.github/workflows/deploy.yml`): on push to `main` or
+  manual dispatch — runs the tests, applies D1 migrations
+  (`wrangler d1 migrations apply toolbox --remote`), then deploys the
+  Worker, using the official `cloudflare/wrangler-action`.
+
+### Required GitHub secrets
+
+| Secret | What it is |
+| --- | --- |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API token with Workers Scripts + D1 edit permissions for the account |
+| `CLOUDFLARE_ACCOUNT_ID` | The Cloudflare account ID that owns the Worker and D1 database |
+
+These can be set at repository or organization level. No other secrets
+are needed; `USDA_API_KEY`, if used, is a Worker secret set with
+`wrangler secret put USDA_API_KEY`, not a GitHub secret.
+
+### One-time Cloudflare setup (before the first deploy)
+
+```sh
+wrangler d1 create toolbox        # then paste the database_id into wrangler.toml
+```
+
+The `database_id` in `wrangler.toml` is a clearly marked placeholder
+until this is done. Nothing in CI/CD creates Cloudflare resources.
+
+## License
+
+FSL-1.1-ALv2 — see [LICENSE](LICENSE).

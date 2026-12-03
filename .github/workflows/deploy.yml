@@ -1,0 +1,51 @@
+name: Deploy
+
+# Deploys the Toolbox Worker to Cloudflare. Requires two repository (or
+# organization) secrets:
+#   CLOUDFLARE_API_TOKEN   - token with Workers + D1 edit permissions
+#   CLOUDFLARE_ACCOUNT_ID  - the Cloudflare account that owns the Worker/D1
+# See README "CI/CD" for details. Also requires the D1 database to exist
+# and its real database_id to be set in wrangler.toml
+# (one-time: `wrangler d1 create toolbox`).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Run tests before deploying
+        run: npm test
+
+      # Apply D1 migrations BEFORE the new Worker code goes live, so the
+      # code never runs against an older schema.
+      - name: Apply D1 migrations
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: d1 migrations apply toolbox --remote
+
+      - name: Deploy Worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # No command = `wrangler deploy` with wrangler.toml
+          # (route: toolbox.txe.app, D1 binding: DB).

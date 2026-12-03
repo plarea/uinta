@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # The project has no runtime dependencies; npm ci just verifies the
+      # lockfile is in sync.
+      - run: npm ci
+
+      # No typechecker is configured (plain ESM JavaScript, no build
+      # step), so CI syntax-checks every source file instead.
+      - name: Syntax check
+        run: |
+          for f in $(find src tests -name '*.js'); do node --check "$f"; done
+
+      - name: Run tests
+        run: npm test
