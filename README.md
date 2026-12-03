@@ -9,8 +9,10 @@ Design constraints: easy for agents to use, **minimal token use**. Only a
 user's **enabled** modules expose MCP tools or REST routes to that user,
 so the tool list stays small as the suite grows.
 
-Open source under the [MIT License](LICENSE). The spec is public too —
-see [`docs/`](docs/).
+Source-available under the [Functional Source License 1.1](LICENSE)
+(FSL-1.1-ALv2): free to use, modify, and self-host for any purpose except
+a competing commercial use; each version converts to Apache 2.0 two years
+after release. The spec is public too — see [`docs/`](docs/).
 
 ## Status (Phase A)
 
@@ -122,4 +124,4 @@ until this is done. Nothing in CI/CD creates Cloudflare resources.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+FSL-1.1-ALv2 — see [LICENSE](LICENSE).
