@@ -38,7 +38,7 @@ const BASE = "https://toolbox.txe.app";
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 const REDIRECT_URI = "https://client.example.com/callback";
 
-async function harness() {
+async function harness(envExtra = {}) {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
   const sent = [];
@@ -46,8 +46,9 @@ async function harness() {
     DB: db,
     OAUTH_KV: createMemoryKv(),
     EMAIL: { async send(message) { sent.push(message); } },
+    ...envExtra,
   };
-  const provider = createOAuthProvider();
+  const provider = createOAuthProvider(env);
   const ctx = { waitUntil() {}, passThroughOnException() {} };
   const call = (request) => provider.fetch(request, env, ctx);
   return { db, env, sent, provider, call };
@@ -60,8 +61,8 @@ async function makeUser(h, { email = "tyler@example.com", calories = true } = {}
   return { user, cookie: `tb_session=${token}` };
 }
 
-async function registerClient(h) {
-  const res = await h.call(new Request(`${BASE}/oauth/register`, {
+async function registerClient(h, origin = BASE) {
+  const res = await h.call(new Request(`${origin}/oauth/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -82,8 +83,8 @@ function pkce() {
   return { verifier, challenge };
 }
 
-function authorizeUrl(clientId, challenge, { scope = "toolbox offline_access", state = "state-123" } = {}) {
-  const url = new URL(`${BASE}/oauth/authorize`);
+function authorizeUrl(clientId, challenge, { scope = "toolbox offline_access", state = "state-123", origin = BASE } = {}) {
+  const url = new URL(`${origin}/oauth/authorize`);
   url.searchParams.set("response_type", "code");
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", REDIRECT_URI);
@@ -99,8 +100,8 @@ function cookieHeaderFrom(res) {
 }
 
 // GET the consent page; returns { res, html, handle, consentCookie }.
-async function getConsent(h, clientId, challenge, sessionCookie) {
-  const res = await h.call(new Request(authorizeUrl(clientId, challenge), {
+async function getConsent(h, clientId, challenge, sessionCookie, origin = BASE) {
+  const res = await h.call(new Request(authorizeUrl(clientId, challenge, { origin }), {
     headers: { cookie: sessionCookie },
   }));
   assert.equal(res.status, 200);
@@ -110,12 +111,12 @@ async function getConsent(h, clientId, challenge, sessionCookie) {
   return { res, html, handle, consentCookie: cookieHeaderFrom(res) };
 }
 
-async function postDecision(h, { handle, consentCookie, sessionCookie, decision, scopes = ["toolbox", "offline_access"] }) {
+async function postDecision(h, { handle, consentCookie, sessionCookie, decision, scopes = ["toolbox", "offline_access"], origin = BASE }) {
   const form = new URLSearchParams();
   form.set("handle", handle);
   form.set("decision", decision);
   for (const s of scopes) form.append("scope", s);
-  return h.call(new Request(`${BASE}/oauth/authorize`, {
+  return h.call(new Request(`${origin}/oauth/authorize`, {
     method: "POST",
     headers: {
       "content-type": "application/x-www-form-urlencoded",
@@ -125,7 +126,7 @@ async function postDecision(h, { handle, consentCookie, sessionCookie, decision,
   }));
 }
 
-async function exchangeCode(h, clientId, code, verifier) {
+async function exchangeCode(h, clientId, code, verifier, origin = BASE) {
   const form = new URLSearchParams({
     grant_type: "authorization_code",
     code,
@@ -133,7 +134,7 @@ async function exchangeCode(h, clientId, code, verifier) {
     client_id: clientId,
     code_verifier: verifier,
   });
-  const res = await h.call(new Request(`${BASE}/oauth/token`, {
+  const res = await h.call(new Request(`${origin}/oauth/token`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: form.toString(),
@@ -142,8 +143,8 @@ async function exchangeCode(h, clientId, code, verifier) {
   return res.json();
 }
 
-async function mcpWith(h, token, method = "tools/list", params = undefined) {
-  const res = await h.call(new Request(`${BASE}/mcp`, {
+async function mcpWith(h, token, method = "tools/list", params = undefined, origin = BASE) {
+  const res = await h.call(new Request(`${origin}/mcp`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) }),
@@ -340,4 +341,87 @@ test("tb_ bearer regression through the provider: /mcp and REST", async () => {
   await run(h.db, "UPDATE core_api_tokens SET revoked_at = ? WHERE user_id = ?", new Date().toISOString(), user.id);
   const dead = await mcpWith(h, tb);
   assert.equal(dead.res.status, 401);
+});
+
+// ---------------------------------------------------------------------------
+// Non-production origins (issue #23 staging regression). The deployed
+// staging Worker runs this same provider at
+// https://staging.toolbox.txe.app, where APP_BASE_URL names that
+// origin. The provider checks token audiences against the actual
+// request URL, so when the canonical resource was pinned to the
+// production origin, EVERY /mcp token check 401'd on staging
+// ("Token audience does not match resource server") while REST —
+// which never passes that check — kept working; the hosted smoke run
+// of Deploy 47430010112 failed exactly there. These tests pin the
+// per-deployment resource: each deployment is its own resource
+// server, and audiences stay bound to it.
+
+const STAGING = "https://staging.toolbox.txe.app";
+const INIT_PARAMS = {
+  protocolVersion: "2025-03-26",
+  capabilities: {},
+  clientInfo: { name: "test", version: "1" },
+};
+
+test("non-production origin: resource metadata names the deployment's own origin", async () => {
+  const h = await harness({ APP_BASE_URL: STAGING });
+  const res = await h.call(new Request(`${STAGING}/.well-known/oauth-protected-resource`));
+  assert.equal(res.status, 200);
+  const meta = await res.json();
+  assert.equal(meta.resource, STAGING);
+  assert.deepEqual(meta.authorization_servers, [STAGING]);
+});
+
+test("non-production origin: tb_ token initialize, tools/list, tools/call on /mcp", async () => {
+  const h = await harness({ APP_BASE_URL: STAGING });
+  const user = await createUser(h.db, { name: "Smoke", email: "smoke@toolbox.txe.app" });
+  await registry.setEnabled(h.db, user.id, "tasks", true);
+  const tb = await issueToken(h.db, user.id, "smoke");
+
+  const init = await mcpWith(h, tb, "initialize", INIT_PARAMS, STAGING);
+  assert.equal(init.res.status, 200, "initialize succeeds at the staging origin");
+  assert.ok(typeof init.json.result.instructions === "string" && init.json.result.instructions.length > 0,
+    "initialize carries instructions");
+
+  const list = await mcpWith(h, tb, "tools/list", undefined, STAGING);
+  assert.equal(list.res.status, 200);
+  const names = list.json.result.tools.map((t) => t.name);
+  assert.ok(names.includes("list_lists"), `tools/list includes list_lists (got ${names.length} tools)`);
+
+  const call = await mcpWith(h, tb, "tools/call", { name: "list_lists", arguments: {} }, STAGING);
+  assert.equal(call.res.status, 200, "tools/call list_lists succeeds");
+
+  // The same token presented at the production origin is rejected by
+  // this staging-configured provider: audiences stay bound.
+  const cross = await mcpWith(h, tb, "tools/list", undefined, BASE);
+  assert.equal(cross.res.status, 401, "staging token is not valid at the production origin");
+});
+
+test("non-production origin: full OAuth flow token works on /mcp", async () => {
+  const h = await harness({ APP_BASE_URL: STAGING });
+  const { cookie } = await makeUser(h);
+  const client = await registerClient(h, STAGING);
+  const { verifier, challenge } = pkce();
+
+  const { handle, consentCookie } = await getConsent(h, client.client_id, challenge, cookie, STAGING);
+  const decision = await postDecision(h, { handle, consentCookie, sessionCookie: cookie, decision: "approve", origin: STAGING });
+  assert.equal(decision.status, 302);
+  const back = new URL(decision.headers.get("location"));
+  assert.ok(back.searchParams.get("code"), "an authorization code came back");
+
+  const tokens = await exchangeCode(h, client.client_id, back.searchParams.get("code"), verifier, STAGING);
+  assert.ok(tokens.access_token);
+  const list = await mcpWith(h, tokens.access_token, "tools/list", undefined, STAGING);
+  assert.equal(list.res.status, 200, "provider-issued token works on /mcp at its own origin");
+  assert.ok(list.json.result.tools.length > 0);
+});
+
+test("audience stays bound: production-configured provider rejects tokens at another origin", async () => {
+  const h = await harness();
+  const user = await createUser(h.db, { name: "Legacy", email: "legacy2@example.com" });
+  await registry.setEnabled(h.db, user.id, "calories", true);
+  const tb = await issueToken(h.db, user.id, "test");
+  const res = await mcpWith(h, tb, "tools/list", undefined, STAGING);
+  assert.equal(res.res.status, 401,
+    "a valid tb_ token at a foreign origin is still rejected — the fix binds audiences per deployment, it does not loosen them");
 });
