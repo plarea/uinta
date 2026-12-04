@@ -1,5 +1,5 @@
 // Maintenance module: asset maintenance for homes, vehicles, and
-// equipment (uinta issue #13, MAINTENANCE_SPEC.md).
+// equipment (uinta issue #13).
 //
 // Agent-first reimplementation informed by Pineapple's domain model, NOT
 // a port: only Pineapple's due-date/interval semantics carry over

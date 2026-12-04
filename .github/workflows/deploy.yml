@@ -20,9 +20,9 @@ name: Deploy
 # job too, even when its direct needs succeeded. That bug once let a
 # run conclude green with staging deployed but the smoke gate and
 # the production promotion both skipped (run 47431840926; see
-# PIPELINE_FIX_REPORT.md). The final gate-check job is the belt to
-# that suspenders: it fails the run whenever deploy-staging
-# succeeded but smoke or deploy-production did not.
+# docs/history/PIPELINE_FIX_REPORT.md). The final gate-check job is
+# the belt to that suspenders: it fails the run whenever
+# deploy-staging succeeded but smoke or deploy-production did not.
 #
 # Terraform (infra/) owns RESOURCE CREATION: the D1 databases
 # `toolbox` and `toolbox-staging` and the KV namespaces `toolbox-oauth`
@@ -42,9 +42,9 @@ name: Deploy
 # owner, signups asserted open (scripts/staging-settings.sql — the
 # smoke suite creates its own account through the real magic-link
 # flow), and TEST_OUTBOX=1 so that flow is readable by the suite. It
-# is meant to sit behind Cloudflare Access (identity for humans, a
-# service token for CI); see STAGING_REPORT.md for the Access status
-# and the exact secrets that requires.
+# sits behind Cloudflare Access (identity for humans, a service token
+# for CI); the Access setup and the secrets it needs are documented in
+# docs/infrastructure.md.
 #
 # Required secrets (repository or organization level):
 #   CLOUDFLARE_API_TOKEN          - Workers + D1 + Workers KV edit
@@ -52,8 +52,7 @@ name: Deploy
 #   TF_STATE_R2_ACCESS_KEY_ID     - R2 key for the shared terraform-state
 #   TF_STATE_R2_SECRET_ACCESS_KEY   bucket (state backend only)
 #   CF_ACCESS_CLIENT_ID           - Access service token for staging
-#   CF_ACCESS_CLIENT_SECRET         (optional until Access is enabled;
-#                                    the smoke + health steps send the
+#   CF_ACCESS_CLIENT_SECRET         (the smoke + health steps send the
 #                                    headers only when both are set)
 # One-time bootstrap for the state bucket + R2 token: see
 # docs/infrastructure.md. Until those secrets exist, the infra job
