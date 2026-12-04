@@ -138,8 +138,8 @@ step("magic-link login via test outbox (real flow)", async () => {
   assert(verify.status === 200 && vjson?.ok === true && vjson?.email === SMOKE_EMAIL,
     `verify: got ${verify.status} ${JSON.stringify(vjson)}`);
   const cookies = typeof verify.headers.getSetCookie === "function" ? verify.headers.getSetCookie() : [];
-  const session = cookies.find((c) => c.startsWith("tb_session="));
-  assert(session, "verify set no tb_session cookie");
+  const session = cookies.find((c) => c.startsWith("__Host-tb_session=") || c.startsWith("tb_session="));
+  assert(session, "verify set no session cookie (__Host-tb_session)");
   sessionCookie = session.split(";")[0];
 
   const account = await request("GET", "/api/v1/account", { cookie: sessionCookie });
