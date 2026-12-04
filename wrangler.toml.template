@@ -33,6 +33,19 @@ migrations_dir = "migrations"
 binding = "OAUTH_KV"
 id = "${KV_NAMESPACE_ID}"
 
+# Workers Logs: Cloudflare-side request/execution logs as a second
+# observability sink alongside core_request_log (issue #20). Worker
+# config only — Terraform does not manage this.
+[observability]
+enabled = true
+
+# Daily Cron Trigger: the scheduled handler (src/worker.js) rolls the
+# previous Denver day into core_usage_daily and prunes
+# core_request_log rows older than 90 days. 12:00 UTC is after Denver
+# midnight in both MST (05:00) and MDT (06:00).
+[triggers]
+crons = ["0 12 * * *"]
+
 # Email Sending binding: magic-link sign-in mail is sent via env.EMAIL
 # (core/magic-links.js). Requires the one-time Email Sending domain
 # onboarding for txe.app in the Cloudflare dashboard (SPF/DKIM/DMARC —

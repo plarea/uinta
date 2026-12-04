@@ -96,7 +96,7 @@ export async function resolveSession(db, request) {
   const row = await first(
     db,
     `SELECT s.id AS session_id, s.expires_at AS expires_at,
-            u.id AS id, u.name AS name, u.email AS email
+            u.id AS id, u.name AS name, u.email AS email, u.is_admin AS is_admin
        FROM core_sessions s JOIN core_users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.revoked_at IS NULL`,
     await sha256Hex(token),
@@ -105,7 +105,7 @@ export async function resolveSession(db, request) {
   if (row.expires_at <= new Date().toISOString()) return null;
   return {
     session: { id: row.session_id, expiresAt: row.expires_at },
-    user: { id: row.id, name: row.name, email: row.email },
+    user: { id: row.id, name: row.name, email: row.email, is_admin: row.is_admin },
   };
 }
 

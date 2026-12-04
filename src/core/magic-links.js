@@ -27,6 +27,7 @@
 import { first, run, all } from "./db.js";
 import { createUser, issueToken, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
+import { getSettings, promoteAdminIfMatches } from "./observability.js";
 import { badRequest, jsonResponse } from "./errors.js";
 
 export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000;
@@ -165,12 +166,30 @@ function verifyErrorPage(wantsJson) {
 </body></html>`);
 }
 
+// The signups kill switch (core_settings signups_enabled) is on and
+// this email has no account: creation is refused. Existing users are
+// never affected — they resolve before this page can be reached.
+function signupsDisabledPage(wantsJson) {
+  if (wantsJson) {
+    return jsonResponse(403, {
+      error: { code: "signups_disabled", message: "signups are currently disabled" },
+    });
+  }
+  return htmlResponse(403, `<!doctype html>
+<html><head><title>Toolbox sign-in</title></head>
+<body style="font-family: system-ui, sans-serif; line-height: 1.5; max-width: 40rem; margin: 2rem auto; padding: 0 1rem;">
+<h1>Signups are closed</h1>
+<p>Toolbox is not accepting new accounts right now. If you already have
+an account, sign in with the email address you used before.</p>
+</body></html>`);
+}
+
 // GET /auth/verify handler (public, like /health). Returns an HTML page
 // by default, or JSON when the request asks for JSON. A brand-new user
 // gets the calories module enabled by default (registry.setEnabled) so
 // their first tools/list is not empty; an existing user's toggles are
 // never touched here.
-export async function handleMagicLinkVerify(db, request, registry) {
+export async function handleMagicLinkVerify(db, request, registry, env = {}) {
   const url = new URL(request.url);
   const wantsJson = (request.headers.get("accept") ?? "").includes("application/json");
   const token = url.searchParams.get("token") ?? "";
@@ -190,12 +209,22 @@ export async function handleMagicLinkVerify(db, request, registry) {
 
   let user = await first(db, "SELECT * FROM core_users WHERE email = ? ORDER BY id LIMIT 1", row.email);
   if (!user) {
+    // Kill switch: with signups disabled, a magic link for a new email
+    // is refused here — the one place accounts come into existence.
+    // (The link itself is already claimed; the user can retry once
+    // signups reopen, with a fresh link.)
+    const settings = await getSettings(db);
+    if (settings.signups_enabled !== "true") return signupsDisabledPage(wantsJson);
     user = await createUser(db, { name: row.email.split("@")[0], email: row.email });
     // Brand-new user only: enable calories by default. This runs exactly
     // once per user (at creation); later verifies skip this branch, so a
     // module the user has since disabled is never silently re-enabled.
     if (registry) await registry.setEnabled(db, user.id, "calories", true);
   }
+  // The account whose email matches ADMIN_EMAIL is the owner: promote
+  // it to admin at sign-in (covers both first creation and later
+  // sign-ins after the var is set). No-op when the var is unset.
+  user = await promoteAdminIfMatches(db, user, env);
   const apiToken = await issueToken(db, user.id, "magic-link");
 
   // Sign the browser in too: a session cookie lets the account pages

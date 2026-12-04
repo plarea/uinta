@@ -6,6 +6,7 @@
 //   Core: GET|PATCH /api/v1/modules (module catalogue + enable/disable)
 //   Core: GET|POST /api/v1/tokens, DELETE /api/v1/tokens/<id>
 //         (the caller's own API tokens: list / mint / revoke)
+//   Admin: /api/v1/admin/* + GET /admin (core/admin.js, core/admin-page.js)
 //
 // This module is the application only. The deployed Worker entry
 // (src/worker.js) wraps it with the OAuth 2.1 provider
@@ -22,6 +23,8 @@
 //       POST /auth/logout     revoke the browser session.
 //       GET  /tools           module-enablement page (public shell).
 //       GET  /connect         account page (renders per session state).
+//       GET  /admin           owner observability page (session-gated,
+//                             admin only; everyone else gets 404).
 //   - API requests authenticate with a per-user bearer token
 //     (core/auth.js authenticate()). Under the OAuth wrapper, an OAuth
 //     access token is also accepted anywhere a bearer token is (it is
@@ -31,11 +34,23 @@
 //     pasted token; non-GET cookie requests must carry the
 //     X-Toolbox-Page header (CSRF guard, core/sessions.js).
 //   - Only a user's ENABLED modules expose routes or MCP tools.
+//
+// Observability (issue #20, core/observability.js): every authenticated
+// API/MCP request — and every failed-auth attempt on the API surface —
+// is logged to core_request_log (metadata only, never bodies) through
+// the observe() pipeline below, which also enforces the two kill
+// switches (service_paused, daily_call_cap). Every error response
+// carries its request_id so a failure can be quoted and found.
 
 import { authenticate, listUserTokens, mintToken, revokeUserToken } from "./core/auth.js";
 import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
+import { handleAdminApi } from "./core/admin.js";
+import { handleAdminPage } from "./core/admin-page.js";
+import {
+  countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
+} from "./core/observability.js";
 import {
   PAGE_HEADER, clearSessionCookieHeader, resolveSession, revokeSession,
 } from "./core/sessions.js";
@@ -51,15 +66,33 @@ import { maintenanceModule } from "./tools/maintenance/index.js";
 export const registry = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule]);
 
 const TOKENS_PATH = /^\/api\/v1\/tokens\/([^/]+)$/;
+const ADMIN_PATH = /^\/api\/v1\/admin(\/|$)/;
 
 function isAccountApi(pathname) {
   return pathname === "/api/v1/modules" || pathname === "/api/v1/tokens" || TOKENS_PATH.test(pathname);
 }
 
-export function createApp({ db, foodProviders = null, env = {} }) {
+function isApiSurface(pathname) {
+  return pathname === "/mcp" || pathname.startsWith("/api/v1/");
+}
+
+// Route template for the request log: the pathname with id-looking
+// segments (UUIDs, long hex, pure numbers) replaced by :id, so log
+// names group by route instead of by row.
+export function routeTemplate(pathname) {
+  return pathname.split("/").map((seg) => {
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return ":id";
+    if (/^[0-9a-f]{16,}$/i.test(seg) || /^\d+$/.test(seg)) return ":id";
+    return seg;
+  }).join("/");
+}
+
+export function createApp({ db, foodProviders = null, env = {}, waitUntil = null }) {
   async function handle(request) {
     const url = new URL(request.url);
-    // Health check: unauthenticated (see header comment).
+    const requestId = crypto.randomUUID();
+    // Health check: unauthenticated (see header comment). Never logged,
+    // never blocked by the kill switches.
     if (url.pathname === "/health" && request.method === "GET") {
       return jsonResponse(200, { ok: true, service: "toolbox", version: "0.1.0" });
     }
@@ -68,12 +101,12 @@ export function createApp({ db, foodProviders = null, env = {} }) {
       try {
         return await handleMagicLinkRequest(db, env, request);
       } catch (err) {
-        return errorResponse(err);
+        return await withRequestId(errorResponse(err), requestId);
       }
     }
     if (url.pathname === "/auth/verify" && request.method === "GET") {
       try {
-        return await handleMagicLinkVerify(db, request, registry);
+        return await handleMagicLinkVerify(db, request, registry, env);
       } catch (err) {
         console.error(err);
         return new Response("sign-in failed", { status: 500, headers: { "content-type": "text/plain" } });
@@ -89,28 +122,140 @@ export function createApp({ db, foodProviders = null, env = {} }) {
       return res;
     }
     // Pages: unauthenticated shells (see header comment). /connect
-    // renders per the caller's session state, server-side.
+    // renders per the caller's session state, server-side; /admin is
+    // session-gated and admin-only inside its handler.
     if (url.pathname === "/tools" && request.method === "GET") {
       return handleToolsPage();
     }
     if (url.pathname === "/connect" && request.method === "GET") {
       return handleConnectPage(db, request, registry);
     }
+    if (url.pathname === "/admin" && request.method === "GET") {
+      return handleAdminPage(db, request);
+    }
+    // Admin endpoints: bearer OR session (like the account endpoints),
+    // then the admin check inside. Exempt from the kill switches — the
+    // owner must be able to reach them precisely when the service is
+    // paused (they are how it gets unpaused).
+    if (ADMIN_PATH.test(url.pathname)) {
+      try {
+        const user = await authenticateAny(request);
+        return await observe(request, user, { requestId, adminSurface: true },
+          (obs) => handleAdminApi(db, request, url, user, readJson));
+      } catch (err) {
+        return await authFailure(request, err, requestId);
+      }
+    }
     // Account endpoints accept a bearer token OR the session cookie.
     if (isAccountApi(url.pathname)) {
       try {
         const user = await authenticateAny(request);
-        return await handleAccountApi(request, url, user);
+        return await observe(request, user, { requestId },
+          () => handleAccountApi(request, url, user));
       } catch (err) {
-        return errorResponse(err);
+        return await authFailure(request, err, requestId);
       }
     }
     try {
       const user = await authenticateBearer(request);
-      return await handleAuthed(request, user);
+      return await handleAuthed(request, user, { requestId });
     } catch (err) {
-      return errorResponse(err);
+      return await authFailure(request, err, requestId);
     }
+  }
+
+  // An authentication failure on the API surface: logged with a null
+  // user (a rejected token at noon is exactly the kind of failure the
+  // log exists to find), answered with the error plus its request_id.
+  // Non-API paths just get the error.
+  async function authFailure(request, err, requestId) {
+    const response = await withRequestId(errorResponse(err), requestId);
+    const url = new URL(request.url);
+    if (isApiSurface(url.pathname)) {
+      const httpErr = err instanceof HttpError ? err : null;
+      await scheduleLog({
+        request_id: requestId,
+        ts: new Date().toISOString(),
+        user_id: null,
+        surface: url.pathname === "/mcp" ? "mcp" : "rest",
+        name: `${request.method} ${routeTemplate(url.pathname)}`,
+        module: null,
+        status: response.status,
+        duration_ms: 0,
+        error_code: httpErr?.code ?? "internal_error",
+        error_message: httpErr?.message ?? "internal error",
+      });
+    }
+    return response;
+  }
+
+  // The observability pipeline around one authenticated request:
+  // kill switches first (service_paused, then the daily call cap for
+  // non-admins), then dispatch, then the request_id is stamped into
+  // any error body and the request is logged. Logging never fails the
+  // request (logRequest swallows its own errors; here it is fired via
+  // waitUntil where the runtime provides one).
+  async function observe(request, user, opts, dispatch) {
+    const requestId = opts.requestId ?? crypto.randomUUID();
+    const url = new URL(request.url);
+    const startedAt = Date.now();
+    const obs = {
+      requestId,
+      surface: url.pathname === "/mcp" ? "mcp" : "rest",
+      name: `${request.method} ${routeTemplate(url.pathname)}`,
+      module: null,
+      errorCode: null,
+      errorMessage: null,
+    };
+    let response;
+    try {
+      if (!opts.adminSurface) {
+        const settings = parseSettings(await getSettings(db));
+        if (settings.service_paused) {
+          throw new HttpError(503, "service_paused", "service is paused");
+        }
+        if (!isAdmin(user) && settings.daily_call_cap > 0) {
+          const used = await countUserCallsToday(db, user.id);
+          if (used >= settings.daily_call_cap) {
+            throw new HttpError(429, "daily_cap_exceeded",
+              `daily call cap of ${settings.daily_call_cap} requests reached; try again tomorrow`);
+          }
+        }
+      }
+      response = await dispatch(obs);
+    } catch (err) {
+      response = errorResponse(err);
+    }
+    const finalized = await finalizeError(response, obs);
+    await scheduleLog({
+      request_id: requestId,
+      ts: new Date(startedAt).toISOString(),
+      user_id: user.id,
+      surface: obs.surface,
+      name: obs.name,
+      module: obs.module,
+      status: finalized.status,
+      duration_ms: Date.now() - startedAt,
+      error_code: finalized.errorCode,
+      error_message: finalized.errorMessage,
+    });
+    return finalized.response;
+  }
+
+  // Fire-and-forget where the runtime supports it (waitUntil), awaited
+  // where it does not (local dev, tests) so behavior is identical and
+  // deterministic. logRequest never rejects.
+  async function scheduleLog(entry) {
+    const p = logRequest(db, entry);
+    if (typeof waitUntil === "function") {
+      try {
+        waitUntil(p);
+        return;
+      } catch {
+        // fall through and await instead
+      }
+    }
+    await p;
   }
 
   // Bearer auth for the API surface: a tb_ token from core_api_tokens,
@@ -143,7 +288,7 @@ export function createApp({ db, foodProviders = null, env = {} }) {
     }
     const userId = summary?.userId ?? summary?.grant?.props?.userId;
     if (userId === undefined || userId === null) return null;
-    return first(db, "SELECT id, name, email FROM core_users WHERE id = ?", Number(userId));
+    return first(db, "SELECT id, name, email, is_admin FROM core_users WHERE id = ?", Number(userId));
   }
 
   // Account-endpoint auth: bearer token (either kind, as above) when an
@@ -209,8 +354,8 @@ export function createApp({ db, foodProviders = null, env = {} }) {
   // endpoints, and module routes. Called by handle() once the caller is
   // resolved, and directly by the OAuth wrapper's API handler with the
   // grant's user.
-  async function handleAuthed(request, user) {
-    try {
+  async function handleAuthed(request, user, opts = {}) {
+    return observe(request, user, opts, async (obs) => {
       const url = new URL(request.url);
       const ctx = {
         db,
@@ -219,7 +364,7 @@ export function createApp({ db, foodProviders = null, env = {} }) {
         foodProviders: foodProviders ?? defaultProviders(env),
       };
 
-      if (url.pathname === "/mcp") return await handleMcp(ctx, request);
+      if (url.pathname === "/mcp") return await handleMcp(ctx, request, obs);
       if (url.pathname === "/api/v1/tools" && request.method === "GET") {
         const enabled = new Set(await registry.enabledKeys(db, user.id));
         return jsonResponse(200, {
@@ -239,6 +384,7 @@ export function createApp({ db, foodProviders = null, env = {} }) {
           if (route.method !== request.method) continue;
           const match = route.pattern.exec(url.pathname);
           if (!match) continue;
+          obs.module = mod.key;
           if (!enabled.has(mod.key)) throw notFound("tool_not_enabled", `tool module '${mod.key}' is not enabled for this user`);
           const body = request.method === "GET" || request.method === "DELETE" ? null : await readJson(request);
           const { status, body: responseBody } = await route.run(ctx, match, body, url);
@@ -246,9 +392,7 @@ export function createApp({ db, foodProviders = null, env = {} }) {
         }
       }
       throw notFound("route_not_found", "route not found");
-    } catch (err) {
-      return errorResponse(err);
-    }
+    });
   }
 
   return { handle, handleAuthed };
@@ -276,17 +420,93 @@ async function readJson(request) {
   }
 }
 
+// Stamp the request_id into a JSON error body ({error: {...}}) so the
+// caller can quote it and the exact log row can be found. Non-JSON and
+// non-error responses pass through untouched.
+async function withRequestId(response, requestId) {
+  try {
+    const ct = response.headers.get("content-type") ?? "";
+    if (response.status < 400 || !ct.includes("application/json")) return response;
+    const parsed = await response.clone().json();
+    if (parsed && typeof parsed === "object"
+      && parsed.error && typeof parsed.error === "object"
+      && parsed.error.request_id === undefined) {
+      parsed.error.request_id = requestId;
+      return new Response(JSON.stringify(parsed), response);
+    }
+    return response;
+  } catch {
+    return response;
+  }
+}
+
+// After dispatch: extract the error code/message for the log row and
+// stamp the request_id into the error body. MCP failures arrive as
+// HTTP 200 with the error recorded on obs by handleMcp; REST failures
+// are read from the JSON error body here.
+async function finalizeError(response, obs) {
+  if (obs.errorCode) {
+    return {
+      response,
+      status: response.status,
+      errorCode: obs.errorCode,
+      errorMessage: obs.errorMessage ?? null,
+    };
+  }
+  if (response.status < 400) {
+    return { response, status: response.status, errorCode: null, errorMessage: null };
+  }
+  let parsed = null;
+  try {
+    parsed = await response.clone().json();
+  } catch {
+    parsed = null;
+  }
+  const errObj = parsed && typeof parsed === "object" ? parsed.error : null;
+  if (!errObj || typeof errObj !== "object") {
+    return {
+      response,
+      status: response.status,
+      errorCode: response.status >= 500 ? "internal_error" : null,
+      errorMessage: null,
+    };
+  }
+  let out = response;
+  if (errObj.request_id === undefined) {
+    errObj.request_id = obs.requestId;
+    out = new Response(JSON.stringify(parsed), response);
+  }
+  return {
+    response: out,
+    status: response.status,
+    errorCode: typeof errObj.code === "string" ? errObj.code : null,
+    errorMessage: typeof errObj.message === "string" ? errObj.message : null,
+  };
+}
+
 // ---------- MCP (JSON-RPC 2.0, streamable-HTTP style single POST) ----------
 
-async function handleMcp(ctx, request) {
+async function handleMcp(ctx, request, obs) {
   if (request.method !== "POST") throw new HttpError(400, "validation_error", "MCP endpoint requires POST");
   const msg = await readJson(request);
   if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     throw new HttpError(400, "validation_error", "invalid JSON-RPC request");
   }
+  if (obs) obs.name = msg.method;
   const reply = (result) => jsonResponse(200, { jsonrpc: "2.0", id: msg.id ?? null, result });
-  const rpcError = (code, message) =>
-    jsonResponse(200, { jsonrpc: "2.0", id: msg.id ?? null, error: { code, message } });
+  const rpcError = (code, message) => {
+    // JSON-RPC errors ride an HTTP 200; record them on obs so the
+    // request log carries the failure (and its request_id).
+    if (obs) {
+      obs.errorCode = `jsonrpc_${code}`;
+      obs.errorMessage = message;
+    }
+    return jsonResponse(200, {
+      jsonrpc: "2.0",
+      id: msg.id ?? null,
+      error: { code, message, ...(obs ? { request_id: obs.requestId } : {}) },
+    });
+  };
 
   switch (msg.method) {
     case "initialize":
@@ -306,6 +526,10 @@ async function handleMcp(ctx, request) {
       const name = msg.params?.name;
       const args = msg.params?.arguments ?? {};
       const mod = registry.moduleForTool(name);
+      if (obs) {
+        obs.name = typeof name === "string" ? name : "tools/call";
+        obs.module = mod?.key ?? null;
+      }
       if (!mod) return rpcError(-32602, `unknown tool: ${name}`);
       const enabled = await registry.enabledKeys(ctx.db, ctx.user.id);
       if (!enabled.includes(mod.key)) {
@@ -317,7 +541,17 @@ async function handleMcp(ctx, request) {
         return reply({ content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body });
       } catch (err) {
         if (err instanceof HttpError) {
-          const body = { error: { code: err.code, message: err.message } };
+          const body = {
+            error: {
+              code: err.code,
+              message: err.message,
+              ...(obs ? { request_id: obs.requestId } : {}),
+            },
+          };
+          if (obs) {
+            obs.errorCode = err.code;
+            obs.errorMessage = err.message;
+          }
           return reply({ content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, isError: true });
         }
         throw err;
