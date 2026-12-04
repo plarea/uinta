@@ -13,7 +13,7 @@
 import { resolveSession } from "./sessions.js";
 import { isAdmin } from "./observability.js";
 import { escapeHtml } from "./magic-links.js";
-import { htmlPage, pageShell } from "./page-style.js";
+import { htmlPage, pageShell, scriptTag } from "./page-style.js";
 
 export async function handleLandingPage(db, request) {
   const url = new URL(request.url);
@@ -46,42 +46,7 @@ can only be used once.</p>
 <p><button id="resend" type="button">Send another link</button></p>
 </div>
 <p id="status" role="alert" class="error-text"></p>
-<script>
-"use strict";
-const statusEl = document.getElementById("status");
-const form = document.getElementById("signin");
-const EMAIL_RE = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;
-async function sendLink() {
-  const email = document.getElementById("email").value.trim();
-  if (!EMAIL_RE.test(email)) {
-    statusEl.textContent = "Enter a valid email address.";
-    return;
-  }
-  statusEl.textContent = "";
-  try {
-    const res = await fetch("/auth/magic-link", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email, next: "/account" }),
-    });
-    if (!res.ok) {
-      let msg = "request failed (" + res.status + ")";
-      try {
-        const data = await res.json();
-        if (data && data.error && data.error.message) msg = data.error.message;
-      } catch (e) { /* keep the generic message */ }
-      statusEl.textContent = "Could not request a sign-in link: " + msg;
-      return;
-    }
-    form.hidden = true;
-    document.getElementById("sent").hidden = false;
-  } catch (err) {
-    statusEl.textContent = "Could not request a sign-in link: " + err.message;
-  }
-}
-form.addEventListener("submit", (e) => { e.preventDefault(); sendLink(); });
-document.getElementById("resend").addEventListener("click", sendLink);
-</script>`,
+${scriptTag("landing.js")}`,
     }));
   }
 
