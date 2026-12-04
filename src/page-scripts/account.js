@@ -1,0 +1,138 @@
+"use strict";
+// Account page (core/account-page.js): tab switching plus the
+// account API calls behind the Profile and Sessions tabs and the
+// Delete account panel. Writes carry the X-Toolbox-Page header (the
+// session CSRF guard).
+const statusEl = document.getElementById("status");
+function setStatus(msg) { statusEl.textContent = msg || ""; }
+
+async function api(method, path, body) {
+  const headers = { "x-toolbox-page": "1" };
+  const init = { method, headers };
+  if (body !== undefined) {
+    headers["content-type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, init);
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* non-JSON response */ }
+  if (!res.ok) {
+    const err = new Error((data && data.error && data.error.message) || ("request failed (" + res.status + ")"));
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+for (const btn of document.querySelectorAll("[data-tab]")) {
+  btn.addEventListener("click", () => {
+    for (const b of document.querySelectorAll("[data-tab]")) {
+      const active = b === btn;
+      b.setAttribute("aria-selected", active ? "true" : "false");
+      document.getElementById("panel-" + b.dataset.tab).hidden = !active;
+    }
+    setStatus("");
+  });
+}
+
+async function loadProfile() {
+  try {
+    const a = await api("GET", "/api/v1/account");
+    document.getElementById("p-email").textContent = a.email || "";
+    document.getElementById("p-created").textContent = (a.created_at || "").slice(0, 10);
+    document.getElementById("p-id").textContent = String(a.id);
+    const role = document.getElementById("p-role");
+    role.textContent = a.is_admin ? "" : "Standard";
+    if (a.is_admin) {
+      const tag = document.createElement("span");
+      tag.className = "tag on";
+      tag.textContent = "Admin";
+      role.append(tag);
+    }
+  } catch (e) {
+    setStatus("Could not load your account: " + e.message);
+  }
+}
+
+function fmtDate(iso) { return (iso || "").slice(0, 10); }
+
+async function loadSessions() {
+  const box = document.getElementById("sessions");
+  try {
+    const data = await api("GET", "/api/v1/account/sessions");
+    box.textContent = "";
+    if (data.sessions.length === 0) {
+      const p = document.createElement("p");
+      p.textContent = "No active sessions.";
+      box.append(p);
+      return;
+    }
+    const table = document.createElement("table");
+    const head = document.createElement("tr");
+    for (const label of ["Signed in", "Expires", "", ""]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      head.append(th);
+    }
+    table.append(head);
+    for (const s of data.sessions) {
+      const tr = document.createElement("tr");
+      const c1 = document.createElement("td"); c1.textContent = fmtDate(s.created_at);
+      const c2 = document.createElement("td"); c2.textContent = fmtDate(s.expires_at);
+      const c3 = document.createElement("td");
+      if (s.current) {
+        const tag = document.createElement("span");
+        tag.className = "tag on";
+        tag.textContent = "This browser";
+        c3.append(tag);
+      }
+      const c4 = document.createElement("td");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "Revoke";
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await api("DELETE", "/api/v1/account/sessions/" + encodeURIComponent(s.id));
+          if (s.current) { location = "/"; return; }
+          loadSessions();
+        } catch (e) {
+          btn.disabled = false;
+          setStatus("Could not revoke that session: " + e.message);
+        }
+      });
+      c4.append(btn);
+      tr.append(c1, c2, c3, c4);
+      table.append(tr);
+    }
+    box.append(table);
+  } catch (e) {
+    setStatus("Could not load your sessions: " + e.message);
+  }
+}
+
+document.getElementById("revoke-all").addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/v1/account/sessions/revoke-all");
+  } catch (e) { /* every session is revoked either way */ }
+  location = "/";
+});
+
+const confirmInput = document.getElementById("delete-confirm");
+const deleteBtn = document.getElementById("delete-account");
+confirmInput.addEventListener("input", () => {
+  deleteBtn.disabled = confirmInput.value !== "DELETE";
+});
+deleteBtn.addEventListener("click", async () => {
+  deleteBtn.disabled = true;
+  try {
+    await api("DELETE", "/api/v1/account");
+    location = "/?notice=account-deleted";
+  } catch (e) {
+    deleteBtn.disabled = false;
+    setStatus("Could not delete your account: " + e.message);
+  }
+});
+
+loadProfile();
+loadSessions();

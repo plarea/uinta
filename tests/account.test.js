@@ -17,6 +17,8 @@ import { createUser, sha256Hex } from "../src/core/auth.js";
 import { createSession, validateNextPath } from "../src/core/sessions.js";
 import { createMemoryKv } from "../src/local/kv-stub.js";
 import { all, run } from "../src/core/db.js";
+import { TOOLBOX_CSS } from "../src/core/page-style.js";
+import { PAGE_ASSETS } from "../src/core/page-assets-content.js";
 
 async function raw(app, method, path, { headers = {}, body } = {}) {
   const init = { method, headers: { ...headers } };
@@ -252,9 +254,14 @@ test("/account: anonymous redirects to /, signed-in renders the tabs", async () 
   const page = await raw(app, "GET", "/account", { headers: cookieOf(s.token) });
   assert.equal(page.status, 200);
   for (const marker of ["Profile", "Sessions", "Billing", "Delete account",
-    "Free — invite beta", "Type DELETE to confirm", "/api/v1/account/sessions"]) {
+    "Free — invite beta", "Type DELETE to confirm"]) {
     assert.ok(page.text.includes(marker), `account page includes ${marker}`);
   }
+  // The page's behavior lives in its script asset (issue #74); the
+  // sessions wiring is asserted against the asset the page loads.
+  assert.ok(page.text.includes('src="/assets/account.js?v='), "account page loads its script asset");
+  assert.ok(PAGE_ASSETS["account.js"].includes("/api/v1/account/sessions"),
+    "account script calls the sessions API");
 });
 
 test("restyled pages share the design-system stylesheet", async () => {
@@ -268,9 +275,14 @@ test("restyled pages share the design-system stylesheet", async () => {
   ]) {
     const page = await raw(app, "GET", path, { headers });
     assert.equal(page.status, 200, `${path} renders`);
-    assert.ok(page.text.includes("--accent: #3d5a80"), `${path} carries the shared stylesheet`);
-    assert.ok(page.text.includes("border-radius: 3px"), `${path} uses the 3px radius token`);
+    // The shared stylesheet is an external asset since issue #74; the
+    // page links it and the design tokens live in TOOLBOX_CSS (served
+    // as /assets/pages.css — see tests/security-headers.test.js).
+    assert.ok(page.text.includes('<link rel="stylesheet" href="/assets/pages.css?v='),
+      `${path} links the shared stylesheet`);
   }
+  assert.ok(TOOLBOX_CSS.includes("--accent: #3d5a80"), "stylesheet carries the accent token");
+  assert.ok(TOOLBOX_CSS.includes("border-radius: 3px"), "stylesheet uses the 3px radius token");
 });
 
 test("token last_used_at: stamped on use, null before", async () => {
