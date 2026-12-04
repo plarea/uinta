@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # setup-infra.sh — idempotent infrastructure bootstrap for Toolbox (Uinta).
 #
+# CI note: the GitHub workflows supply auth via the CLOUDFLARE_API_TOKEN
+# and CLOUDFLARE_ACCOUNT_ID secrets. Those are plarea ORGANIZATION
+# secrets scoped to "Private repositories", which is why this repository
+# is private: as a public repo it received neither secret and every
+# Setup/Deploy run failed preflight with "not authenticated"
+# (diagnosed 2026-12-03). If this repo ever goes public again, add
+# repo-level copies of both secrets first.
+#
 # Creates or verifies every Cloudflare resource the service needs, in
 # order, and is safe to re-run any number of times:
 #
