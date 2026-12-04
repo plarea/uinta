@@ -181,7 +181,7 @@ test("tokens API: list shows no material, mint shows the token exactly once, rev
   const list1 = await (await req(h.app, "GET", "/api/v1/tokens", { headers: { cookie } })).json();
   assert.equal(list1.tokens.length, 1, "the magic-link token from sign-in is listed");
   for (const t of list1.tokens) {
-    assert.deepEqual(Object.keys(t).sort(), ["created_at", "id", "label", "revoked_at"]);
+    assert.deepEqual(Object.keys(t).sort(), ["created_at", "id", "label", "last_used_at", "revoked_at"]);
     assert.equal(t.label, "magic-link");
     assert.equal(t.revoked_at, null);
   }
