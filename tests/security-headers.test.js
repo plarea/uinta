@@ -185,7 +185,7 @@ test("no-store on the secret-bearing responses", async () => {
   const verifyHtml = await verify.text();
   assert.match(verifyHtml, /tb_[0-9a-f]{64}/);
   assertNoInline(verifyHtml, "verify page");
-  assert.ok(verify.headers.getSetCookie().some((c) => c.startsWith("tb_session=")), "session cookie preserved");
+  assert.ok(verify.headers.getSetCookie().some((c) => c.startsWith("__Host-tb_session=")), "session cookie preserved");
 
   // The issued token works, and creating another token with it is
   // no-store (the response body is a secret shown once).
