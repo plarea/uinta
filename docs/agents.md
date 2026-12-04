@@ -39,7 +39,10 @@ the bare origin, `https://toolbox.txe.app`, so one grant covers both
   `/oauth/register`, and client ID metadata documents (CIMD) are
   accepted.
 - Scopes: `toolbox` (required) and `offline_access` (refresh token —
-  "stay signed in").
+  "stay signed in"). `toolbox` is what opens the API: a grant approved
+  without it is refused on `/mcp` and every data route with
+  `403 insufficient_scope` (and a `WWW-Authenticate` challenge asking
+  to re-authorize). `offline_access` alone grants nothing.
 
 An unauthenticated `POST /mcp` returns `401` with a `WWW-Authenticate`
 challenge pointing at the resource metadata; that is where sign-in
@@ -50,6 +53,12 @@ deny; on approve, your client receives its token. Module enablement —
 not the OAuth grant — is the permission layer: the grant acts as the
 human, through whichever modules are enabled.
 
+An OAuth token is a **data-plane** credential only: it reaches `/mcp`,
+the module REST routes (`/api/v1/<module>/...`), `GET /api/v1/tools`,
+`GET /api/v1/modules` and `GET /api/v1/flags`. It cannot create or
+list API tokens, touch the account, turn modules on or off, or use any
+admin endpoint; those refuse it (`401`).
+
 ### Bearer token (fallback)
 
 A human can create a personal API token and paste it into your
@@ -57,12 +66,18 @@ connector configuration as `Authorization: Bearer <token>`:
 
 - Tokens start with `tb_`, are shown **exactly once** at creation, and
   only their SHA-256 hash is stored server-side.
-- The human creates and revokes tokens at `/tools` (paste-a-token flow)
-  or, signed in, at `/connect`. The API equivalent is
-  `POST /api/v1/tokens` with an optional `label` (1–80 characters);
-  `GET /api/v1/tokens` lists them and `DELETE /api/v1/tokens/<id>`
-  revokes one.
-- A `tb_` token works everywhere an OAuth token does: `/mcp` and REST.
+- The human creates and revokes tokens while signed in, at `/tools`
+  or `/connect`. The API equivalent is `POST /api/v1/tokens` with an
+  optional `label` (1–80 characters); `GET /api/v1/tokens` lists them
+  and `DELETE /api/v1/tokens/<id>` revokes one. These endpoints take
+  the **browser session only**: a `tb_` token (or an OAuth token)
+  cannot mint, list, or revoke tokens, so a leaked assistant token
+  cannot spawn more of itself.
+- A `tb_` token works wherever an OAuth token does, and nowhere else:
+  the data plane (`/mcp`, the module REST routes, and the read
+  endpoints `GET /api/v1/tools`, `/api/v1/modules`, `/api/v1/flags`).
+  It cannot change module enablement, touch the account, or use the
+  admin API.
 
 ### The /connect page
 
@@ -233,7 +248,7 @@ Things your human may ask you, and the answers the system supports:
   and there is no waitlist form to point at yet — tell them to ask the
   owner.
 - **"How do I connect / disconnect an assistant?"** Connect by OAuth
-  sign-in from the assistant, or by creating a token at `/tools` and
+  sign-in from the assistant, or by creating a token (signed in) at `/tools` and
   pasting it into the assistant's connector config. Disconnect by
   revoking that token at `/tools` or `/connect`, or by removing the
   OAuth connection in the assistant. Never ask your human to paste a
@@ -249,8 +264,11 @@ Things your human may ask you, and the answers the system supports:
   metadata only — route, status, timing, and the request id — never
   request bodies or tokens.
 - **Your own limits.** You cannot change service settings or feature
-  flags, and admin endpoints are not available to you — they are not
-  MCP tools and they refuse non-admin accounts. Never hold your
+  flags, create tokens, change module enablement, or touch the
+  account, and admin endpoints are not available to you — they are
+  not MCP tools and they refuse every assistant credential (OAuth
+  and `tb_` tokens alike), whoever the human is. If you need a module
+  that is not enabled, ask your human to turn it on at `/tools`. Never hold your
   human's credentials: there is no password to hold, a magic link is
   theirs alone, and a token belongs in the connector config, not in
   your memory or your messages.

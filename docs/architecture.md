@@ -39,8 +39,11 @@ The key design constraint is that Toolbox be cheap for an agent to use:
 
 ## Request flow
 
-1. Every request (REST and MCP) passes through `authenticate()` in
-   `src/core/auth.js`, which resolves the bearer token to a user.
+1. Every request is matched to one entry of the route table in
+   `src/app.js` (`src/core/routes.js`), which declares its auth class
+   (`public`, `session`, `data`, `admin`). Data-plane requests (REST
+   modules and MCP) resolve the bearer through `authenticate()` in
+   `src/core/auth.js` (or an OAuth token with the `toolbox` scope).
 2. The registry (`src/core/registry.js`) checks which modules that user
    has enabled (`core_user_tools`).
 3. REST: the router matches the path against enabled modules' routes.

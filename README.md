@@ -98,7 +98,9 @@ API token, and the session token are ever stored (`core_magic_links`,
 
 Verify also starts a **browser session** (30-day `HttpOnly` cookie),
 which powers the account page at `/connect`: module toggles, and
-listing / minting / revoking API tokens (`/api/v1/tokens`). API and
+listing / minting / revoking API tokens (`/api/v1/tokens`); those
+account, token, module-toggle and admin endpoints take the browser
+session only. Data-plane API and
 MCP requests authenticate with `Authorization: Bearer <token>` —
 either a per-user `tb_` token (per-user, revocable) or an **OAuth 2.1
 access token**: OAuth is provided by Cloudflare's
