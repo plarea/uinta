@@ -95,7 +95,7 @@ export async function authenticate(db, request) {
   const tokenHash = await sha256Hex(match[1].trim());
   const row = await first(
     db,
-    `SELECT u.id AS id, u.name AS name, u.email AS email
+    `SELECT u.id AS id, u.name AS name, u.email AS email, u.is_admin AS is_admin
        FROM core_api_tokens t JOIN core_users u ON u.id = t.user_id
       WHERE t.token_hash = ? AND t.revoked_at IS NULL`,
     tokenHash,

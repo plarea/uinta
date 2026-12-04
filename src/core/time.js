@@ -45,6 +45,42 @@ export function addYears(dateStr, n) {
   return addMonths(dateStr, n * 12);
 }
 
+// UTC offset (ms) of America/Denver at an instant: the Denver wall
+// clock read as if it were UTC, minus the instant itself.
+function denverOffsetMs(instant) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: TIMEZONE,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(instant);
+  const p = {};
+  for (const part of parts) p[part.type] = part.value;
+  const localAsUtc = Date.UTC(
+    Number(p.year), Number(p.month) - 1, Number(p.day),
+    Number(p.hour) % 24, Number(p.minute), Number(p.second),
+  );
+  return localAsUtc - Math.floor(instant.getTime() / 1000) * 1000;
+}
+
+// The UTC instant (ISO string) at which a Denver calendar date begins
+// (Denver local midnight). Refined once so a DST transition between the
+// guess and the answer cannot skew the result.
+export function denverDayStartUtc(dateStr) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const guess = Date.UTC(y, m - 1, d, 0, 0, 0);
+  let start = guess - denverOffsetMs(new Date(guess));
+  const refined = guess - denverOffsetMs(new Date(start));
+  if (refined !== start) start = refined;
+  return new Date(start).toISOString();
+}
+
+// [start, end) UTC ISO bounds covering one Denver calendar date — for
+// range queries over ISO-UTC timestamps (e.g. core_request_log.ts).
+export function denverDayRangeUtc(dateStr) {
+  return { start: denverDayStartUtc(dateStr), end: denverDayStartUtc(addDays(dateStr, 1)) };
+}
+
 export function daysBetween(from, to) {
   const a = new Date(`${from}T12:00:00Z`).getTime();
   const b = new Date(`${to}T12:00:00Z`).getTime();
