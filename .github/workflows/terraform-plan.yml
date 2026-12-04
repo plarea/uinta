@@ -13,6 +13,12 @@ on:
     paths:
       - "infra/**"
       - ".github/workflows/terraform-plan.yml"
+  # Merge queue: same checks on merge-group commits (same path filter),
+  # so an infra PR can actually leave the queue.
+  merge_group:
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform-plan.yml"
 
 permissions:
   contents: read

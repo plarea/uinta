@@ -3,6 +3,11 @@ name: CI
 on:
   push:
   pull_request:
+  # Merge queue: the required checks must also run on the queue's
+  # temporary merge-group commits, or queued PRs wait forever for a
+  # check that never reports. Group size is 1 (set in the branch
+  # ruleset), so each group is exactly one PR merged onto main.
+  merge_group:
 
 jobs:
   test:
