@@ -5,11 +5,12 @@
 
 import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import { createUser, issueToken } from "../src/core/auth.js";
+import { createSession } from "../src/core/sessions.js";
 import { createApp, registry } from "../src/index.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 
-export async function setup({ foodProviders = [], env = {} } = {}) {
+export async function setup({ foodProviders = [], env = {}, withSessions = false } = {}) {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
 
@@ -25,14 +26,37 @@ export async function setup({ foodProviders = [], env = {} } = {}) {
     b: await issueToken(db, b.id, "test"),
     c: await issueToken(db, c.id, "test"),
   };
+  // Browser sessions (cookie values) for the session-class routes:
+  // token mint/list/revoke, PATCH /api/v1/modules, /api/v1/account*,
+  // /api/v1/admin/*. Bearer tokens are data-plane only (issue #39).
+  // Opt-in (withSessions) because session rows are visible to tests
+  // that count sessions.
+  const sessions = withSessions ? {
+    a: await sessionCookie(db, a.id),
+    b: await sessionCookie(db, b.id),
+    c: await sessionCookie(db, c.id),
+  } : null;
   const app = createApp({ db, foodProviders, env });
-  return { db, app, users: { a, b, c }, tokens, client: makeClient(app) };
+  return { db, app, users: { a, b, c }, tokens, sessions, client: makeClient(app) };
+}
+
+// A fresh browser session for a user, as the cookie header value.
+export async function sessionCookie(db, userId) {
+  const { token } = await createSession(db, userId);
+  return `tb_session=${token}`;
 }
 
 export function makeClient(app) {
-  async function req(method, path, { token, body } = {}) {
+  // `token`: bearer credential (data plane). `session`: a cookie value
+  // from sessionCookie(); non-GET requests carry X-Toolbox-Page like
+  // the real pages do, unless `page: false` (the CSRF test).
+  async function req(method, path, { token, session, body, page = true } = {}) {
     const headers = {};
     if (token) headers.authorization = `Bearer ${token}`;
+    if (session) {
+      headers.cookie = session;
+      if (method !== "GET" && page) headers["x-toolbox-page"] = "1";
+    }
     if (body !== undefined) headers["content-type"] = "application/json";
     const res = await app.handle(new Request(`http://test${path}`, {
       method,

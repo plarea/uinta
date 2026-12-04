@@ -9,7 +9,7 @@ import { addDays, denverDate } from "../src/core/time.js";
 import { first } from "../src/core/db.js";
 
 async function setupTasks() {
-  const s = await setup();
+  const s = await setup({ withSessions: true });
   await registry.setEnabled(s.db, s.users.a.id, "tasks", true);
   await registry.setEnabled(s.db, s.users.b.id, "tasks", true);
   // C: nothing enabled.
@@ -352,7 +352,7 @@ test("isolation: B cannot read, patch, or delete A's lists or tasks (404)", asyn
 // ---------- registry gating ----------
 
 test("registry: tasks tools and routes appear only when the module is enabled", async () => {
-  const { client, tokens } = await setupTasks();
+  const { client, tokens, sessions } = await setupTasks();
   // C has nothing enabled: no tools, routes blocked.
   assert.deepEqual(await client.mcpList(tokens.c), []);
   const blocked = await client.req("GET", "/api/v1/tasks/lists", { token: tokens.c });
@@ -360,7 +360,7 @@ test("registry: tasks tools and routes appear only when the module is enabled", 
   assert.equal(blocked.json.error.code, "tool_not_enabled");
 
   // Enable tasks for C: exactly the 7 tasks tools appear, routes open.
-  await client.req("PATCH", "/api/v1/modules", { token: tokens.c, body: { key: "tasks", enabled: true } });
+  await client.req("PATCH", "/api/v1/modules", { session: sessions.c, body: { key: "tasks", enabled: true } });
   assert.deepEqual((await client.mcpList(tokens.c)).map((t) => t.name).sort(), [...TASK_TOOLS].sort());
   const open = await client.req("GET", "/api/v1/tasks/lists", { token: tokens.c });
   assert.equal(open.status, 200);
