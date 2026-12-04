@@ -20,22 +20,17 @@ import {
 
 const SESSION_PATH = /^\/api\/v1\/account\/sessions\/([^/]+)$/;
 
-// Every user-data table keyed by user_id, deleted before the user row
-// itself (foreign keys are enforced). cal_foods_cache is deliberately
-// absent: it is a shared public-nutrition cache, not user data.
+// CORE's own user-data tables, deleted before the user row itself
+// (foreign keys are enforced). Module tables are NOT listed here
+// (A5, #58): each module declares its own in its definition
+// (`userTables`, child-first), and the Registry aggregates them;
+// deleteUserAccount deletes module tables first, then these, then
+// the user row. Module tables only ever reference core_users (and
+// their own parents), and core tables never reference module tables,
+// so that order is FK-safe.
 // core_request_log / core_usage_daily are observability metadata, but
 // they are this user's data and the deletion promise is "all of it".
-export const USER_DATA_TABLES = [
-  // Module tables, CHILD ROWS BEFORE THEIR PARENTS: foreign keys are
-  // enforced and no FK has ON DELETE, so deleting a parent first
-  // fails. task_items reference task_lists; maint_records and
-  // maint_mileage_readings reference maint_assets, and maint_records
-  // also reference maint_tasks.
-  "cal_entries", "cal_weights", "cal_settings", "cal_idempotency",
-  "task_items", "task_lists", "task_idempotency",
-  "maint_records", "maint_mileage_readings", "maint_tasks", "maint_assets",
-  "maint_idempotency",
-  // core tables
+export const CORE_USER_DATA_TABLES = [
   "core_api_tokens", "core_sessions", "core_user_tools",
   "core_request_log", "core_usage_daily",
   // feature flags (issue #22): the user's group memberships and the
@@ -46,12 +41,13 @@ export const USER_DATA_TABLES = [
 
 // Tables that carry a user_id column but are deliberately NOT deleted
 // with the account. The schema-guard test (tests/account.test.js)
-// fails if a user_id table appears in neither list, so a future
+// fails if a user_id table appears in neither the modules'
+// declarations, this core list, nor this allowlist, so a future
 // module cannot silently escape account deletion; an entry here needs
 // a comment saying why the rows outlive the user. Currently empty:
-// cal_foods_cache would belong here, but it has no user_id column
-// (shared public-nutrition cache), and core_invites is keyed by email
-// / created_by, not user_id.
+// the shared foods cache would belong here, but it has no user_id
+// column (public nutrition data), and the invites table is keyed by
+// email / created_by, not user_id.
 export const USER_DATA_TABLES_ALLOWLIST = [];
 
 // OAuth grants and their access tokens live in the OAUTH_KV namespace,
@@ -87,10 +83,12 @@ async function deleteOAuthGrants(env, userId) {
   return deleted;
 }
 
-// Hard-delete a user and all of their data. Returns a summary for the
+// Hard-delete a user and all of their data. `registry` supplies the
+// modules' declared user tables (A5, #58). Returns a summary for the
 // caller (and the report/tests): how many OAuth KV keys were removed.
-export async function deleteUserAccount(db, env, user) {
-  const statements = USER_DATA_TABLES.map((table) =>
+export async function deleteUserAccount(db, env, user, registry) {
+  const tables = [...registry.userTables(), ...CORE_USER_DATA_TABLES];
+  const statements = tables.map((table) =>
     db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).bind(user.id));
   // Magic links are keyed by email, not user id.
   if (user.email) {
@@ -110,8 +108,9 @@ export async function deleteUserAccount(db, env, user) {
 
 // Dispatch for the /api/v1/account* endpoints. `currentSessionId` is
 // the id of the session the caller authenticated with (null for bearer
-// auth), used to mark the current session in the list.
-export async function handleAccountEndpoints(db, env, request, url, user, currentSessionId) {
+// auth), used to mark the current session in the list. `registry` is
+// used only by account deletion (module user tables, A5 #58).
+export async function handleAccountEndpoints(db, env, request, url, user, currentSessionId, registry) {
   if (url.pathname === "/api/v1/account" && request.method === "GET") {
     const row = await first(
       db,
@@ -156,7 +155,7 @@ export async function handleAccountEndpoints(db, env, request, url, user, curren
   }
 
   if (url.pathname === "/api/v1/account" && request.method === "DELETE") {
-    await deleteUserAccount(db, env, user);
+    await deleteUserAccount(db, env, user, registry);
     const res = jsonResponse(200, { ok: true });
     // The session (if any) died with the account; clear the cookie.
     res.headers.set("set-cookie", clearSessionCookieHeader());

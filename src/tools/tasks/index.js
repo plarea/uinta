@@ -513,6 +513,9 @@ export const tasksModule = {
   name: "Tasks",
   description: "To-do lists and task tracking.",
   implemented: true,
+  // User-data tables this module owns (A5, #58), CHILD-FIRST:
+  // task_items reference task_lists and foreign keys are enforced.
+  userTables: ["task_items", "task_lists", "task_idempotency"],
   mcpTools: TOOLS,
   routes: ROUTES,
 };

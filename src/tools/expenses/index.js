@@ -6,6 +6,10 @@ export const expensesModule = {
   name: "Expenses",
   description: "Manual expense logging and spending review.",
   implemented: false,
+  // No tables yet (A5, #58): declare exp_ tables here, child-first,
+  // when the module lands, or account deletion will miss them and the
+  // schema-guard test will fail.
+  userTables: [],
   mcpTools: [],
   routes: [],
 };

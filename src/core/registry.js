@@ -22,6 +22,24 @@ export class Registry {
     return this.modules.get(key);
   }
 
+  // Every registered module's declared user-data tables (A5, #58),
+  // concatenated in registration order; each module's own list is
+  // child-first. Account deletion builds its batch from this plus
+  // core's own tables, so a module's tables are declared with the
+  // module, never hard-coded in core. A module that forgets to
+  // declare `userTables` (an array, possibly empty) is a programming
+  // error and throws here rather than silently escaping deletion.
+  userTables() {
+    const tables = [];
+    for (const mod of this.modules.values()) {
+      if (!Array.isArray(mod.userTables)) {
+        throw new Error(`module ${mod.key} does not declare userTables`);
+      }
+      tables.push(...mod.userTables);
+    }
+    return tables;
+  }
+
   list() {
     return [...this.modules.values()];
   }
