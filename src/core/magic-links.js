@@ -1,0 +1,196 @@
+// Magic-link sign-in: the product's auth UX. No passwords anywhere.
+//
+//   POST /auth/magic-link { email }  -> always the same generic 200 for
+//      any well-formed email (no account enumeration). Creates a
+//      single-use link (15-minute expiry, only its SHA-256 hash stored
+//      in core_magic_links) and emails it. Rate limits: 5 links per
+//      email per hour, 20 per request IP per hour; over the limit the
+//      response is still the generic 200, but nothing is created/sent.
+//   GET /auth/verify?token=...       -> on success marks the link used,
+//      find-or-creates the user by email, and issues a normal API token
+//      (core/auth.js issueToken, label "magic-link") shown exactly once:
+//      an HTML page by default, or JSON when the request asks for JSON
+//      (Accept: application/json). authenticate() is unchanged: it only
+//      ever resolves token -> user, no matter how the token was issued.
+//
+// Email goes through the Cloudflare Email Sending binding (env.EMAIL,
+// see wrangler.toml). Without the binding (local dev) the link is logged
+// to the console instead. The token NEVER appears in an API response.
+
+import { first, run, all } from "./db.js";
+import { createUser, issueToken, sha256Hex } from "./auth.js";
+import { badRequest, jsonResponse } from "./errors.js";
+
+export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000;
+export const MAGIC_LINK_PER_EMAIL_PER_HOUR = 5;
+export const MAGIC_LINK_PER_IP_PER_HOUR = 20;
+
+// Sender address for sign-in mail; overridable via env.AUTH_SENDER_EMAIL.
+export const FROM_EMAIL = "auth@txe.app";
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function htmlResponse(status, body) {
+  return new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+function baseUrl(env) {
+  return (env?.APP_BASE_URL ?? "https://toolbox.txe.app").replace(/\/+$/, "");
+}
+
+// Send the sign-in email via the EMAIL send_email binding when present;
+// otherwise (local dev) log the link so it can be copy-pasted from the
+// console. Never throws for a missing binding.
+export async function sendMagicLinkEmail(env, email, link) {
+  const text = [
+    "Sign in to Toolbox",
+    "",
+    "Open this link to sign in and get your access token:",
+    "",
+    link,
+    "",
+    "The link expires in 15 minutes and can only be used once.",
+    "If you did not request it, you can ignore this email.",
+    "",
+  ].join("\n");
+  const html = `<!doctype html>
+<html><body style="font-family: system-ui, sans-serif; line-height: 1.5;">
+<h1 style="font-size: 1.25rem;">Sign in to Toolbox</h1>
+<p>Open this link to sign in and get your access token:</p>
+<p><a href="${escapeHtml(link)}">Sign in to Toolbox</a></p>
+<p>The link expires in 15 minutes and can only be used once.<br>
+If you did not request it, you can ignore this email.</p>
+</body></html>`;
+  if (env?.EMAIL && typeof env.EMAIL.send === "function") {
+    await env.EMAIL.send({
+      from: { email: env?.AUTH_SENDER_EMAIL ?? FROM_EMAIL, name: "Toolbox" },
+      to: email,
+      subject: "Your Toolbox sign-in link",
+      text,
+      html,
+    });
+  } else {
+    console.log(`[magic-link] EMAIL binding not configured; sign-in link for ${email}: ${link}`);
+  }
+}
+
+async function countSince(db, column, value, sinceIso) {
+  if (value === null || value === undefined) return 0;
+  const rows = await all(
+    db,
+    `SELECT COUNT(*) AS n FROM core_magic_links WHERE ${column} = ? AND created_at > ?`,
+    value, sinceIso,
+  );
+  return rows[0]?.n ?? 0;
+}
+
+// POST /auth/magic-link handler (public, like /health).
+export async function handleMagicLinkRequest(db, env, request) {
+  let body = null;
+  try {
+    body = await request.json();
+  } catch {
+    body = null;
+  }
+  const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+  if (!EMAIL_RE.test(email) || email.length > 254) {
+    throw badRequest("email must be a valid email address");
+  }
+
+  const ip = request.headers.get("cf-connecting-ip")
+    ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
+    ?? null;
+  const now = new Date();
+  const hourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
+
+  const perEmail = await countSince(db, "email", email, hourAgo);
+  const perIp = await countSince(db, "request_ip", ip, hourAgo);
+  if (perEmail >= MAGIC_LINK_PER_EMAIL_PER_HOUR || perIp >= MAGIC_LINK_PER_IP_PER_HOUR) {
+    // Over the limit: same generic response, but create and send nothing.
+    return jsonResponse(200, { ok: true });
+  }
+
+  const token = `ml_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
+  await run(
+    db,
+    `INSERT INTO core_magic_links (id, email, token_hash, created_at, expires_at, used_at, request_ip)
+     VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+    crypto.randomUUID(), email, await sha256Hex(token), now.toISOString(),
+    new Date(now.getTime() + MAGIC_LINK_TTL_MS).toISOString(), ip,
+  );
+
+  const link = `${baseUrl(env)}/auth/verify?token=${token}`;
+  try {
+    await sendMagicLinkEmail(env, email, link);
+  } catch (err) {
+    // Delivery failure must not change the response (it would leak
+    // account/system state); the user can simply request another link.
+    console.error(`[magic-link] failed to send sign-in email: ${err?.message ?? err}`);
+  }
+  return jsonResponse(200, { ok: true });
+}
+
+function verifyErrorPage(wantsJson) {
+  if (wantsJson) {
+    return jsonResponse(400, {
+      error: { code: "invalid_magic_link", message: "sign-in link is invalid or expired" },
+    });
+  }
+  return htmlResponse(400, `<!doctype html>
+<html><head><title>Toolbox sign-in</title></head>
+<body style="font-family: system-ui, sans-serif; line-height: 1.5; max-width: 40rem; margin: 2rem auto; padding: 0 1rem;">
+<h1>Sign-in link invalid or expired</h1>
+<p>This sign-in link is invalid or has expired. Sign-in links expire after
+15 minutes and can only be used once.</p>
+<p>Request a fresh link and try again.</p>
+</body></html>`);
+}
+
+// GET /auth/verify handler (public, like /health). Returns an HTML page
+// by default, or JSON when the request asks for JSON.
+export async function handleMagicLinkVerify(db, request) {
+  const url = new URL(request.url);
+  const wantsJson = (request.headers.get("accept") ?? "").includes("application/json");
+  const token = url.searchParams.get("token") ?? "";
+  if (!token) return verifyErrorPage(wantsJson);
+  const row = await first(db, "SELECT * FROM core_magic_links WHERE token_hash = ?", await sha256Hex(token));
+  const nowIso = new Date().toISOString();
+  if (!row || row.used_at !== null || row.expires_at <= nowIso) return verifyErrorPage(wantsJson);
+
+  // Single use: claim the link atomically; if someone else claimed it
+  // first, the update touches no rows and the link is dead.
+  const claimed = await run(
+    db,
+    "UPDATE core_magic_links SET used_at = ? WHERE id = ? AND used_at IS NULL",
+    nowIso, row.id,
+  );
+  if ((claimed.meta?.changes ?? 0) !== 1) return verifyErrorPage(wantsJson);
+
+  let user = await first(db, "SELECT * FROM core_users WHERE email = ? ORDER BY id LIMIT 1", row.email);
+  if (!user) {
+    user = await createUser(db, { name: row.email.split("@")[0], email: row.email });
+  }
+  const apiToken = await issueToken(db, user.id, "magic-link");
+
+  if (wantsJson) {
+    return jsonResponse(200, { ok: true, email: row.email, token: apiToken });
+  }
+  return htmlResponse(200, `<!doctype html>
+<html><head><title>Toolbox sign-in</title></head>
+<body style="font-family: system-ui, sans-serif; line-height: 1.5; max-width: 40rem; margin: 2rem auto; padding: 0 1rem;">
+<h1>You are signed in</h1>
+<p>Signed in as <strong>${escapeHtml(row.email)}</strong>. Your Toolbox access token is:</p>
+<pre style="background: #f4f4f4; padding: 1rem; overflow-x: auto; user-select: all;">${escapeHtml(apiToken)}</pre>
+<p><strong>Copy this token now. It will not be shown again.</strong></p>
+<p>Add it to your assistant's configuration as the bearer token for the
+Toolbox MCP endpoint (<code>https://toolbox.txe.app/mcp</code>), for
+example as an <code>Authorization: Bearer &lt;token&gt;</code> header.
+If you lose it, just request a new sign-in link.</p>
+</body></html>`);
+}

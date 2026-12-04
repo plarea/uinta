@@ -20,3 +20,11 @@ binding = "DB"
 database_name = "toolbox"
 database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID" # <-- replace after `wrangler d1 create toolbox`
 migrations_dir = "migrations"
+
+# Email Sending binding: magic-link sign-in mail is sent via env.EMAIL
+# (core/magic-links.js). Requires the one-time Email Sending domain
+# onboarding for txe.app in the Cloudflare dashboard (SPF/DKIM/DMARC —
+# see docs/infrastructure.md). Local dev has no binding; the app detects
+# that and logs sign-in links to the console instead.
+[[send_email]]
+name = "EMAIL"
