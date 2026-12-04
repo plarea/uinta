@@ -18,6 +18,9 @@ after release. The spec is public too — see [`docs/`](docs/).
 
 - **Core**: multi-tenancy (`user_id` on every user-data table), per-user
   bearer-token auth, tool registry with per-user enablement.
+- **Sign-in**: magic links (no passwords), browser sessions for the
+  account pages, and OAuth 2.1 for directory-style MCP clients —
+  existing `tb_` bearer tokens keep working throughout.
 - **Calories**: implemented to the public contracts in
   [`docs/contracts.md`](docs/contracts.md) — `log_entry`, `get_today`,
   `get_range`, `search_food`, `log_weight`, `undo_last`, `delete_entry`,
@@ -32,14 +35,14 @@ after release. The spec is public too — see [`docs/`](docs/).
 - [`docs/contracts.md`](docs/contracts.md) — the full MCP/REST contracts
   for core + calories, including invariants.
 - [`docs/tenancy-and-auth.md`](docs/tenancy-and-auth.md) — tenancy rules,
-  tool enablement, magic-link sign-in, and where OAuth slots in later.
+  tool enablement, magic-link sign-in, browser sessions, and OAuth 2.1.
 - [`docs/infrastructure.md`](docs/infrastructure.md) — the Cloudflare
   resources, how to bootstrap them, and how to re-run setup safely.
 
 ## Run locally (no dependencies, Node >= 22)
 
 ```sh
-npm test          # 51 tests: contracts, tenant isolation, registry/auth, magic links, module enablement
+npm test          # 73 tests: contracts, tenant isolation, registry/auth, magic links, module enablement, sessions, OAuth
 npm run seed      # creates ./toolbox-dev.db, prints local dev tokens
 npm run dev       # http://localhost:8787 (PORT / TOOLBOX_DB overridable)
 ```
@@ -68,17 +71,21 @@ Sign-in is by **magic link** — no passwords. `POST /auth/magic-link`
 with an email always returns the same generic `200` (no account
 enumeration), emails a single-use link that expires in 15 minutes, and
 opening it (`GET /auth/verify`) find-or-creates your user and shows a
-bearer token exactly once. Only SHA-256 hashes of both the link token
-and the API token are ever stored (`core_magic_links`,
-`core_api_tokens`).
+bearer token exactly once. Only SHA-256 hashes of the link token, the
+API token, and the session token are ever stored (`core_magic_links`,
+`core_api_tokens`, `core_sessions`).
 
-Every API/MCP request then requires `Authorization: Bearer <token>`.
-Tokens are per-user and revocable. Email is sent via the Cloudflare
-Email Sending binding (`env.EMAIL`); in local dev the link is logged
-to the console instead. An OAuth 2.1 wrapper (with the magic link as
-its login step) is future work, only for directory-listed MCP clients —
-the auth middleware already just resolves token → user, so nothing
-downstream changes. See
+Verify also starts a **browser session** (30-day `HttpOnly` cookie),
+which powers the account page at `/connect`: module toggles, and
+listing / minting / revoking API tokens (`/api/v1/tokens`). API and
+MCP requests authenticate with `Authorization: Bearer <token>` —
+either a per-user `tb_` token (per-user, revocable) or an **OAuth 2.1
+access token**: OAuth is provided by Cloudflare's
+`@cloudflare/workers-oauth-provider` for MCP clients that sign in
+instead of pasting a token, with the magic link as its login step and
+module enablement as the permission layer for every credential kind.
+Email is sent via the Cloudflare Email Sending binding (`env.EMAIL`);
+in local dev the link is logged to the console instead. See
 [`docs/tenancy-and-auth.md`](docs/tenancy-and-auth.md).
 
 ## Env
@@ -92,17 +99,20 @@ downstream changes. See
 ## Layout
 
 ```
-src/index.js            Worker entry: REST routing + MCP endpoint
-src/core/               auth, registry, db helpers, time (America/Denver), errors
+src/worker.js           deployed Worker entry: the OAuth provider wrapping the app
+src/index.js            app entry for local dev/tests (REST routing + MCP endpoint)
+src/app.js              the application (routes, account API, MCP)
+src/oauth.js            OAuth 2.1 provider wiring + authorize/consent endpoint
+src/core/               auth, sessions, registry, db helpers, time (America/Denver), errors
 src/tools/calories/     calories module (+ upstream providers)
 src/tools/{tasks,expenses,maintenance}/   stubs
-src/local/              node:sqlite D1 adapter, dev server, seed script
+src/local/              node:sqlite D1 adapter, in-memory KV stub, dev server, seed script
 migrations/             D1 migrations (core_, cal_ prefixed tables)
 tests/                  node:test suites
 docs/                   architecture, contracts, tenancy/auth, infrastructure
-scripts/setup-infra.sh  idempotent infrastructure bootstrap (D1, migrations, deploy, verify)
+scripts/setup-infra.sh  idempotent infrastructure bootstrap (D1, KV, migrations, deploy, verify)
 .github/workflows/      CI (tests on PR/push) + Deploy + Setup (manual bootstrap)
-wrangler.toml           Worker route (toolbox.txe.app) + D1 binding
+wrangler.toml           Worker route (toolbox.txe.app) + D1 and KV bindings
 ```
 
 ## CI/CD
@@ -111,7 +121,8 @@ wrangler.toml           Worker route (toolbox.txe.app) + D1 binding
   install, syntax check (no typechecker is configured; the codebase is
   plain ESM JavaScript with no build step), and the full test suite.
 - **Deploy** (`.github/workflows/deploy.yml`): on push to `main` or
-  manual dispatch — runs the tests, applies D1 migrations
+  manual dispatch — runs the tests, resolves the D1 and KV ids by
+  name/title, applies D1 migrations
   (`wrangler d1 migrations apply toolbox --remote`), then deploys the
   Worker, using the official `cloudflare/wrangler-action`.
 - **Setup infrastructure** (`.github/workflows/setup.yml`): runs the
@@ -124,7 +135,7 @@ wrangler.toml           Worker route (toolbox.txe.app) + D1 binding
 
 | Secret | What it is |
 | --- | --- |
-| `CLOUDFLARE_API_TOKEN` | Cloudflare API token with Workers Scripts + D1 edit permissions for the account |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API token with Workers Scripts + D1 + Workers KV Storage edit permissions for the account |
 | `CLOUDFLARE_ACCOUNT_ID` | The Cloudflare account ID that owns the Worker and D1 database |
 
 These can be set at repository or organization level. No other secrets
@@ -135,20 +146,22 @@ are needed; `USDA_API_KEY`, if used, is a Worker secret set with
 
 ```sh
 wrangler login            # or export CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID
-npm run setup:infra       # creates D1, writes database_id into wrangler.toml,
-                          # applies migrations, deploys, health-checks
+npm run setup:infra       # creates D1 + the OAuth KV namespace, writes their
+                          # ids into wrangler.toml, applies migrations,
+                          # deploys, health-checks
 ```
 
 The script (`scripts/setup-infra.sh`) is idempotent — safe to re-run
 any time — and supports `--dry-run` and `--no-deploy`. The same
 bootstrap is available in GitHub Actions as the
 **Setup infrastructure** workflow, which also re-runs automatically
-whenever the infrastructure definitions change on `main`. The `database_id` in the committed
-`wrangler.toml` stays a clearly marked placeholder on purpose: the real
-id is a random UUID assigned at creation, and both the setup script and
-the Deploy workflow resolve it by database name at run time
-(`wrangler d1 list --json` always returns `uuid` + `name`). Full
-details: [`docs/infrastructure.md`](docs/infrastructure.md).
+whenever the infrastructure definitions change on `main`. The resource
+ids in the committed `wrangler.toml` stay clearly marked placeholders
+on purpose: the real ids are random UUIDs assigned at creation, and
+both the setup script and the Deploy workflow resolve them by name at
+run time (`wrangler d1 list --json` returns `uuid` + `name`;
+`wrangler kv namespace list` returns `id` + `title`). Full details:
+[`docs/infrastructure.md`](docs/infrastructure.md).
 
 ## License
 
