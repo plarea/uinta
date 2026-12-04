@@ -95,6 +95,23 @@ export async function deleteUserAccount(db, env, user, registry) {
     statements.push(
       db.prepare("DELETE FROM core_magic_links WHERE email = ?").bind(user.email));
   }
+  // Invites (L4, #53): rows naming this user as the INVITEE (by email
+  // or by accepted_user_id) are the user's own data and are deleted.
+  // Rows the user SENT to other people survive — a third party's
+  // pending invite must not die with its sender's account — but are
+  // anonymized: created_by is nulled (migration 0012) so no row keeps
+  // the deleted user's id, which id reuse (H3, #41) could otherwise
+  // re-point at a different, later user.
+  if (user.email) {
+    statements.push(
+      db.prepare("DELETE FROM core_invites WHERE email = ? OR accepted_user_id = ?")
+        .bind(user.email, user.id));
+  } else {
+    statements.push(
+      db.prepare("DELETE FROM core_invites WHERE accepted_user_id = ?").bind(user.id));
+  }
+  statements.push(
+    db.prepare("UPDATE core_invites SET created_by = NULL WHERE created_by = ?").bind(user.id));
   statements.push(db.prepare("DELETE FROM core_users WHERE id = ?").bind(user.id));
   // One batch = one transaction: if any delete fails, nothing is
   // deleted (the pre-#40 code deleted table by table and stranded a
