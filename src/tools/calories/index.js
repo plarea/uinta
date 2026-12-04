@@ -4,7 +4,7 @@
 // scoped by user_id, and settings/weights/entries are per-user. The shared
 // foods_cache stays global (public nutrition data, no user data in it).
 
-import { all, first, run } from "../../core/db.js";
+import { all, batch, first, run } from "../../core/db.js";
 import { badRequest, notFound, HttpError } from "../../core/errors.js";
 import { sha256Hex } from "../../core/auth.js";
 import { addDays, daysBetween, denverDate, isValidDateStr } from "../../core/time.js";
@@ -71,8 +71,8 @@ function settingsShape(row) {
 }
 
 // Totals are ALWAYS derived from non-deleted entries. Never stored.
-async function dayTotals(db, userId, date) {
-  const row = await first(
+async function dayAggregateRow(db, userId, date) {
+  return first(
     db,
     `SELECT COALESCE(SUM(kcal),0) AS kcal, COALESCE(SUM(protein_g),0) AS protein_g,
             COALESCE(SUM(carbs_g),0) AS carbs_g, COALESCE(SUM(fat_g),0) AS fat_g,
@@ -80,7 +80,9 @@ async function dayTotals(db, userId, date) {
        FROM cal_entries WHERE user_id = ? AND date = ? AND deleted_at IS NULL`,
     userId, date,
   );
-  const settings = await getSettingsRow(db, userId);
+}
+
+function shapeDayTotals(row, settings, date) {
   const kcal = row.kcal;
   return {
     date,
@@ -95,6 +97,12 @@ async function dayTotals(db, userId, date) {
     remaining_kcal: settings.target_kcal === null ? null : settings.target_kcal - kcal,
     target_protein_g: settings.target_protein_g,
   };
+}
+
+async function dayTotals(db, userId, date) {
+  const row = await dayAggregateRow(db, userId, date);
+  const settings = await getSettingsRow(db, userId);
+  return shapeDayTotals(row, settings, date);
 }
 
 async function entriesForDate(db, userId, date) {
@@ -138,14 +146,20 @@ async function idemLookup(db, userId, operation, key, payload) {
   return { hash, replay: { status: 200, body } };
 }
 
-async function idemStore(db, userId, operation, key, hash, status, body) {
-  if (!key) return;
-  await run(
-    db,
+// The idempotency record as a prepared statement (A6, #59), so the
+// caller can commit it in the same atomic batch as the write it
+// belongs to. Null when no key was supplied.
+function idemStatement(db, userId, operation, key, hash, status, body) {
+  if (!key) return null;
+  return db.prepare(
     `INSERT INTO cal_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    userId, operation, key, hash, status, JSON.stringify(body), new Date().toISOString(),
-  );
+  ).bind(userId, operation, key, hash, status, JSON.stringify(body), new Date().toISOString());
+}
+
+// Commit a module write and its idempotency record atomically (A6).
+async function commitWrite(db, statements) {
+  await batch(db, statements.filter(Boolean));
 }
 
 // ---------- operations (shared by REST and MCP) ----------
@@ -193,17 +207,31 @@ async function logEntry(ctx, args) {
     created_at: now,
     deleted_at: null,
   };
-  await run(
-    db,
-    `INSERT INTO cal_entries (id, user_id, date, occurred_at, meal, description, quantity,
-       serving_label, kcal, protein_g, carbs_g, fat_g, source, upc, food_ref, note, created_at, deleted_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-    entry.id, user.id, entry.date, entry.occurred_at, entry.meal, entry.description,
-    entry.quantity, entry.serving_label, nut.kcal, nut.protein_g, nut.carbs_g, nut.fat_g,
-    entry.source, entry.upc, entry.food_ref, entry.note, entry.created_at,
-  );
-  const body = { entry, today: await dayTotals(db, user.id, date), idempotent_replay: false };
-  await idemStore(db, user.id, "log_entry", args.idempotency_key, idem?.hash, 201, body);
+  // The response's `today` must include the new entry, and the entry
+  // plus its idempotency record commit in ONE batch (A6, #59) — so
+  // the totals are shaped from the pre-insert aggregate plus this
+  // entry's own contribution, which is exactly what dayTotals would
+  // derive after the insert (same shaping function).
+  const aggregate = await dayAggregateRow(db, user.id, date);
+  const settings = await getSettingsRow(db, user.id);
+  const today = shapeDayTotals({
+    kcal: aggregate.kcal + nut.kcal,
+    protein_g: aggregate.protein_g + nut.protein_g,
+    carbs_g: aggregate.carbs_g + nut.carbs_g,
+    fat_g: aggregate.fat_g + nut.fat_g,
+    entry_count: aggregate.entry_count + 1,
+  }, settings, date);
+  const body = { entry, today, idempotent_replay: false };
+  await commitWrite(db, [
+    db.prepare(
+      `INSERT INTO cal_entries (id, user_id, date, occurred_at, meal, description, quantity,
+         serving_label, kcal, protein_g, carbs_g, fat_g, source, upc, food_ref, note, created_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+    ).bind(entry.id, user.id, entry.date, entry.occurred_at, entry.meal, entry.description,
+      entry.quantity, entry.serving_label, nut.kcal, nut.protein_g, nut.carbs_g, nut.fat_g,
+      entry.source, entry.upc, entry.food_ref, entry.note, entry.created_at),
+    idemStatement(db, user.id, "log_entry", args.idempotency_key, idem?.hash, 201, body),
+  ]);
   return { status: 201, body };
 }
 
@@ -278,23 +306,29 @@ async function logWeight(ctx, args = {}) {
 
   const existing = await first(db, "SELECT * FROM cal_weights WHERE user_id = ? AND date = ?", user.id, date);
   const now = new Date().toISOString();
-  if (existing) {
-    await run(db, "UPDATE cal_weights SET weight_lb = ?, updated_at = ? WHERE user_id = ? AND date = ?",
-      args.weight_lb, now, user.id, date);
-  } else {
-    await run(db, "INSERT INTO cal_weights (user_id, date, weight_lb, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-      user.id, date, args.weight_lb, now, now);
-  }
+  // The 7-day trend must include the new weight, and the upsert plus
+  // its idempotency record commit in ONE batch (A6, #59) — so the
+  // window is read BEFORE the write and this date's contribution is
+  // applied in memory (replace when the date already has a row, the
+  // upsert's semantics; append otherwise).
   const from7 = addDays(date, -6);
   const rows = await all(
     db,
-    "SELECT weight_lb FROM cal_weights WHERE user_id = ? AND date >= ? AND date <= ?",
+    "SELECT date, weight_lb FROM cal_weights WHERE user_id = ? AND date >= ? AND date <= ?",
     user.id, from7, date,
   );
-  const avg = rows.length ? round1(rows.reduce((s, r) => s + r.weight_lb, 0) / rows.length) : null;
+  const adjusted = rows.filter((r) => r.date !== date).map((r) => r.weight_lb);
+  adjusted.push(args.weight_lb);
+  const avg = adjusted.length ? round1(adjusted.reduce((sum, w) => sum + w, 0) / adjusted.length) : null;
   const body = { weight: { date, weight_lb: args.weight_lb }, trend_7d_avg_lb: avg };
   const status = existing ? 200 : 201;
-  await idemStore(db, user.id, "log_weight", args.idempotency_key, idem?.hash, status, body);
+  await commitWrite(db, [
+    db.prepare(
+      `INSERT INTO cal_weights (user_id, date, weight_lb, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, date) DO UPDATE SET weight_lb = excluded.weight_lb, updated_at = excluded.updated_at`,
+    ).bind(user.id, date, args.weight_lb, now, now),
+    idemStatement(db, user.id, "log_weight", args.idempotency_key, idem?.hash, status, body),
+  ]);
   return { status, body };
 }
 

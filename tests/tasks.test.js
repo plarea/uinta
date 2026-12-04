@@ -370,3 +370,36 @@ test("registry: tasks tools and routes appear only when the module is enabled", 
   assert.equal(aNames.length, 17);
   for (const name of TASK_TOOLS) assert.ok(aNames.includes(name), `A sees ${name}`);
 });
+
+test("A6 (#59): a module create is atomic — an injected mid-batch failure writes neither row", async () => {
+  const { createLocalDb, applyMigrations } = await import("../src/local/d1-adapter.js");
+  const { createUser, issueToken } = await import("../src/core/auth.js");
+  const { createApp, registry } = await import("../src/index.js");
+  const { all } = await import("../src/core/db.js");
+  const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, MIGRATIONS);
+  const user = await createUser(db, { name: "Atomic" });
+  await registry.setEnabled(db, user.id, "tasks", true);
+  const token = await issueToken(db, user.id, "test");
+  // Wrap the db so every batch gains a failing final statement.
+  const failingDb = {
+    prepare: (sql) => db.prepare(sql),
+    exec: (sql) => db.exec(sql),
+    batch: (statements) => db.batch([
+      ...statements,
+      db.prepare("INSERT INTO table_that_does_not_exist (id) VALUES (1)").bind(),
+    ]),
+  };
+  const app = createApp({ db: failingDb, env: {} });
+  const res = await app.handle(new Request("http://test/api/v1/tasks/lists", {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ name: "Doomed list", idempotency_key: "atomic-1" }),
+  }));
+  assert.equal(res.status, 500);
+  assert.equal((await all(db, "SELECT COUNT(*) AS n FROM task_lists WHERE user_id = ?", user.id))[0].n, 0,
+    "the list insert rolled back with the batch");
+  assert.equal((await all(db, "SELECT COUNT(*) AS n FROM task_idempotency WHERE user_id = ?", user.id))[0].n, 0,
+    "no idempotency record survived either");
+});

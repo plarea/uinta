@@ -402,3 +402,24 @@ test("denver day range: DST boundaries land on local midnights", async () => {
   assert.equal(fall.start, "2026-11-01T06:00:00.000Z"); // midnight MDT
   assert.equal(fall.end, "2026-11-02T07:00:00.000Z"); // midnight MST (25h day)
 });
+
+test("A6 (#59): a settings patch is atomic — an injected mid-batch failure applies nothing", async () => {
+  const { db } = await setup();
+  const { updateSettings, parseSettings, getSettings } = await import("../src/core/observability.js");
+  const { badRequest } = await import("../src/core/errors.js");
+  const before = parseSettings(await getSettings(db));
+  const failingDb = {
+    prepare: (sql) => db.prepare(sql),
+    batch: (statements) => db.batch([
+      ...statements,
+      db.prepare("UPDATE table_that_does_not_exist SET value = 'x'").bind(),
+    ]),
+  };
+  await assert.rejects(() =>
+    updateSettings(failingDb, { signups_enabled: false, daily_call_cap: 42 }, badRequest));
+  assert.deepEqual(parseSettings(await getSettings(db)), before, "no setting changed");
+  // And a valid patch still applies whole.
+  const after = await updateSettings(db, { signups_enabled: false, daily_call_cap: 42 }, badRequest);
+  assert.equal(after.signups_enabled, false);
+  assert.equal(after.daily_call_cap, 42);
+});
