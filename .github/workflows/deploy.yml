@@ -1,24 +1,47 @@
 name: Deploy
 
-# The single production pipeline for Toolbox:
+# The single delivery pipeline for Toolbox (staging lane, issue #23):
 #
 #   verify  ->  infra (Terraform, only when infra inputs changed)
-#           ->  deploy (wrangler; needs infra success OR infra skipped)
+#           ->  deploy-staging  ->  smoke  ->  deploy-production
 #
-# Terraform (infra/) owns RESOURCE CREATION: the D1 database `toolbox`
-# and the KV namespace `toolbox-oauth`, both adopted by one-time import
-# (scripts/terraform-import.sh) and never recreated. Wrangler owns the
-# Worker code deploy and the D1 schema migrations. The deploy job
-# renders wrangler.toml from wrangler.toml.template using the ids from
-# `terraform output`, so the Worker always binds to the resources
-# Terraform manages. The committed wrangler.toml keeps placeholder ids
+# There is NO other path to production: production is deployed only
+# by the last job of this pipeline, only after the deterministic
+# smoke suite (scripts/smoke.mjs) passes against the staging
+# deployment of the exact same commit. workflow_dispatch runs this
+# same full pipeline; there is no production-only entry point.
+#
+# Terraform (infra/) owns RESOURCE CREATION: the D1 databases
+# `toolbox` and `toolbox-staging` and the KV namespaces `toolbox-oauth`
+# and `toolbox-oauth-staging`, adopted by one-time import where they
+# predate Terraform (scripts/terraform-import.sh) and never recreated.
+# Wrangler owns the Worker code deploys and the D1 schema migrations.
+# Each deploy job renders its wrangler.toml from its template
+# (wrangler.toml.template for production, wrangler.staging.toml
+# .template for staging) using the ids from `terraform output`, via
+# scripts/render-wrangler.mjs. The production render is guarded: the
+# render fails if TEST_OUTBOX (the staging-only test outbox var) ever
+# appears in it. The committed wrangler.toml keeps placeholder ids
 # and is only used for local dev (local emulation tolerates them).
+#
+# Staging is a fully isolated second deployment: hostname
+# staging.toolbox.txe.app, its own D1 + KV, ADMIN_EMAIL set to the
+# owner, signups asserted open (scripts/staging-settings.sql — the
+# smoke suite creates its own account through the real magic-link
+# flow), and TEST_OUTBOX=1 so that flow is readable by the suite. It
+# is meant to sit behind Cloudflare Access (identity for humans, a
+# service token for CI); see STAGING_REPORT.md for the Access status
+# and the exact secrets that requires.
 #
 # Required secrets (repository or organization level):
 #   CLOUDFLARE_API_TOKEN          - Workers + D1 + Workers KV edit
 #   CLOUDFLARE_ACCOUNT_ID         - the account that owns the resources
 #   TF_STATE_R2_ACCESS_KEY_ID     - R2 key for the shared terraform-state
 #   TF_STATE_R2_SECRET_ACCESS_KEY   bucket (state backend only)
+#   CF_ACCESS_CLIENT_ID           - Access service token for staging
+#   CF_ACCESS_CLIENT_SECRET         (optional until Access is enabled;
+#                                    the smoke + health steps send the
+#                                    headers only when both are set)
 # One-time bootstrap for the state bucket + R2 token: see
 # docs/infrastructure.md. Until those secrets exist, the infra job
 # cannot init and this pipeline cannot deploy.
@@ -28,8 +51,8 @@ on:
   push:
     branches: [main]
 
-# Never run two production pipelines at once; let an in-flight one
-# finish (it may be mid-apply).
+# Never run two pipelines at once; let an in-flight one finish (it may
+# be mid-apply or mid-promotion).
 concurrency:
   group: deploy-production
   cancel-in-progress: false
@@ -73,8 +96,9 @@ jobs:
             infra:
               - 'infra/**'
               - 'wrangler.toml.template'
-              - 'migrations/**'
+              - 'wrangler.staging.toml.template'
               - 'scripts/terraform-import.sh'
+              - 'scripts/render-wrangler.mjs'
               - '.github/workflows/deploy.yml'
 
       - name: Decide whether the infra job runs
@@ -144,19 +168,23 @@ jobs:
       - name: Terraform apply
         run: terraform apply -input=false -auto-approve
 
-      # Surface the resource ids as a job output for the deploy job.
-      # (A skipped infra job produces no outputs; the deploy job then
-      # reads the ids from state itself — see its init step.)
+      # Surface the resource ids as job outputs for the deploy jobs.
+      # (A skipped infra job produces no outputs; the deploy jobs then
+      # read the ids from state themselves — see their init steps.)
       - name: Export resource ids
         id: outputs
         run: |
           echo "d1_database_id=$(terraform output -raw d1_database_id)" >> "$GITHUB_OUTPUT"
           echo "kv_namespace_id=$(terraform output -raw kv_namespace_id)" >> "$GITHUB_OUTPUT"
+          echo "staging_d1_database_id=$(terraform output -raw staging_d1_database_id)" >> "$GITHUB_OUTPUT"
+          echo "staging_kv_namespace_id=$(terraform output -raw staging_kv_namespace_id)" >> "$GITHUB_OUTPUT"
     outputs:
       d1_database_id: ${{ steps.outputs.outputs.d1_database_id }}
       kv_namespace_id: ${{ steps.outputs.outputs.kv_namespace_id }}
+      staging_d1_database_id: ${{ steps.outputs.outputs.staging_d1_database_id }}
+      staging_kv_namespace_id: ${{ steps.outputs.outputs.staging_kv_namespace_id }}
 
-  deploy:
+  deploy-staging:
     needs: [verify, changes, infra]
     # Run when verify passed AND infra either succeeded or was skipped
     # (no infra inputs changed). A FAILED or CANCELLED infra — or a
@@ -169,6 +197,148 @@ jobs:
       needs.verify.result == 'success' &&
       needs.changes.result == 'success' &&
       (needs.infra.result == 'success' || needs.infra.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      # Read the resource ids. When the infra job ran in this pipeline,
+      # prefer its outputs; when it was skipped, read them from state
+      # with a read-only init (no apply ever happens in this job).
+      - name: Resolve resource ids
+        id: ids
+        env:
+          FROM_INFRA_STAGING_D1: ${{ needs.infra.outputs.staging_d1_database_id }}
+          FROM_INFRA_STAGING_KV: ${{ needs.infra.outputs.staging_kv_namespace_id }}
+        working-directory: infra
+        run: |
+          if [ -n "$FROM_INFRA_STAGING_D1" ] && [ -n "$FROM_INFRA_STAGING_KV" ]; then
+            echo "staging_d1_database_id=$FROM_INFRA_STAGING_D1" >> "$GITHUB_OUTPUT"
+            echo "staging_kv_namespace_id=$FROM_INFRA_STAGING_KV" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cat > backend.hcl <<EOF
+          endpoints = {
+            s3 = "https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          }
+          EOF
+          terraform init -input=false -backend-config=backend.hcl
+          echo "staging_d1_database_id=$(terraform output -raw staging_d1_database_id)" >> "$GITHUB_OUTPUT"
+          echo "staging_kv_namespace_id=$(terraform output -raw staging_kv_namespace_id)" >> "$GITHUB_OUTPUT"
+
+      # Render the runner's wrangler.toml from the STAGING template
+      # (worker name toolbox-staging, staging route, staging bindings,
+      # TEST_OUTBOX=1). Written over ./wrangler.toml in the runner
+      # workspace only; the committed file is untouched.
+      - name: Render staging wrangler.toml from template
+        env:
+          STAGING_D1_DATABASE_ID: ${{ steps.ids.outputs.staging_d1_database_id }}
+          STAGING_KV_NAMESPACE_ID: ${{ steps.ids.outputs.staging_kv_namespace_id }}
+        run: |
+          node scripts/render-wrangler.mjs wrangler.staging.toml.template wrangler.toml \
+            "STAGING_D1_DATABASE_ID=$STAGING_D1_DATABASE_ID" \
+            "STAGING_KV_NAMESPACE_ID=$STAGING_KV_NAMESPACE_ID"
+          grep -E '^(name|database_id|id) =' wrangler.toml
+
+      # Apply D1 migrations to the STAGING database BEFORE the new
+      # Worker code goes live, so the code never runs against an
+      # older schema.
+      - name: Apply D1 migrations (staging)
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: d1 migrations apply toolbox-staging --remote
+
+      # Assert staging's signup setting (open — the smoke suite
+      # creates its own account; see scripts/staging-settings.sql).
+      - name: Assert staging settings
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: d1 execute toolbox-staging --remote --file scripts/staging-settings.sql
+
+      - name: Deploy staging Worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # No command = `wrangler deploy` with the rendered (staging)
+          # wrangler.toml: route staging.toolbox.txe.app, workers.dev
+          # disabled, bindings DB/OAUTH_KV to the staging resources.
+
+      - name: Staging health check
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          args=()
+          if [ -n "$CF_ACCESS_CLIENT_ID" ] && [ -n "$CF_ACCESS_CLIENT_SECRET" ]; then
+            args=(-H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET")
+          fi
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "${args[@]}" https://staging.toolbox.txe.app/health || true)
+            echo "attempt $i: HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 10
+          done
+          echo "staging health check never returned 200" >&2
+          exit 1
+
+  smoke:
+    needs: [deploy-staging]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SMOKE_BASE_URL: https://staging.toolbox.txe.app
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The promotion gate: fixed assertions against the staging
+      # deployment of this exact commit (scripts/smoke.mjs — no
+      # dependencies, plain node). A failure here fails the run and
+      # production is never deployed.
+      - name: Run smoke suite against staging
+        run: node scripts/smoke.mjs
+
+  deploy-production:
+    needs: [verify, changes, infra, smoke]
+    # The promotion: runs only when the smoke suite passed against
+    # staging (which itself required verify + infra success/skip).
+    # Everything below is the pre-staging-lane production deploy,
+    # unchanged: same render (plus the TEST_OUTBOX guard), same
+    # migrations, same deploy, same health check.
+    if: >-
+      always() &&
+      needs.verify.result == 'success' &&
+      needs.changes.result == 'success' &&
+      (needs.infra.result == 'success' || needs.infra.result == 'skipped') &&
+      needs.smoke.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -220,15 +390,17 @@ jobs:
       # The committed wrangler.toml (placeholder ids, local dev) is not
       # touched; wrangler in this job reads the rendered file because it
       # is written over ./wrangler.toml in the runner workspace only.
+      # The --forbid guard fails this step if TEST_OUTBOX (staging
+      # only) ever appears in a production render.
       - name: Render wrangler.toml from template
         env:
           D1_DATABASE_ID: ${{ steps.ids.outputs.d1_database_id }}
           KV_NAMESPACE_ID: ${{ steps.ids.outputs.kv_namespace_id }}
         run: |
-          [ -n "$D1_DATABASE_ID" ] || { echo "d1_database_id is empty" >&2; exit 1; }
-          [ -n "$KV_NAMESPACE_ID" ] || { echo "kv_namespace_id is empty" >&2; exit 1; }
-          envsubst '${D1_DATABASE_ID} ${KV_NAMESPACE_ID}' \
-            < wrangler.toml.template > wrangler.toml
+          node scripts/render-wrangler.mjs wrangler.toml.template wrangler.toml \
+            "D1_DATABASE_ID=$D1_DATABASE_ID" \
+            "KV_NAMESPACE_ID=$KV_NAMESPACE_ID" \
+            --forbid=TEST_OUTBOX
           grep -E '^(database_id|id) =' wrangler.toml
 
       # Apply D1 migrations BEFORE the new Worker code goes live, so the

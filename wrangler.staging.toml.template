@@ -1,0 +1,64 @@
+# Toolbox STAGING Worker config — rendered by the deploy pipeline
+# (scripts/render-wrangler.mjs) into the runner's wrangler.toml for the
+# deploy-staging job; never deployed as-is and never used for
+# production. Staging is a fully isolated second deployment of the same
+# code: its own D1 database, its own OAuth KV namespace, its own
+# hostname (staging.toolbox.txe.app), no production data, no
+# production secrets (issue #23).
+name = "toolbox-staging"
+main = "src/worker.js"
+compatibility_date = "2025-11-01"
+# Same requirement as production: the OAuth provider fetches CIMD
+# client metadata documents from public URLs only.
+compatibility_flags = ["global_fetch_strictly_public"]
+
+# The workers.dev subdomain is disabled for staging: the custom domain
+# (behind Cloudflare Access) is the only way in.
+workers_dev = false
+
+routes = [
+  { pattern = "staging.toolbox.txe.app", custom_domain = true }
+]
+
+# Staging-only vars. TEST_OUTBOX=1 enables the test outbox
+# (core/test-outbox.js): outgoing mail is also stored in
+# core_test_outbox and GET /__test__/outbox is registered, so the
+# smoke suite can run the real magic-link login flow deterministically.
+# This var must NEVER reach production: the production template
+# (wrangler.toml.template) never contains it, and the pipeline renders
+# production with a guard that fails if it appears.
+[vars]
+APP_BASE_URL = "https://staging.toolbox.txe.app"
+ADMIN_EMAIL = "tyler.evans116@gmail.com"
+TEST_OUTBOX = "1"
+
+# Staging's OWN database (Terraform: cloudflare_d1_database
+# .toolbox_staging, name "toolbox-staging"). The id is rendered in by
+# the pipeline from terraform output, like production.
+[[d1_databases]]
+binding = "DB"
+database_name = "toolbox-staging"
+database_id = "${STAGING_D1_DATABASE_ID}"
+migrations_dir = "migrations"
+
+# Staging's OWN OAuth KV namespace (Terraform:
+# cloudflare_workers_kv_namespace.oauth_staging, title
+# "toolbox-oauth-staging").
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "${STAGING_KV_NAMESPACE_ID}"
+
+# Workers Logs on staging too, same as production.
+[observability]
+enabled = true
+
+# No Cron Triggers on staging: the daily observability maintenance
+# job is a production concern, and staging request-log rows are
+# disposable smoke data.
+
+# Email Sending binding, same as production (sends from the txe.app
+# domain). Staging signups are open and the smoke account is its own;
+# mail sent from staging is real mail for a real (test) inbox, and a
+# copy lands in the test outbox via TEST_OUTBOX above.
+[[send_email]]
+name = "EMAIL"
