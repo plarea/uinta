@@ -33,6 +33,8 @@ here, in one place, so switching assistants means reconnecting one
 endpoint and picking up where you left off.</p>
 <p>Sign in with your email. We will send you a link; there is no
 password.</p>
+<p>For agents: <a href="/docs">the agent guide</a> covers how an
+assistant connects and what it can do.</p>
 <form id="signin">
 <label class="field"><span>Email</span>
 <input id="email" type="email" autocomplete="email" required size="40"></label>
@@ -94,6 +96,7 @@ document.getElementById("resend").addEventListener("click", sendLink);
 <li><a href="/account">Account</a> — profile, sessions, and account settings.</li>
 <li><a href="/tools">Modules &amp; tokens</a> — choose which modules your assistant can use, and manage access tokens.</li>
 ${isAdmin(user) ? `<li><a href="/admin">Admin</a> — usage, errors, and service settings.</li>` : ""}
+<li><a href="/docs">Agent guide</a> — how assistants connect and what they can do.</li>
 </ul>`,
   }));
 }

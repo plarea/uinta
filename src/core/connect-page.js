@@ -51,6 +51,8 @@ straight back to finish connecting it.</p>
 <p id="status" role="alert"></p>
 <p>Already have an access token? <a href="/tools">Choose your tools</a>
 with it instead.</p>
+<p>For agents: <a href="/docs">the agent guide</a> covers how an
+assistant connects and what it can do.</p>
 <script>
 "use strict";
 const statusEl = document.getElementById("status");
@@ -108,6 +110,8 @@ cannot sign in with OAuth.</p>`
 <h1>Your Toolbox account</h1>
 <p>Signed in as <strong>${escapeHtml(user.email ?? user.name ?? "")}</strong>.
 <button id="logout" type="button">Sign out</button></p>
+<p>For agents: <a href="/docs">the agent guide</a> covers how an
+assistant connects and what it can do.</p>
 
 <h2>Your tools</h2>
 <p>Only enabled modules appear in your assistant's tool list and expose
