@@ -3,6 +3,7 @@
 export const tasksModule = {
   key: "tasks",
   name: "Tasks",
+  description: "To-do lists and task tracking.",
   implemented: false,
   mcpTools: [],
   routes: [],

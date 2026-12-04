@@ -39,7 +39,7 @@ after release. The spec is public too — see [`docs/`](docs/).
 ## Run locally (no dependencies, Node >= 22)
 
 ```sh
-npm test          # 38 tests: contracts, tenant isolation, registry/auth, magic links
+npm test          # 51 tests: contracts, tenant isolation, registry/auth, magic links, module enablement
 npm run seed      # creates ./toolbox-dev.db, prints local dev tokens
 npm run dev       # http://localhost:8787 (PORT / TOOLBOX_DB overridable)
 ```
