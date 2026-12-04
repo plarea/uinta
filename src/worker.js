@@ -12,14 +12,24 @@
 // is resolved from env per request, never a module-level singleton);
 // the cron runs the observability maintenance job (usage rollup + log
 // prune, src/core/observability.js).
+//
+// Two cross-cutting concerns are hooked in at this entry (issues #46
+// and #74 — the sanctioned crossing for both): page assets under
+// /assets/ are answered before the provider (core/page-assets.js),
+// and EVERY response — the provider's own included — leaves through
+// the security-header wrapper (core/security-headers.js).
 
 export { createApp, registry } from "./app.js";
 import { providerForEnv } from "./oauth.js";
 import { runDailyMaintenance } from "./core/observability.js";
+import { handlePageAsset } from "./core/page-assets.js";
+import { withSecurityHeaders } from "./core/security-headers.js";
 
 export default {
-  fetch(request, env, ctx) {
-    return providerForEnv(env).fetch(request, env, ctx);
+  async fetch(request, env, ctx) {
+    const response = handlePageAsset(request)
+      ?? await providerForEnv(env).fetch(request, env, ctx);
+    return withSecurityHeaders(request, response);
   },
   async scheduled(event, env, ctx) {
     const job = runDailyMaintenance(env.DB);
