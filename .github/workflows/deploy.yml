@@ -4,12 +4,25 @@ name: Deploy
 #
 #   verify  ->  infra (Terraform, only when infra inputs changed)
 #           ->  deploy-staging  ->  smoke  ->  deploy-production
+#           ->  gate-check (fails the run if the gate silently no-ops)
 #
 # There is NO other path to production: production is deployed only
-# by the last job of this pipeline, only after the deterministic
+# by the promotion job of this pipeline, only after the deterministic
 # smoke suite (scripts/smoke.mjs) passes against the staging
 # deployment of the exact same commit. workflow_dispatch runs this
 # same full pipeline; there is no production-only entry point.
+#
+# Every job after `changes` carries an explicit `if` with a status
+# check function (always()) plus explicit result checks on its
+# needs. That is load-bearing, not style: with the implicit default
+# condition, a SKIPPED job anywhere in a job's transitive needs graph
+# (e.g. `infra` on a code-only push) silently skips the dependent
+# job too, even when its direct needs succeeded. That bug once let a
+# run conclude green with staging deployed but the smoke gate and
+# the production promotion both skipped (run 47431840926; see
+# PIPELINE_FIX_REPORT.md). The final gate-check job is the belt to
+# that suspenders: it fails the run whenever deploy-staging
+# succeeded but smoke or deploy-production did not.
 #
 # Terraform (infra/) owns RESOURCE CREATION: the D1 databases
 # `toolbox` and `toolbox-staging` and the KV namespaces `toolbox-oauth`
@@ -306,6 +319,16 @@ jobs:
 
   smoke:
     needs: [deploy-staging]
+    # Run whenever deploy-staging succeeded — REGARDLESS of whether
+    # the infra job ran. The explicit always() + result check is
+    # required: with no `if` at all, this job used GitHub's implicit
+    # success() condition, under which a skipped `infra` (a normal
+    # code-only push) propagated through the needs graph and skipped
+    # the smoke gate even though deploy-staging succeeded
+    # (run 47431840926). Do not remove the always().
+    if: >-
+      always() &&
+      needs.deploy-staging.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -430,3 +453,49 @@ jobs:
           done
           echo "health check never returned 200" >&2
           exit 1
+
+  # The loud guard. Skipped jobs never fail a workflow run, so a
+  # gating bug (or a future condition edit) could otherwise let a run
+  # conclude GREEN with staging deployed but the smoke gate and the
+  # production promotion silently skipped — exactly what run
+  # 47431840926 did before the smoke job got its explicit condition.
+  # This job always runs and fails the run whenever deploy-staging
+  # succeeded but smoke or deploy-production did not also succeed.
+  # When staging itself did not succeed, an earlier job already
+  # failed (or the run was cancelled) and there is nothing extra to
+  # assert, so this job passes and adds no noise.
+  gate-check:
+    needs: [verify, changes, infra, deploy-staging, smoke, deploy-production]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Assert the gate actually gated
+        env:
+          RESULT_VERIFY: ${{ needs.verify.result }}
+          RESULT_CHANGES: ${{ needs.changes.result }}
+          RESULT_INFRA: ${{ needs.infra.result }}
+          RESULT_DEPLOY_STAGING: ${{ needs.deploy-staging.result }}
+          RESULT_SMOKE: ${{ needs.smoke.result }}
+          RESULT_DEPLOY_PRODUCTION: ${{ needs.deploy-production.result }}
+        run: |
+          echo "job results:"
+          echo "  verify:            $RESULT_VERIFY"
+          echo "  changes:           $RESULT_CHANGES"
+          echo "  infra:             $RESULT_INFRA"
+          echo "  deploy-staging:    $RESULT_DEPLOY_STAGING"
+          echo "  smoke:             $RESULT_SMOKE"
+          echo "  deploy-production: $RESULT_DEPLOY_PRODUCTION"
+          if [ "$RESULT_DEPLOY_STAGING" = "success" ]; then
+            if [ "$RESULT_SMOKE" != "success" ]; then
+              echo "::error::deploy-staging succeeded but the smoke job result is '$RESULT_SMOKE', not 'success'. The promotion gate did not run; failing the run so this cannot conclude green unnoticed." >&2
+              exit 1
+            fi
+            if [ "$RESULT_DEPLOY_PRODUCTION" != "success" ]; then
+              echo "::error::deploy-staging and smoke succeeded but the deploy-production job result is '$RESULT_DEPLOY_PRODUCTION', not 'success'. Production was not promoted; failing the run so this cannot conclude green unnoticed." >&2
+              exit 1
+            fi
+            echo "gate-check: staging deployed, smoke passed, production promoted."
+          else
+            echo "gate-check: deploy-staging did not succeed ('$RESULT_DEPLOY_STAGING'); an earlier job already failed or the run was cancelled, so there is no silent-skip to catch."
+          fi
