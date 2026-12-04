@@ -36,6 +36,7 @@ import { first } from "./core/db.js";
 import { sha256Hex } from "./core/auth.js";
 import { escapeHtml } from "./core/magic-links.js";
 import { resolveSession } from "./core/sessions.js";
+import { pageShell } from "./core/page-style.js";
 
 export const RESOURCE = "https://toolbox.txe.app";
 export const SCOPES_SUPPORTED = ["toolbox", "offline_access"];
@@ -191,13 +192,14 @@ function consentPageHtml(details, handle, user, enabledNames) {
   const requested = details.scope.length > 0 ? details.scope : ["toolbox"];
   const grantable = requested.filter((s) => SCOPES_SUPPORTED.includes(s));
   const scopes = (grantable.length > 0 ? grantable : ["toolbox"]).map((s) => `
-<label style="display: block; margin: 0.5rem 0;">
+<label style="display: block; margin: 8px 0;">
 <input type="checkbox" name="scope" value="${escapeHtml(s)}" checked>
 <code>${escapeHtml(s)}</code>${s === "offline_access" ? " — stay signed in (refresh token)" : " — use your enabled Toolbox modules"}
 </label>`).join("");
-  return `<!doctype html>
-<html><head><title>Toolbox — Authorize</title></head>
-<body style="font-family: system-ui, sans-serif; line-height: 1.5; max-width: 40rem; margin: 2rem auto; padding: 0 1rem;">
+  return pageShell({
+    title: "Toolbox — Authorize",
+    user,
+    content: `
 <h1>Connect ${escapeHtml(details.clientName)} to Toolbox?</h1>
 <p>${details.clientDomain
     ? `Published by <strong>${escapeHtml(details.clientDomain)}</strong>.`
@@ -211,18 +213,18 @@ ${enabledNames.length > 0 ? escapeHtml(enabledNames.join(", ")) : "(none enabled
 <form method="post" action="/oauth/authorize">
 <input type="hidden" name="handle" value="${escapeHtml(handle)}">
 ${scopes}
-<p><button type="submit" name="decision" value="approve">Approve</button>
+<p><button class="primary" type="submit" name="decision" value="approve">Approve</button>
 <button type="submit" name="decision" value="deny">Deny</button></p>
-</form>
-</body></html>`;
+</form>`,
+  });
 }
 
 function authorizeErrorPage(status, message) {
-  return new Response(`<!doctype html>
-<html><head><title>Toolbox — Authorize</title></head>
-<body style="font-family: system-ui, sans-serif; line-height: 1.5; max-width: 40rem; margin: 2rem auto; padding: 0 1rem;">
+  return new Response(pageShell({
+    title: "Toolbox — Authorize",
+    content: `
 <h1>Could not complete the connection</h1>
 <p>${escapeHtml(message)}</p>
-<p>Start again from your assistant, or go to <a href="/connect">your Toolbox account</a>.</p>
-</body></html>`, { status, headers: { "content-type": "text/html; charset=utf-8" } });
+<p>Start again from your assistant, or go to <a href="/connect">your Toolbox account</a>.</p>`,
+  }), { status, headers: { "content-type": "text/html; charset=utf-8" } });
 }

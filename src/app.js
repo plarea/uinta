@@ -6,6 +6,11 @@
 //   Core: GET|PATCH /api/v1/modules (module catalogue + enable/disable)
 //   Core: GET|POST /api/v1/tokens, DELETE /api/v1/tokens/<id>
 //         (the caller's own API tokens: list / mint / revoke)
+//   Core: GET|DELETE /api/v1/account, GET /api/v1/account/sessions,
+//         DELETE /api/v1/account/sessions/<id>,
+//         POST /api/v1/account/sessions/revoke-all
+//         (account self-service, core/account.js; pages at / and
+//         /account, issue #26)
 //   Admin: /api/v1/admin/* + GET /admin (core/admin.js, core/admin-page.js)
 //
 // This module is the application only. The deployed Worker entry
@@ -21,6 +26,10 @@
 //       GET  /auth/verify     redeem a magic link; issues a bearer
 //                             token AND a browser session cookie.
 //       POST /auth/logout     revoke the browser session.
+//       GET  /                landing page (sign-in form, or the
+//                             signed-in link list; renders per session).
+//       GET  /account         account self-service (session-gated;
+//                             anonymous visitors redirect to /).
 //       GET  /tools           module-enablement page (public shell).
 //       GET  /connect         account page (renders per session state).
 //       GET  /admin           owner observability page (session-gated,
@@ -46,6 +55,9 @@ import { authenticate, listUserTokens, mintToken, revokeUserToken } from "./core
 import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
+import { handleLandingPage } from "./core/landing-page.js";
+import { handleAccountPage } from "./core/account-page.js";
+import { handleAccountEndpoints } from "./core/account.js";
 import { handleAdminApi } from "./core/admin.js";
 import { handleAdminPage } from "./core/admin-page.js";
 import {
@@ -69,7 +81,8 @@ const TOKENS_PATH = /^\/api\/v1\/tokens\/([^/]+)$/;
 const ADMIN_PATH = /^\/api\/v1\/admin(\/|$)/;
 
 function isAccountApi(pathname) {
-  return pathname === "/api/v1/modules" || pathname === "/api/v1/tokens" || TOKENS_PATH.test(pathname);
+  return pathname === "/api/v1/modules" || pathname === "/api/v1/tokens" || TOKENS_PATH.test(pathname)
+    || pathname === "/api/v1/account" || pathname.startsWith("/api/v1/account/");
 }
 
 function isApiSurface(pathname) {
@@ -124,8 +137,14 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // Pages: unauthenticated shells (see header comment). /connect
     // renders per the caller's session state, server-side; /admin is
     // session-gated and admin-only inside its handler.
+    if (url.pathname === "/" && request.method === "GET") {
+      return handleLandingPage(db, request);
+    }
+    if (url.pathname === "/account" && request.method === "GET") {
+      return handleAccountPage(db, request);
+    }
     if (url.pathname === "/tools" && request.method === "GET") {
-      return handleToolsPage();
+      return handleToolsPage(db, request);
     }
     if (url.pathname === "/connect" && request.method === "GET") {
       return handleConnectPage(db, request, registry);
@@ -304,9 +323,22 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     return resolved.user;
   }
 
-  // The account endpoints: module catalogue/toggles and the caller's
-  // own API tokens. The tenant is always the authenticated user.
+  // The session this caller authenticated with, when it is theirs:
+  // used to mark the current session in the account session list.
+  // Bearer/OAuth callers have no current session (null).
+  async function currentSessionId(request, user) {
+    const resolved = await resolveSession(db, request);
+    if (!resolved || resolved.user.id !== user.id) return null;
+    return resolved.session.id;
+  }
+
+  // The account endpoints: module catalogue/toggles, the caller's own
+  // API tokens, and the account self-service endpoints (core/account.js).
+  // The tenant is always the authenticated user.
   async function handleAccountApi(request, url, user) {
+    if (url.pathname === "/api/v1/account" || url.pathname.startsWith("/api/v1/account/")) {
+      return handleAccountEndpoints(db, env, request, url, user, await currentSessionId(request, user));
+    }
     if (url.pathname === "/api/v1/modules" && request.method === "GET") {
       const enabled = new Set(await registry.enabledKeys(db, user.id));
       return jsonResponse(200, {
