@@ -31,8 +31,8 @@ async function raw(app, method, path, { headers = {}, body } = {}) {
   return { status: res.status, headers: res.headers, text, json };
 }
 
-const cookieOf = (token) => ({ cookie: `tb_session=${token}` });
-const pageOf = (token) => ({ cookie: `tb_session=${token}`, "x-toolbox-page": "1" });
+const cookieOf = (token) => ({ cookie: `__Host-tb_session=${token}` });
+const pageOf = (token) => ({ cookie: `__Host-tb_session=${token}`, "x-toolbox-page": "1" });
 const bearerOf = (token) => ({ authorization: `Bearer ${token}` });
 
 test("GET /api/v1/account: bearer and session both work, anonymous is 401, shape is exact", async () => {

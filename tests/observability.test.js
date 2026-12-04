@@ -382,10 +382,10 @@ test("/admin page: admin session renders; non-admin and anonymous get 404", asyn
 
   assert.equal((await get(null)).status, 404);
   const userSession = await createSession(db, users.a.id);
-  assert.equal((await get(`tb_session=${userSession.token}`)).status, 404);
+  assert.equal((await get(`__Host-tb_session=${userSession.token}`)).status, 404);
 
   const adminSession = await createSession(db, adminUser.id);
-  const page = await get(`tb_session=${adminSession.token}`);
+  const page = await get(`__Host-tb_session=${adminSession.token}`);
   assert.equal(page.status, 200);
   const text = await page.text();
   assert.ok(text.includes("Toolbox admin"));

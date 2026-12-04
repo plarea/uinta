@@ -81,7 +81,7 @@ import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
 import {
-  PAGE_HEADER, clearSessionCookieHeader, resolveSession, revokeSession,
+  PAGE_HEADER, appendClearSessionCookies, resolveSession, revokeSession,
 } from "./core/sessions.js";
 import { first } from "./core/db.js";
 import { badRequest, errorResponse, jsonResponse, HttpError, notFound, unauthorized } from "./core/errors.js";
@@ -181,7 +181,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     if (url.pathname === "/auth/logout" && request.method === "POST") {
       await revokeSession(db, request);
       const res = jsonResponse(200, { ok: true });
-      res.headers.set("set-cookie", clearSessionCookieHeader());
+      appendClearSessionCookies(res.headers);
       return res;
     }
     // Pages: unauthenticated shells (see header comment). /connect

@@ -590,7 +590,7 @@ test("/admin page renders the Flags section for an admin session", async () => {
 
   const session = await createSession(db, admin.user.id);
   const res = await app.handle(new Request("http://test/admin", {
-    headers: { cookie: `tb_session=${session.token}` },
+    headers: { cookie: `__Host-tb_session=${session.token}` },
   }));
   assert.equal(res.status, 200);
   const html = await res.text();

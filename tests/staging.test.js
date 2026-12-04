@@ -102,7 +102,7 @@ test("full login flow through the outbox: request, read, verify, session works",
   assert.equal(verify.json.ok, true);
   assert.equal(verify.json.email, email);
   const cookie = (verify.headers.get("set-cookie") ?? "").split(";")[0];
-  assert.ok(cookie.startsWith("tb_session="), "verify sets the session cookie");
+  assert.ok(cookie.startsWith("__Host-tb_session="), "verify sets the session cookie");
 
   const account = await raw(app, "GET", "/api/v1/account", { headers: { cookie } });
   assert.equal(account.status, 200);
