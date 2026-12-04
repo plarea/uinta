@@ -27,6 +27,24 @@ export function addDays(dateStr, n) {
   return d.toISOString().slice(0, 10);
 }
 
+// Add n months to a YYYY-MM-DD string, clamping the day to the target
+// month's last day (Jan 31 + 1 month = Feb 28, or Feb 29 in a leap year).
+export function addMonths(dateStr, n) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const total = y * 12 + (m - 1) + n;
+  const ny = Math.floor(total / 12);
+  const nm = ((total % 12) + 12) % 12 + 1;
+  const lastDay = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
+  const nd = Math.min(d, lastDay);
+  const pad = (v) => String(v).padStart(2, "0");
+  return `${ny}-${pad(nm)}-${pad(nd)}`;
+}
+
+// Add n years to a YYYY-MM-DD string (Feb 29 + 1 year = Feb 28).
+export function addYears(dateStr, n) {
+  return addMonths(dateStr, n * 12);
+}
+
 export function daysBetween(from, to) {
   const a = new Date(`${from}T12:00:00Z`).getTime();
   const b = new Date(`${to}T12:00:00Z`).getTime();
