@@ -13,7 +13,7 @@
 // resolves token -> user and nothing downstream cares how the token
 // was issued. See docs/tenancy-and-auth.md.
 
-import { first, run } from "./db.js";
+import { all, first, run } from "./db.js";
 import { unauthorized } from "./errors.js";
 
 export async function sha256Hex(text) {
@@ -32,14 +32,59 @@ export async function createUser(db, { id = null, name, email = null }) {
 }
 
 export async function issueToken(db, userId, label = "dev") {
+  const { token } = await mintToken(db, userId, label);
+  return token;
+}
+
+// Mint a token and return its record alongside the plaintext. The
+// plaintext is available exactly here, at issuance; only the hash is
+// stored, so nothing can ever display it again.
+export async function mintToken(db, userId, label = "dev") {
   const token = `tb_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
   const tokenHash = await sha256Hex(token);
+  const id = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
   await run(
     db,
     "INSERT INTO core_api_tokens (id, user_id, token_hash, label, created_at) VALUES (?, ?, ?, ?, ?)",
-    crypto.randomUUID(), userId, tokenHash, label, new Date().toISOString(),
+    id, userId, tokenHash, label, createdAt,
   );
-  return token;
+  return { id, token, label, createdAt };
+}
+
+// A user's tokens, newest first, WITHOUT any token material: id, label,
+// timestamps only. This is all the account pages/API may ever show.
+export async function listUserTokens(db, userId) {
+  const rows = await all(
+    db,
+    `SELECT id, label, created_at, revoked_at FROM core_api_tokens
+      WHERE user_id = ? ORDER BY created_at DESC, id DESC`,
+    userId,
+  );
+  return rows.map((r) => ({
+    id: r.id, label: r.label, created_at: r.created_at, revoked_at: r.revoked_at,
+  }));
+}
+
+// Revoke one of the user's own tokens by id. Returns "revoked" (it was
+// live and is now revoked), "already" (it exists for this user and was
+// already revoked — revoke is idempotent), or null when no token with
+// that id belongs to this user (indistinguishable from nonexistent, so
+// cross-tenant probing learns nothing).
+export async function revokeUserToken(db, userId, tokenId) {
+  const row = await first(
+    db,
+    "SELECT id, revoked_at FROM core_api_tokens WHERE id = ? AND user_id = ?",
+    tokenId, userId,
+  );
+  if (!row) return null;
+  if (row.revoked_at !== null) return "already";
+  await run(
+    db,
+    "UPDATE core_api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+    new Date().toISOString(), tokenId,
+  );
+  return "revoked";
 }
 
 // Resolve the request's bearer token to a user, or throw 401.
