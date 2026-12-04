@@ -5,12 +5,12 @@
 //   1. The browser session, when the user is signed in (the session
 //      cookie rides along on same-origin fetches automatically; the
 //      page never reads or writes it directly).
-//   2. A bearer token pasted into the form or supplied in the URL
-//      fragment (#token=..., which browsers never send to the server
-//      and which the verify page's "Choose your tools" link supplies).
-// A pasted/fragment token is kept in a JS variable only — never stored
-// anywhere. Without a session or a valid token the API returns 401 and
-// the page just shows the paste field.
+//   2. A bearer token pasted into the form.
+// A pasted token is kept in a JS variable only — never stored
+// anywhere, and never read from the URL (no token ever travels in a
+// URL or fragment: history and sync would keep it). Without a session
+// or a valid token the API returns 401 and the page just shows the
+// paste field.
 
 import { resolveSession } from "./sessions.js";
 import { htmlPage, pageShell } from "./page-style.js";
@@ -248,14 +248,8 @@ document.getElementById("copy-token").addEventListener("click", async () => {
   }
 });
 
-const frag = new URLSearchParams(location.hash.slice(1));
-if (frag.get("token")) {
-  token = frag.get("token");
-  load();
-} else {
-  // No token supplied: try the browser session.
-  load();
-}
+// Try the browser session first; a pasted token takes over on demand.
+load();
 </script>`,
   }));
 }

@@ -105,8 +105,9 @@ async function resolveExternalToken({ token, env }) {
     env.DB,
     `SELECT u.id AS id, u.email AS email
        FROM core_api_tokens t JOIN core_users u ON u.id = t.user_id
-      WHERE t.token_hash = ? AND t.revoked_at IS NULL`,
-    await sha256Hex(token),
+      WHERE t.token_hash = ? AND t.revoked_at IS NULL
+        AND (t.expires_at IS NULL OR t.expires_at > ?)`,
+    await sha256Hex(token), new Date().toISOString(),
   );
   if (!row) return null;
   return { props: { userId: String(row.id), email: row.email }, audience: resourceFromEnv(env) };

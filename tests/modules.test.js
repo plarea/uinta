@@ -204,8 +204,10 @@ test("new magic-link user gets calories enabled by default, exactly once", async
   assert.equal(page.status, 200);
   const apiToken = /(tb_[0-9a-f]+)/.exec(page.text)[1];
 
-  // The verify page links straight into tool selection with the token.
-  assert.ok(page.text.includes(`/tools#token=${apiToken}`), "verify page links to /tools with the token");
+  // The verify page links straight into tool selection; the session
+  // cookie signs /tools in, so no token rides in the URL (issue #45).
+  assert.ok(page.text.includes('<a href="/tools">'), "verify page links to plain /tools");
+  assert.ok(!page.text.includes("#token="), "no token fragment in the link");
 
   // Default: calories on, everything else off; MCP list is not empty.
   const view = byKey((await client.req("GET", "/api/v1/modules", { token: apiToken })).json.modules);

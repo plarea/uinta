@@ -65,7 +65,7 @@
 // switches (service_paused, daily_call_cap). Every error response
 // carries its request_id so a failure can be quoted and found.
 
-import { authenticate, listUserTokens, mintToken, revokeUserToken } from "./core/auth.js";
+import { authenticate, listUserTokens, mintToken, parseTokenExpiry, revokeUserToken } from "./core/auth.js";
 import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
@@ -427,13 +427,14 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
       if (typeof label !== "string" || label.length === 0 || label.length > 80) {
         throw badRequest("label must be a string of 1-80 characters");
       }
-      const minted = await mintToken(db, user.id, label);
+      const minted = await mintToken(db, user.id, label, { expiresAt: parseTokenExpiry(body) });
       // The plaintext is returned exactly once, in this response.
       return jsonResponse(201, {
         token: minted.token,
         id: minted.id,
         label: minted.label,
         created_at: minted.createdAt,
+        expires_at: minted.expiresAt,
       });
     }
     const tokenMatch = TOKENS_PATH.exec(url.pathname);
