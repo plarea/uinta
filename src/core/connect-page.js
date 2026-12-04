@@ -20,7 +20,7 @@
 import { listUserTokens } from "./auth.js";
 import { escapeHtml } from "./magic-links.js";
 import { resolveSession } from "./sessions.js";
-import { htmlPage, pageShell } from "./page-style.js";
+import { htmlPage, pageShell, scriptTag } from "./page-style.js";
 
 export async function handleConnectPage(db, request, registry) {
   const resolved = await resolveSession(db, request);
@@ -53,28 +53,7 @@ straight back to finish connecting it.</p>
 with it instead.</p>
 <p>For agents: <a href="/docs">the agent guide</a> covers how an
 assistant connects and what it can do.</p>
-<script>
-"use strict";
-const statusEl = document.getElementById("status");
-document.getElementById("signin").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const email = document.getElementById("email").value.trim();
-  const next = new URLSearchParams(location.search).get("next") || "/connect";
-  statusEl.textContent = "Sending…";
-  try {
-    const res = await fetch("/auth/magic-link", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email, next }),
-    });
-    if (!res.ok) throw new Error("request failed (" + res.status + ")");
-    document.getElementById("signin").style.display = "none";
-    statusEl.textContent = "Check your email for a sign-in link. It expires in 15 minutes and can only be used once.";
-  } catch (err) {
-    statusEl.textContent = "Could not request a sign-in link: " + err.message;
-  }
-});
-</script>`;
+${scriptTag("connect-signin.js")}`;
 }
 
 async function accountHtml(db, user, registry) {
@@ -82,7 +61,7 @@ async function accountHtml(db, user, registry) {
   const tokens = await listUserTokens(db, user.id);
 
   const modules = registry.list().map((m) => `
-<div class="row" style="margin: 16px 0;">
+<div class="row v16">
 <label class="switch">
 <input type="checkbox" data-module="${escapeHtml(m.key)}"${enabled.has(m.key) ? " checked" : ""}>
 <span class="track"></span>
@@ -134,79 +113,5 @@ once, when created — if you lose one, revoke it and create another.</p>
 </form>
 <pre id="new-token" class="token-box" hidden></pre>
 <p id="status" role="alert" class="error-text"></p>
-<script>
-"use strict";
-const statusEl = document.getElementById("status");
-function setStatus(msg) { statusEl.textContent = msg || ""; }
-
-async function api(method, path, body) {
-  const headers = { "x-toolbox-page": "1" };
-  const init = { method, headers };
-  if (body !== undefined) {
-    headers["content-type"] = "application/json";
-    init.body = JSON.stringify(body);
-  }
-  const res = await fetch(path, init);
-  let data = null;
-  try { data = await res.json(); } catch (e) { /* non-JSON response */ }
-  if (!res.ok) {
-    const err = new Error((data && data.error && data.error.message) || ("request failed (" + res.status + ")"));
-    err.status = res.status;
-    throw err;
-  }
-  return data;
-}
-
-for (const box of document.querySelectorAll("input[data-module]")) {
-  box.addEventListener("change", async () => {
-    box.disabled = true;
-    try {
-      const r = await api("PATCH", "/api/v1/modules", { key: box.dataset.module, enabled: box.checked });
-      box.checked = r.module.enabled;
-      const tag = document.querySelector('[data-tag="' + box.dataset.module + '"]');
-      if (tag) {
-        tag.className = "tag" + (r.module.enabled ? " on" : "");
-        tag.textContent = r.module.enabled ? "Enabled" : "Disabled";
-      }
-      setStatus("");
-    } catch (e) {
-      box.checked = !box.checked;
-      setStatus("Could not save that change: " + e.message);
-    }
-    box.disabled = false;
-  });
-}
-
-for (const btn of document.querySelectorAll("button[data-revoke]")) {
-  btn.addEventListener("click", async () => {
-    btn.disabled = true;
-    try {
-      await api("DELETE", "/api/v1/tokens/" + encodeURIComponent(btn.dataset.revoke));
-      location.reload();
-    } catch (e) {
-      btn.disabled = false;
-      setStatus("Could not revoke that token: " + e.message);
-    }
-  });
-}
-
-document.getElementById("create-token").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const label = document.getElementById("token-label").value.trim() || "api";
-  try {
-    const r = await api("POST", "/api/v1/tokens", { label });
-    const pre = document.getElementById("new-token");
-    pre.textContent = r.token;
-    pre.hidden = false;
-    setStatus("Token created. Copy it now — it will not be shown again. Reloading this page adds it to the list above.");
-  } catch (e) {
-    setStatus("Could not create a token: " + e.message);
-  }
-});
-
-document.getElementById("logout").addEventListener("click", async () => {
-  try { await api("POST", "/auth/logout"); } catch (e) { /* session is gone either way */ }
-  location = "/connect";
-});
-</script>`;
+${scriptTag("connect-account.js")}`;
 }

@@ -13,6 +13,8 @@
 //   - No gradients, glass, oversized rounded cards, decorative shadows,
 //     emoji icons, hero sections, or glow palettes. Plain, factual copy.
 
+import { PAGE_ASSETS } from "./page-assets-content.js";
+
 // Local copy of the escaper (core/magic-links.js has the canonical one)
 // so this module stays import-cycle-free: the sign-in flow pages import
 // the shell from here.
@@ -152,7 +154,39 @@ dl.fields dd { margin: 0; }
   font-variant-numeric: tabular-nums; }
 .stats .stat .l { color: var(--muted); font-size: 13px; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.row.v12 { margin: 12px 0; }
+.row.v16 { margin: 16px 0; }
+/* OAuth consent page (src/oauth.js): the scope checkbox labels. The
+   consent markup predates the shared shell's class conventions, so
+   the rule is scoped to its form instead of a class. */
+form[action="/oauth/authorize"] label { display: block; margin: 8px 0; }
 `;
+
+// Asset URLs (issue #74): the pages' CSS and JS are same-origin
+// assets served by core/page-assets.js, versioned by a hash of their
+// contents so the responses can be cached immutably — any content
+// change produces a new URL. The hash is FNV-1a (cache busting only,
+// not a security control).
+function fnv1a(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+export const ASSET_VERSION = fnv1a(
+  TOOLBOX_CSS + Object.keys(PAGE_ASSETS).sort().map((name) => PAGE_ASSETS[name]).join(""),
+);
+
+export function assetUrl(name) {
+  return `/assets/${name}?v=${ASSET_VERSION}`;
+}
+
+export function scriptTag(name) {
+  return `<script src="${assetUrl(name)}" defer></script>`;
+}
 
 // The site header: wordmark plus, for a signed-in user, the page nav
 // (Account / Modules & tokens / Admin for admins / Sign out). Pages
@@ -172,14 +206,7 @@ export function siteHeader({ user = null, current = null } = {}) {
 ${user.is_admin ? `<a href="/admin"${cur("admin")}>Admin</a>` : ""}
 <button type="button" data-signout>Sign out</button>
 </nav></header>
-<script>
-document.querySelector("[data-signout]").addEventListener("click", async () => {
-  try {
-    await fetch("/auth/logout", { method: "POST", headers: { "x-toolbox-page": "1" } });
-  } catch (e) { /* the session is gone either way */ }
-  location = "/";
-});
-</script>`;
+${scriptTag("site.js")}`;
 }
 
 // A full HTML page in the shared shell. `content` is trusted HTML built
@@ -188,7 +215,7 @@ export function pageShell({ title, user = null, current = null, wide = false, co
   return `<!doctype html>
 <html><head><title>${escapeHtml(title)}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<style>${TOOLBOX_CSS}</style></head>
+<link rel="stylesheet" href="${assetUrl("pages.css")}"></head>
 <body${wide ? ` class="wide"` : ""}>
 ${siteHeader({ user, current })}
 ${content}
