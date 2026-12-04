@@ -32,11 +32,22 @@ provider "cloudflare" {
 resource "cloudflare_d1_database" "toolbox" {
   account_id = var.account_id
   name       = "toolbox"
+
+  # H4a (#42): the production database must never be destroyed by an
+  # unattended apply. A rename or a provider change that would force
+  # replacement now fails the plan instead of recreating the database.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "cloudflare_workers_kv_namespace" "oauth" {
   account_id = var.account_id
   title      = "toolbox-oauth"
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 # Staging (issue #23): a fully isolated second deployment of the same
@@ -48,11 +59,19 @@ resource "cloudflare_workers_kv_namespace" "oauth" {
 resource "cloudflare_d1_database" "toolbox_staging" {
   account_id = var.account_id
   name       = "toolbox-staging"
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "cloudflare_workers_kv_namespace" "oauth_staging" {
   account_id = var.account_id
   title      = "toolbox-oauth-staging"
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 output "d1_database_id" {

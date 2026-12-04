@@ -2,5 +2,17 @@
 # stop for the owner's review — they are the carve-outs that never
 # ride the staging lane's auto-promotion. Ordinary code changes are
 # not listed here and follow the normal PR flow.
+#
+# H4a (#42) extended coverage to the pipeline itself: the workflows
+# hold the secrets and define the promotion gate, the wrangler
+# templates decide what gets deployed where, and the two scripts
+# below carry the TEST_OUTBOX production guard and the Terraform
+# import/adoption logic. A change to any of them is as sensitive as
+# a schema change.
 migrations/ @snaveevans
 infra/ @snaveevans
+.github/ @snaveevans
+wrangler.toml* @snaveevans
+wrangler.staging.toml.template @snaveevans
+scripts/render-wrangler.mjs @snaveevans
+scripts/terraform-import.sh @snaveevans
