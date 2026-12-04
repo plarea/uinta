@@ -147,7 +147,11 @@ test("tenant isolation: one user's toggles never affect another user", async () 
   const bView = byKey((await client.req("GET", "/api/v1/modules", { token: tokens.b })).json.modules);
   assert.equal(bView.calories.enabled, false);
   assert.equal(bView.tasks.enabled, true);
-  assert.deepEqual(await client.mcpList(tokens.b), []);
+  // B sees exactly the tasks module's tools (calories is off for B).
+  assert.deepEqual(
+    (await client.mcpList(tokens.b)).map((t) => t.name).sort(),
+    ["create_list", "create_task", "delete_task", "get_due", "list_lists", "list_tasks", "update_task"],
+  );
   // ...but A's view, tool list, and routes are untouched.
   const aView = byKey((await client.req("GET", "/api/v1/modules", { token: tokens.a })).json.modules);
   assert.equal(aView.calories.enabled, true);
