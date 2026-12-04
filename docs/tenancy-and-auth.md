@@ -22,6 +22,10 @@ Toolbox is multi-tenant from the first commit. The rules are absolute:
    holds public nutrition facts keyed by UPC / normalized name. It
    contains no user data and is deliberately global so all users benefit
    from one cache.
+6. **Pre-auth data is keyed by email, not user_id.** `core_magic_links`
+   (magic-link sign-in) exists before a user does: rows are keyed by the
+   email address the link was sent to, and verification find-or-creates
+   the user. It holds no user data beyond that email and the request IP.
 
 These rules are enforced by tests in `tests/isolation.test.js` (user B
 gets empty results everywhere and 404s on user A's ids, including via
@@ -44,33 +48,74 @@ user has turned on. Enablement gates everything:
 
 There is exactly **one auth point**: `authenticate()` in
 `src/core/auth.js`. REST and MCP both pass through it before any routing.
+The only public routes are `GET /health`, `POST /auth/magic-link`, and
+`GET /auth/verify`.
 
-### Phase A: per-user bearer tokens (local/dev)
+### Bearer tokens
 
 - Each user has one or more API tokens in `core_api_tokens`. Only the
   SHA-256 hash of a token is stored; the plaintext is shown once, when
-  issued (`src/local/seed.js` for local dev).
+  issued.
 - Requests send `Authorization: Bearer <token>`. Missing or unknown
   tokens return `401` with the standard error shape
   (`{ "error": { "code": "unauthorized", "message": "..." } }`).
 - Tokens can be revoked by setting `revoked_at`.
+- `authenticate()` only resolves token → user. It does not care how the
+  token was issued, and nothing downstream changes when a new issuance
+  path is added.
 
-### Phase B (planned): OAuth for remote MCP
+### Magic-link sign-in (the product's auth UX)
 
-Public remote-MCP clients (Claude, ChatGPT, etc.) expect an OAuth 2.1
-flow, not hand-issued tokens. The design slots it in without disturbing
-anything downstream:
+There are no passwords. Email is the identity proof
+(`src/core/magic-links.js`, migration `0003_magic_links.sql`):
 
-- An authorization server (or provider) runs the consent flow and, on
-  success, **mints an access token into `core_api_tokens`** (the `label`
-  column records the grant type).
-- `authenticate()` already just resolves token → user, so it does not
-  change, and no handler or module changes either.
-- What remains to build in Phase B: the authorize/token endpoints (or an
+1. `POST /auth/magic-link` with `{ "email": "..." }`. For any
+   well-formed email the response is always the same generic
+   `200 { "ok": true }`, whether or not an account exists — the endpoint
+   cannot be used to enumerate users. (A malformed email is a `400`;
+   that leaks nothing.)
+2. A single-use token (`ml_` + 256 bits of randomness) is created; only
+   its SHA-256 hash is stored in `core_magic_links`, with a 15-minute
+   expiry. The plaintext travels only in the emailed link
+   (`https://toolbox.txe.app/auth/verify?token=...`), sent from
+   `auth@txe.app` via the Cloudflare Email Sending binding
+   (`env.EMAIL`; without the binding, local dev logs the link to the
+   console instead). The token never appears in an API response.
+3. Rate limits: at most 5 links per email per hour and 20 per request
+   IP per hour. Over the limit the response is still the generic 200,
+   but nothing is created or sent.
+4. `GET /auth/verify?token=...` hashes and looks up the token. Unknown,
+   expired, and already-used tokens all get the same error page
+   ("invalid or expired", no oracle detail). On success the link is
+   marked used (single use, claimed atomically), the user is found by
+   email in `core_users` or created (name = email local part), and a
+   normal API token is issued via `issueToken()` with label
+   `magic-link`, shown exactly once: an HTML page with copy-paste
+   instructions for the assistant's config, or JSON
+   (`{ ok, email, token }`) when the request asks for JSON
+   (`Accept: application/json`). JSON errors use the standard error
+   shape (`invalid_magic_link`). (With
+   `Accept: application/json` the verify response is JSON instead —
+   `{ ok, email, token }` — for programmatic clients; the error cases
+   return the standard error shape with code `invalid_magic_link`.)
+
+Tokens are also still issued out-of-band for local dev
+(`src/local/seed.js`).
+
+### Future: OAuth 2.1 wrapper for directory-listed MCP clients
+
+Magic links are the auth UX, full stop. OAuth is not a replacement for
+them; it is only a protocol wrapper that public MCP directories
+(Claude, ChatGPT) expect when a user adds a connector. When a listing
+is actually planned:
+
+- An authorization server (or provider) runs the OAuth 2.1 consent
+  flow, with the **magic link as its login step**, and on success
+  **mints an access token into `core_api_tokens`** (the `label` column
+  records the grant type).
+- `authenticate()` does not change, and no handler or module changes
+  either.
+- What remains to build then: the authorize/token endpoints (or an
   external IdP integration), client registration, scopes (candidate:
   one scope per module, matching the enablement model), and refresh
   token handling.
-
-Until Phase B lands, tokens are issued out-of-band and there is no
-public signup flow. That is deliberate: tenancy isolation is proven
-locally first, signup comes after.

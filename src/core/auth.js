@@ -1,14 +1,17 @@
 // Auth: one clean auth point for the whole suite (REST + MCP both pass
 // through authenticate()).
 //
-// Phase A (local/dev): per-user bearer tokens. Only SHA-256 hashes are
-// stored in core_api_tokens.
+// Per-user bearer tokens. Only SHA-256 hashes are stored in
+// core_api_tokens. Tokens are issued by the seed script (local dev) and
+// by magic-link sign-in (core/magic-links.js, label "magic-link"), the
+// product's auth UX.
 //
-// Phase B (remote MCP): OAuth 2.1 authorization server in front of the
-// same middleware. The OAuth flow will mint access tokens into
-// core_api_tokens (label = grant type) and authenticate() will not need
-// to change: it already resolves token -> user and nothing downstream
-// cares how the token was issued. See PHASE_A_REPORT.md.
+// Future (directory-listed MCP clients only): an OAuth 2.1 wrapper in
+// front of the same middleware, with the magic link as its login step.
+// The OAuth flow will mint access tokens into core_api_tokens (label =
+// grant type) and authenticate() will not need to change: it already
+// resolves token -> user and nothing downstream cares how the token
+// was issued. See docs/tenancy-and-auth.md.
 
 import { first, run } from "./db.js";
 import { unauthorized } from "./errors.js";
