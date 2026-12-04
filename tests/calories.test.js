@@ -251,9 +251,12 @@ test("MCP = REST: tools/call returns the same shapes as REST", async () => {
   assert.equal(logged.entry.description, "Ritz Original Crackers");
   const today = await client.mcpCall(tokens.a, "get_today", { date: "2026-11-29" });
   assert.equal(today.day.entry_count, 1);
+  await client.mcpCall(tokens.a, "log_weight", { date: "2026-11-29", weight_lb: 197 });
+  const weights = await client.mcpCall(tokens.a, "get_weights", { from: "2026-11-29", to: "2026-11-29" });
+  assert.deepEqual(weights.weights, [{ date: "2026-11-29", weight_lb: 197 }]);
   const tools = await client.mcpList(tokens.a);
   assert.deepEqual(
     tools.map((t) => t.name).sort(),
-    ["delete_entry", "get_range", "get_settings", "get_today", "log_entry", "log_weight", "search_food", "undo_last", "update_target"],
+    ["delete_entry", "get_range", "get_settings", "get_today", "get_weights", "log_entry", "log_weight", "search_food", "undo_last", "update_target"],
   );
 });

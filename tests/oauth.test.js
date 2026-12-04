@@ -229,8 +229,8 @@ test("full flow: consent approve -> code + PKCE exchange -> /mcp, REST, refresh"
   assert.equal(list.res.status, 200);
   const names = list.json.result.tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
-    "delete_entry", "get_range", "get_settings", "get_today", "log_entry",
-    "log_weight", "search_food", "undo_last", "update_target",
+    "delete_entry", "get_range", "get_settings", "get_today", "get_weights",
+    "log_entry", "log_weight", "search_food", "undo_last", "update_target",
   ], "exactly the enabled calories module's tools");
 
   // …and the same token works on REST, via the app layer.
@@ -328,7 +328,7 @@ test("tb_ bearer regression through the provider: /mcp and REST", async () => {
 
   const list = await mcpWith(h, tb);
   assert.equal(list.res.status, 200, "tb_ token still works on /mcp");
-  assert.equal(list.json.result.tools.length, 9, "the same enabled-tools list as OAuth");
+  assert.equal(list.json.result.tools.length, 10, "the same enabled-tools list as OAuth");
 
   const rest = await h.call(new Request(`${BASE}/api/v1/modules`, {
     headers: { authorization: `Bearer ${tb}` },

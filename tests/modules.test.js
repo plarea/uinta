@@ -110,7 +110,7 @@ test("PATCH toggles are reflected in MCP tools/list", async () => {
     token: tokens.c, body: { key: "calories", enabled: true },
   });
   const tools = await client.mcpList(tokens.c);
-  assert.equal(tools.length, 9, "calories module contributes its 9 tools once enabled");
+  assert.equal(tools.length, 10, "calories module contributes its 10 tools once enabled");
   await client.req("PATCH", "/api/v1/modules", {
     token: tokens.c, body: { key: "calories", enabled: false },
   });
@@ -152,7 +152,7 @@ test("tenant isolation: one user's toggles never affect another user", async () 
   const aView = byKey((await client.req("GET", "/api/v1/modules", { token: tokens.a })).json.modules);
   assert.equal(aView.calories.enabled, true);
   assert.equal(aView.tasks.enabled, false);
-  assert.equal((await client.mcpList(tokens.a)).length, 9);
+  assert.equal((await client.mcpList(tokens.a)).length, 10);
   const today = await client.req("GET", "/api/v1/today?date=2026-11-29", { token: tokens.a });
   assert.equal(today.status, 200);
 });
@@ -207,7 +207,7 @@ test("new magic-link user gets calories enabled by default, exactly once", async
   const view = byKey((await client.req("GET", "/api/v1/modules", { token: apiToken })).json.modules);
   assert.equal(view.calories.enabled, true);
   assert.equal(view.tasks.enabled, false);
-  assert.equal((await client.mcpList(apiToken)).length, 9);
+  assert.equal((await client.mcpList(apiToken)).length, 10);
 
   // The user changes their mind: calories off, tasks on.
   await client.req("PATCH", "/api/v1/modules", { token: apiToken, body: { key: "calories", enabled: false } });
