@@ -95,7 +95,13 @@ test("full login flow through the outbox: request, read, verify, session works",
 
   // Redeem exactly like scripts/smoke.mjs does: JSON accept for the
   // token + session cookie, then the account API with the cookie.
-  const verify = await raw(app, "GET", link.replace("http://test", ""), {
+  // The emailed link is a GET confirmation page (it must not consume
+  // the link); the smoke script then POSTs the token to redeem it.
+  const linkUrl = new URL(link);
+  const peek = await raw(app, "GET", linkUrl.pathname + linkUrl.search, { headers: { accept: "application/json" } });
+  assert.equal(peek.status, 200);
+  const verify = await raw(app, "POST", "/auth/verify", {
+    body: { token: linkUrl.searchParams.get("token") },
     headers: { accept: "application/json" },
   });
   assert.equal(verify.status, 200);

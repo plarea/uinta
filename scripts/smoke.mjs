@@ -127,16 +127,31 @@ step("magic-link login via test outbox (real flow)", async () => {
 
   const link = (message.body.match(/https?:\/\/\S+/) ?? [])[0];
   assert(link && link.includes("/auth/verify?token="), "outbox message contains no verify link");
-  // The link is absolute (APP_BASE_URL of the target); fetch it as-is,
-  // with the Access headers in case it is the staging host.
-  const verify = await fetch(link, {
+  // The link is absolute (APP_BASE_URL of the target). GET it as-is
+  // first, with the Access headers in case it is the staging host: the
+  // GET must only VALIDATE (mail scanners pre-fetch links; issue #44),
+  // so it must not set a session. Then redeem with POST /auth/verify.
+  const peek = await fetch(link, {
     headers: { ...accessHeaders, accept: "application/json" },
+    redirect: "manual",
+    signal: AbortSignal.timeout(20000),
+  });
+  const pjson = await peek.json().catch(() => null);
+  assert(peek.status === 200 && pjson?.ok === true && pjson?.email === SMOKE_EMAIL,
+    `verify GET: got ${peek.status} ${JSON.stringify(pjson)}`);
+  const peekCookies = typeof peek.headers.getSetCookie === "function" ? peek.headers.getSetCookie() : [];
+  assert(!peekCookies.some((c) => c.startsWith("tb_session=")), "verify GET must not set a session cookie");
+  const linkToken = new URL(link).searchParams.get("token");
+  const verify = await fetch(new URL("/auth/verify", link), {
+    method: "POST",
+    headers: { ...accessHeaders, accept: "application/json", "content-type": "application/json" },
+    body: JSON.stringify({ token: linkToken }),
     redirect: "manual",
     signal: AbortSignal.timeout(20000),
   });
   const vjson = await verify.json().catch(() => null);
   assert(verify.status === 200 && vjson?.ok === true && vjson?.email === SMOKE_EMAIL,
-    `verify: got ${verify.status} ${JSON.stringify(vjson)}`);
+    `verify POST: got ${verify.status} ${JSON.stringify(vjson)}`);
   const cookies = typeof verify.headers.getSetCookie === "function" ? verify.headers.getSetCookie() : [];
   const session = cookies.find((c) => c.startsWith("tb_session="));
   assert(session, "verify set no tb_session cookie");

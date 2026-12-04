@@ -151,7 +151,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
         return await withRequestId(errorResponse(err), requestId);
       }
     }
-    if (url.pathname === "/auth/verify" && request.method === "GET") {
+    if (url.pathname === "/auth/verify" && (request.method === "GET" || request.method === "POST")) {
       try {
         return await handleMagicLinkVerify(db, request, registry, env);
       } catch (err) {

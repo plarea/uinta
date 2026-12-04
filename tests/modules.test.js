@@ -200,7 +200,7 @@ test("new magic-link user gets calories enabled by default, exactly once", async
 
   // First sign-in: brand-new user.
   await raw(app, "POST", "/auth/magic-link", { body: { email: "fresh@example.com" } });
-  const page = await raw(app, "GET", `/auth/verify?token=${magicTokenFromEmail(stub.sent[0])}`);
+  const page = await raw(app, "POST", "/auth/verify", { body: { token: magicTokenFromEmail(stub.sent[0]) } });
   assert.equal(page.status, 200);
   const apiToken = /(tb_[0-9a-f]+)/.exec(page.text)[1];
 
@@ -219,7 +219,7 @@ test("new magic-link user gets calories enabled by default, exactly once", async
 
   // Second sign-in for the same email: toggles must NOT be reset.
   await raw(app, "POST", "/auth/magic-link", { body: { email: "fresh@example.com" } });
-  const page2 = await raw(app, "GET", `/auth/verify?token=${magicTokenFromEmail(stub.sent[1])}`);
+  const page2 = await raw(app, "POST", "/auth/verify", { body: { token: magicTokenFromEmail(stub.sent[1]) } });
   assert.equal(page2.status, 200);
   const apiToken2 = /(tb_[0-9a-f]+)/.exec(page2.text)[1];
   const view2 = byKey((await client.req("GET", "/api/v1/modules", { token: apiToken2 })).json.modules);

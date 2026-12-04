@@ -88,7 +88,7 @@ them:
    only by the account endpoints (`/api/v1/modules`, `/api/v1/tokens`).
 
 The public routes are `GET /health`, `POST /auth/magic-link`,
-`GET /auth/verify`, `POST /auth/logout`, `GET /tools`, and
+`GET /auth/verify`, `POST /auth/verify`, `POST /auth/logout`, `GET /tools`, and
 `GET /connect` (page shells that hold no user data themselves; all
 data flows through the authenticated endpoints).
 
@@ -125,25 +125,36 @@ There are no passwords. Email is the identity proof
 3. Rate limits: at most 5 links per email per hour and 20 per request
    IP per hour. Over the limit the response is still the generic 200,
    but nothing is created or sent.
-4. `GET /auth/verify?token=...` hashes and looks up the token. Unknown,
-   expired, and already-used tokens all get the same error page
-   ("invalid or expired", no oracle detail). On success the link is
-   marked used (single use, claimed atomically), the user is found by
-   email in `core_users` or created (name = email local part), and a
-   normal API token is issued via `issueToken()` with label
-   `magic-link`, shown exactly once: an HTML page with copy-paste
-   instructions for the assistant's config, or JSON
-   (`{ ok, email, token }`) when the request asks for JSON
-   (`Accept: application/json`). JSON errors use the standard error
-   shape (`invalid_magic_link`). (With
-   `Accept: application/json` the verify response is JSON instead —
-   `{ ok, email, token }` — for programmatic clients; the error cases
-   return the standard error shape with code `invalid_magic_link`.)
+4. `GET /auth/verify?token=...` hashes and looks up the token but does
+   **not** claim it, create a session, or issue anything: mail
+   security scanners (Outlook Safe Links, Mimecast, ...) pre-fetch GET
+   links, and a GET that consumed the link would burn it or hand the
+   scanner the session. It renders a "Continue signing in as <email>"
+   page whose form `POST`s the token to `/auth/verify` (the same
+   GET-page / POST-accept pattern as invites). Unknown, expired, and
+   already-used tokens all get the same error page ("invalid or
+   expired", no oracle detail). Any number of GETs leave the link
+   redeemable. With `Accept: application/json` the GET returns
+   `{ ok, email, redeem: { method, path } }` (still without claiming).
+   `POST /auth/verify` redeems: the token is read from a form field
+   (`application/x-www-form-urlencoded`, what the page posts) or a JSON
+   body (`{ "token": "ml_..." }`). On success the link is marked used
+   (single use, claimed atomically), the user is found by email in
+   `core_users` or created (name = email local part), and a normal API
+   token is issued via `issueToken()` with label `magic-link`, shown
+   exactly once: an HTML page with copy-paste instructions for the
+   assistant's config, or JSON (`{ ok, email, token }`) when the
+   request asks for JSON (`Accept: application/json`). **Programmatic
+   clients** therefore `GET` the emailed link only if they want to
+   validate it, and `POST /auth/verify` with `Content-Type:
+   application/json`, `Accept: application/json` and `{ "token": ... }`
+   to sign in. JSON errors use the standard error shape
+   (`invalid_magic_link`). Both responses are `Cache-Control: no-store`.
    If the verify created the user, the `calories` module is enabled
    for them by default (see "New-user default" above), and the HTML
    page links to `/tools#token=<the issued token>` ("Choose your
    tools") so they can adjust module enablement right away.
-5. Verify **also starts a browser session** (below) and sets its
+5. Redeeming **also starts a browser session** (below) and sets its
    cookie on the response — the token page is otherwise unchanged.
 6. `POST /auth/magic-link` accepts an optional `next`: a same-origin
    continuation path, stored on the link row. When present and valid,

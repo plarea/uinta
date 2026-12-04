@@ -52,7 +52,7 @@ async function signIn(h, email, { next, acceptJson = false } = {}) {
   const mail = h.sent[h.sent.length - 1];
   const token = /token=(ml_[0-9a-f]+)/.exec(mail.text ?? mail.html)[1];
   const headers = acceptJson ? { accept: "application/json" } : {};
-  return req(h.app, "GET", `/auth/verify?token=${token}`, { headers });
+  return req(h.app, "POST", "/auth/verify", { body: { token }, headers });
 }
 
 test("validateNextPath: only allowlisted same-origin paths survive", () => {

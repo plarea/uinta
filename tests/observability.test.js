@@ -155,7 +155,7 @@ test("admin promotion: the ADMIN_EMAIL account becomes admin at sign-in", async 
 
   await raw("POST", "/auth/magic-link", { email: "owner@example.com" });
   const token = /token=(ml_[0-9a-f]+)/.exec(sent[0].text)[1];
-  const verify = await raw("GET", "/auth/verify?token=" + token);
+  const verify = await raw("POST", "/auth/verify", { token });
   assert.equal(verify.status, 200);
   const { token: apiToken } = JSON.parse(await verify.text());
   const user = await first(db, "SELECT * FROM core_users WHERE email = ?", "owner@example.com");
@@ -170,7 +170,7 @@ test("admin promotion: the ADMIN_EMAIL account becomes admin at sign-in", async 
   // A different email on the same deployment is NOT promoted.
   await raw("POST", "/auth/magic-link", { email: "someone@example.com" });
   const token2 = /token=(ml_[0-9a-f]+)/.exec(sent[1].text)[1];
-  await raw("GET", "/auth/verify?token=" + token2);
+  await raw("POST", "/auth/verify", { token: token2 });
   const other = await first(db, "SELECT * FROM core_users WHERE email = ?", "someone@example.com");
   assert.equal(other.is_admin, 0);
 });
@@ -316,7 +316,7 @@ test("kill switch: signups disabled refuses new accounts, existing users still s
     await raw("POST", "/auth/magic-link", { body: { email } });
     assert.equal(sent.length, before + 1);
     const token = /token=(ml_[0-9a-f]+)/.exec(sent[sent.length - 1].text)[1];
-    return raw("GET", "/auth/verify?token=" + token, { headers: { accept: "application/json" } });
+    return raw("POST", "/auth/verify", { body: { token }, headers: { accept: "application/json" } });
   }
 
   // Existing user created while signups are open.
