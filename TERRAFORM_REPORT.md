@@ -111,8 +111,11 @@ to it except for the two id lines).
   shape with the two id lines replaced; no placeholder text remains.
   (The CI step uses `envsubst`, standard on GitHub's ubuntu runners.)
 - HCL reviewed by inspection for `terraform fmt` conformance
-  (alignment, indentation); the PR's terraform-plan workflow is the
-  first real `fmt -check` / `validate` run.
+  (alignment, indentation) before pushing.
+- **Post-push update**: PR #9's `terraform-plan` workflow ran the
+  first real Terraform validation — `terraform fmt -check`,
+  `init -backend=false`, and `terraform validate` all **passed**
+  (job `terraform-checks`, ~10s), as did both CI `test` jobs.
 - `npm test` — **73/73 pass**, unchanged.
 - `package.json` re-parsed after the script removal — valid JSON.
 
