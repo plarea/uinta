@@ -9,10 +9,10 @@ name: Deploy
 # run the manual "Setup infrastructure" workflow, or locally
 # `npm run setup:infra` — see docs/infrastructure.md. This Deploy
 # workflow is the ongoing path once that bootstrap has been done.
-# The committed wrangler.toml intentionally keeps a placeholder
-# database_id: the real id is a random UUID Cloudflare assigns at
-# creation, so the "Resolve D1 database_id" step below looks it up by
-# database NAME at run time and patches only the runner's copy.
+# The committed wrangler.toml intentionally keeps placeholder ids for
+# D1 and the OAuth KV namespace: the real ids are random UUIDs
+# Cloudflare assigns at creation, so the "Resolve ..." steps below look
+# them up by name/title at run time and patch only the runner's copy.
 
 on:
   workflow_dispatch:
@@ -51,6 +51,21 @@ jobs:
           DB_ID=$(npx --yes wrangler d1 list --json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const db=JSON.parse(s).find(x=>x.name==='toolbox');if(!db){console.error('D1 database toolbox not found. Run the Setup workflow first.');process.exit(1)}console.log(db.uuid||db.id)})")
           sed -i -E "s/^database_id = \".*\"/database_id = \"$DB_ID\"/" wrangler.toml
           grep '^database_id' wrangler.toml
+
+      # Same pattern for the OAuth provider's KV namespace (binding
+      # OAUTH_KV, src/oauth.js): look the id up by the namespace TITLE
+      # and patch only this runner's copy of wrangler.toml. The
+      # namespace's `id = "..."` line is the only bare `id =` line in
+      # the file. Fails loudly if the namespace does not exist yet
+      # (run the Setup workflow first — it creates it).
+      - name: Resolve KV namespace id by title
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          KV_ID=$(npx --yes wrangler kv namespace list | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const start=s.indexOf('['),end=s.lastIndexOf(']');const ns=JSON.parse(s.slice(start,end+1)).find(x=>x.title==='toolbox-oauth');if(!ns){console.error('KV namespace toolbox-oauth not found. Run the Setup workflow first.');process.exit(1)}console.log(ns.id)})")
+          sed -i -E "s/^id = \".*\"/id = \"$KV_ID\"/" wrangler.toml
+          grep '^id' wrangler.toml
 
       # Apply D1 migrations BEFORE the new Worker code goes live, so the
       # code never runs against an older schema.

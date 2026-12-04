@@ -58,12 +58,14 @@ user has turned on. Enablement gates everything:
   malformed body is a `400 validation_error`. The tenant is always the
   token's user — there is no way to toggle another user's modules.
 - `GET /tools` is a public page (it serves only a static shell; all
-  data flows through the authenticated endpoints above). The user
-  pastes their bearer token, or arrives with it in the URL fragment
-  (`/tools#token=...`, which the magic-link verify page links to; the
-  fragment is never sent to the server). The page lists one checkbox
-  per module and PATCHes on toggle. The token lives only in page
-  memory — no cookies, no web storage.
+  data flows through the authenticated endpoints above). When the
+  browser is signed in, the page loads through the session cookie (see
+  "Browser sessions"); otherwise the user pastes their bearer token,
+  or arrives with it in the URL fragment (`/tools#token=...`, which
+  the magic-link verify page links to; the fragment is never sent to
+  the server). The page lists one checkbox per module and PATCHes on
+  toggle. A pasted token lives only in page memory — no web storage,
+  and the page never reads or writes cookies itself.
 
 ### New-user default
 
@@ -74,11 +76,21 @@ later never resets or re-enables anything the user has since changed.
 
 ## Authentication
 
-There is exactly **one auth point**: `authenticate()` in
-`src/core/auth.js`. REST and MCP both pass through it before any routing.
-The only public routes are `GET /health`, `POST /auth/magic-link`,
-`GET /auth/verify`, and `GET /tools` (a static page shell that holds no
-user data; it calls the authenticated API with the user's token).
+There are three credential kinds, all resolving to the same user, and
+module enablement (above) is the only permission layer for all of
+them:
+
+1. **Bearer tokens** (`tb_…`) — the original API credential, resolved
+   by `authenticate()` in `src/core/auth.js`.
+2. **OAuth 2.1 access tokens** — issued by the OAuth provider
+   (below); accepted everywhere a bearer token is.
+3. **Browser sessions** — a cookie for the account pages, accepted
+   only by the account endpoints (`/api/v1/modules`, `/api/v1/tokens`).
+
+The public routes are `GET /health`, `POST /auth/magic-link`,
+`GET /auth/verify`, `POST /auth/logout`, `GET /tools`, and
+`GET /connect` (page shells that hold no user data themselves; all
+data flows through the authenticated endpoints).
 
 ### Bearer tokens
 
@@ -131,24 +143,119 @@ There are no passwords. Email is the identity proof
    for them by default (see "New-user default" above), and the HTML
    page links to `/tools#token=<the issued token>` ("Choose your
    tools") so they can adjust module enablement right away.
+5. Verify **also starts a browser session** (below) and sets its
+   cookie on the response — the token page is otherwise unchanged.
+6. `POST /auth/magic-link` accepts an optional `next`: a same-origin
+   continuation path, stored on the link row. When present and valid,
+   verify responds with a redirect to it (with the session cookie)
+   instead of the token page. `next` is validated at store time and
+   again at redirect time by `validateNextPath`
+   (`src/core/sessions.js`): it must be a path beginning with a single
+   `/` whose pathname is exactly `/tools`, `/connect`, or
+   `/oauth/authorize` (query string preserved — the OAuth continuation
+   needs it). Anything else is silently treated as absent; it never
+   changes the generic request response.
 
 Tokens are also still issued out-of-band for local dev
 (`src/local/seed.js`).
 
-### Future: OAuth 2.1 wrapper for directory-listed MCP clients
+### Browser sessions
 
-Magic links are the auth UX, full stop. OAuth is not a replacement for
-them; it is only a protocol wrapper that public MCP directories
-(Claude, ChatGPT) expect when a user adds a connector. When a listing
-is actually planned:
+For the browser pages (`/connect`, `/tools`), a session replaces the
+pasted token (`src/core/sessions.js`, migration `0004_sessions.sql`):
 
-- An authorization server (or provider) runs the OAuth 2.1 consent
-  flow, with the **magic link as its login step**, and on success
-  **mints an access token into `core_api_tokens`** (the `label` column
-  records the grant type).
-- `authenticate()` does not change, and no handler or module changes
-  either.
-- What remains to build then: the authorize/token endpoints (or an
-  external IdP integration), client registration, scopes (candidate:
-  one scope per module, matching the enablement model), and refresh
-  token handling.
+- A session is a random token (`ts_` + 256 bits); only its SHA-256
+  hash is stored in `core_sessions`, with a 30-day expiry and a
+  `revoked_at` for logout. Sessions are created only by magic-link
+  verify.
+- The cookie is `tb_session`: `HttpOnly; Secure; SameSite=Lax;
+  Path=/`, 30-day `Max-Age`.
+- `POST /auth/logout` revokes the current session and clears the
+  cookie. It is idempotent and needs no auth (a stale cookie must
+  always be clearable).
+- The account endpoints accept the session cookie in place of a
+  bearer token. As a CSRF guard, non-GET requests authenticated by
+  cookie must carry the header `X-Toolbox-Page: 1` (the pages set it;
+  `SameSite=Lax` is the second layer). Bearer-authenticated requests
+  are unaffected. Sessions are **not** accepted on module routes or
+  `/mcp` — those are API surfaces, not browser ones.
+
+### Account endpoints: API token management
+
+`GET /api/v1/tokens` lists the caller's tokens as
+`{ "tokens": [{ "id", "label", "created_at", "revoked_at" }] }` —
+metadata only, never any token material (only hashes exist server-side
+anyway). `POST /api/v1/tokens` with `{ "label": "..." }` (optional,
+default `"api"`, max 80 chars) mints a `tb_` token and returns the
+plaintext exactly once, in that `201` response.
+`DELETE /api/v1/tokens/<id>` revokes one of the caller's tokens; it is
+idempotent, and another user's id returns `404 token_not_found`, like
+any nonexistent id. These endpoints accept either a bearer token or
+the session cookie (with the CSRF header rule above). The tenant is
+always the credential's user.
+
+`GET /connect` is the account page: signed out, it renders the email
+form (which requests a magic link with `next=/connect`, or with the
+continuation it was given); signed in, it renders the user's email,
+the module toggles, the token list with revoke buttons, and a
+create-token form.
+
+### OAuth 2.1 (directory-listed MCP clients)
+
+OAuth is a protocol wrapper around the same sign-in, for MCP clients
+(Claude, ChatGPT) that connect via OAuth instead of a pasted token. It
+is implemented with Cloudflare's official
+`@cloudflare/workers-oauth-provider` (pinned in `package.json`); the
+protocol is the library's, the integration is `src/oauth.js`, and the
+deployed entry is `src/worker.js`. Grants live in the `OAUTH_KV`
+namespace (hashed tokens, encrypted props, managed by the library).
+
+- **Endpoints**: authorize `GET|POST /oauth/authorize` (ours, in the
+  default handler), token `POST /oauth/token`, registration
+  `POST /oauth/register` (dynamic client registration), plus client ID
+  metadata documents (CIMD). Discovery:
+  `GET /.well-known/oauth-authorization-server`; RFC 9728 resource
+  metadata: `GET /.well-known/oauth-protected-resource`. The
+  canonical resource is the bare origin (`https://toolbox.txe.app`),
+  whose audience covers every path.
+- **Topology**: the provider fronts `/mcp` only, so an
+  unauthenticated MCP request gets the provider's `401` with a
+  `WWW-Authenticate` challenge naming the resource metadata — where
+  MCP clients start sign-in. REST accepts OAuth tokens at the app
+  layer (`env.OAUTH_PROVIDER.unwrapToken` in `src/app.js`), so an
+  OAuth token works identically on `/api/v1/*` and `/mcp` without the
+  provider's challenge shadowing the cookie-authenticated account
+  endpoints.
+- **Sign-in inside OAuth is the magic link**: with no browser session,
+  `/oauth/authorize` redirects to `/connect` with the full authorize
+  URL as the continuation; it travels through the magic link's `next`
+  (above) and verify lands the browser back on `/oauth/authorize`
+  with a session. With a session, the authorize endpoint renders a
+  consent page (client name from its registration/CIMD metadata, the
+  requested scopes, the account email, and the currently enabled
+  modules). Approve completes the authorization; deny redirects to
+  the client with `error=access_denied`.
+- **Grant props** are `{ "userId", "email" }`. The API handler
+  resolves the user from `userId` and runs the app's post-auth
+  surface; module enablement remains the permission layer.
+- **Scopes**: `toolbox` (required — the suite is one resource) and
+  `offline_access` (refresh tokens; the library also issues refresh
+  tokens on code exchange by default). Per-module scopes were
+  considered and rejected: enablement already gates modules per user,
+  for every credential kind.
+- **`tb_` coexistence (hard rule)**: existing bearer tokens keep
+  working on `/mcp` and `/api/v1/*` exactly as before. They are not
+  in the provider's token format, so the provider passes them to
+  `resolveExternalToken`, which validates them against
+  `core_api_tokens` (same hash check as `authenticate()`) and returns
+  the same props shape. Revoked tokens fail there too. This is
+  covered by an explicit regression test in `tests/oauth.test.js`.
+
+One expectation from the earlier design sketch did **not** survive
+contact with the library, deliberately: OAuth access tokens are not
+minted into `core_api_tokens`. The provider keeps its own grants in
+KV (hashed, with expiry and revocation built in); forcing them into
+the token table would have meant re-implementing the provider's
+storage. `core_api_tokens` remains the home of human-issued `tb_`
+tokens, and both kinds resolve to the same user at the same auth
+points.

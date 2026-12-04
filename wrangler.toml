@@ -1,6 +1,9 @@
 name = "toolbox"
-main = "src/index.js"
+main = "src/worker.js"
 compatibility_date = "2025-11-01"
+# global_fetch_strictly_public: required by the OAuth provider for CIMD
+# (client ID metadata documents are fetched from public URLs only).
+compatibility_flags = ["global_fetch_strictly_public"]
 
 # Public route for the suite. The existing calorie service keeps its own
 # domain; Toolbox deploys in parallel and does not touch it.
@@ -20,6 +23,15 @@ binding = "DB"
 database_name = "toolbox"
 database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID" # <-- replace after `wrangler d1 create toolbox`
 migrations_dir = "migrations"
+
+# OAuth grant/token storage for @cloudflare/workers-oauth-provider
+# (src/oauth.js). Like database_id above, the id committed here is a
+# placeholder: the real namespace id is resolved at deploy time from
+# the namespace titled "toolbox-oauth" (scripts/setup-infra.sh creates
+# it; the deploy workflow patches this value in the runner's copy).
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "REPLACE_WITH_REAL_KV_NAMESPACE_ID"
 
 # Email Sending binding: magic-link sign-in mail is sent via env.EMAIL
 # (core/magic-links.js). Requires the one-time Email Sending domain
