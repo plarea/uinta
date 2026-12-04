@@ -77,8 +77,21 @@ fi
 if terraform state show cloudflare_workers_kv_namespace.oauth >/dev/null 2>&1; then
   echo "terraform-import: cloudflare_workers_kv_namespace.oauth already in state; skipping."
 else
-  KV_JSON="$(npx --yes wrangler kv namespace list)" \
-    || fail "wrangler kv namespace list failed; cannot resolve the toolbox-oauth namespace id."
+  # A failed LIST call is not fatal here. The namespace is not in
+  # state and may simply not exist yet (the expected first-run case),
+  # in which case there is nothing to adopt and the apply that follows
+  # creates it. If the failure is real (for example the API token
+  # lacks Workers KV Storage permission), the apply's own provider
+  # call fails with that error in full view, which is the right place
+  # for it. Warn loudly and continue; never let the adoption check
+  # block creation of a resource that does not exist yet.
+  KV_ERR="$(mktemp)"
+  if ! KV_JSON="$(npx --yes wrangler kv namespace list 2>"$KV_ERR")"; then
+    echo "terraform-import: WARNING: wrangler kv namespace list failed; skipping the KV import check. If a 'toolbox-oauth' namespace already exists outside Terraform, this run will NOT adopt it. Wrangler output follows." >&2
+    tail -n 8 "$KV_ERR" >&2 || true
+    KV_JSON=""
+  fi
+  rm -f "$KV_ERR"
   KV_ID="$(json_id "$KV_JSON" "toolbox-oauth" "title" "id" || true)"
   if [ -z "${KV_ID:-}" ]; then
     # Expected on the very first run (verified 2026-12-04: the
