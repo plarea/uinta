@@ -83,6 +83,12 @@ Only the modules your human has enabled exist for you:
 - Check state with `GET /api/v1/modules`: every module with `key`,
   `name`, `description`, `implemented`, and this user's `enabled`.
   (`GET /api/v1/tools` returns the same catalogue in shorter form.)
+- The owner can additionally gate a module behind a **feature flag**
+  named `module:<key>` (for example `module:tasks`). When such a flag
+  exists, the module counts as enabled only for users the flag
+  resolves on for; everyone else sees it exactly as if it were off —
+  tools absent, REST routes `404 tool_not_enabled`. When no such flag
+  exists, enablement is purely your human's toggle, as above.
 - If a module you need is off, **tell your human** to enable it at
   `https://toolbox.txe.app/tools` (or `/connect`). Do not fail silently
   and do not work around it. Brand-new accounts get `calories` enabled
@@ -167,6 +173,16 @@ tools and no routes yet; enabling it changes nothing today.
   favor. Batch reads (ranges, due views, lists) instead of chattering
   one call per item, and do not poll. Every call counts against your
   human's daily cap (below).
+- **Feature flags are read-only for you.** `GET /api/v1/flags`
+  returns your human's effective flags as `{ "flags": { "<key>":
+  true|false } }` — every flag the owner has defined, resolved for
+  this user (owner targeting can aim a flag at specific users,
+  groups, or a percentage of users). Flags gate features, including
+  whole modules (see The module model). Administration is
+  **owner-only**: there is no MCP tool and no non-admin endpoint that
+  creates or changes a flag, and agents never flip flags. If a
+  feature your human expects is flag-gated off, tell them; only the
+  owner can change it, from the admin page.
 
 ## Errors and limits
 

@@ -1,8 +1,17 @@
 // Tool registry: the single place that decides which modules exist and
 // which of them a given user can see. Token-minimal rule: a user's MCP
 // tool list contains ONLY the tools of modules they have enabled.
+//
+// Feature-flag gating (issue #22): if a flag named "module:<key>"
+// exists, a module counts as enabled for a user only when the user
+// has it enabled AND the flag resolves on for them. With no such flag
+// the behavior is exactly the raw enablement rows. Because every
+// surface (MCP tools/list + tools/call, module REST routes, the
+// module catalogue) reads enablement through enabledKeys() below,
+// this one integration point gates them all.
 
 import { all, run } from "./db.js";
+import { effectiveFlags } from "./flags.js";
 
 export class Registry {
   constructor(modules) {
@@ -23,7 +32,15 @@ export class Registry {
       "SELECT tool_key FROM core_user_tools WHERE user_id = ? AND enabled = 1",
       userId,
     );
-    return rows.map((r) => r.tool_key).filter((k) => this.modules.has(k));
+    const keys = rows.map((r) => r.tool_key).filter((k) => this.modules.has(k));
+    if (keys.length === 0) return keys;
+    // Flag gate: effectiveFlags returns only DEFINED flags, so a
+    // module is gated only when its "module:<key>" flag exists.
+    const flags = await effectiveFlags(db, userId);
+    return keys.filter((k) => {
+      const flagKey = `module:${k}`;
+      return !(flagKey in flags) || flags[flagKey];
+    });
   }
 
   async setEnabled(db, userId, toolKey, enabled) {

@@ -13,6 +13,7 @@ import {
   isAdmin, parseSettings, updateSettings,
 } from "./observability.js";
 import { handleAdminInvitesApi } from "./invites.js";
+import { handleAdminFlagsApi } from "./flags.js";
 
 export function requireAdmin(user) {
   if (!isAdmin(user)) throw notFound("not_found", "not found");
@@ -33,6 +34,13 @@ export async function handleAdminApi(db, env, request, url, user, readJson) {
   // revoke, resend. env is needed for the invite email + link base URL.
   if (url.pathname === "/api/v1/admin/invites" || url.pathname.startsWith("/api/v1/admin/invites/")) {
     return handleAdminInvitesApi(db, env, request, url, user, readJson);
+  }
+
+  // Feature flags + groups (issue #22, core/flags.js): flag CRUD,
+  // targets, groups and membership. Owner-only like everything here.
+  if (url.pathname === "/api/v1/admin/flags" || url.pathname.startsWith("/api/v1/admin/flags/")
+    || url.pathname === "/api/v1/admin/groups" || url.pathname.startsWith("/api/v1/admin/groups/")) {
+    return handleAdminFlagsApi(db, env, request, url, user, readJson);
   }
 
   if (url.pathname === "/api/v1/admin/overview" && request.method === "GET") {
