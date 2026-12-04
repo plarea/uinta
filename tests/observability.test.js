@@ -1,0 +1,404 @@
+// Observability (issue #20):
+//   - every authenticated REST and MCP request lands in core_request_log
+//     (metadata only — bodies and token material never appear);
+//   - error responses carry their request_id, and the log row is
+//     findable by it; failed-auth attempts are logged with user NULL;
+//   - admin endpoints: admin reads all of them, non-admin gets 404,
+//     anonymous gets 401; ADMIN_EMAIL promotes at magic-link sign-in;
+//   - overview/usage aggregation math on seeded rows;
+//   - daily call cap: 429 past the cap, admins exempt, yesterday's
+//     calls do not count (Denver-day window);
+//   - kill switches: service_paused blocks API/MCP but not admin or
+//     /health; signups_enabled=false refuses new accounts at verify
+//     but existing users still sign in;
+//   - the daily job rolls yesterday into core_usage_daily (idempotent,
+//     unauthenticated rows excluded) and prunes rows older than 90 days;
+//   - /admin page: session-gated, admin only, 404 for everyone else.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { setup, RITZ } from "./helpers.js";
+import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
+import { createApp } from "../src/index.js";
+import { createUser, issueToken } from "../src/core/auth.js";
+import { createSession } from "../src/core/sessions.js";
+import { all, first, run } from "../src/core/db.js";
+import { addDays, denverDate, denverDayRangeUtc } from "../src/core/time.js";
+import { runDailyMaintenance } from "../src/core/observability.js";
+
+const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
+
+// An admin account made directly in the DB (the ADMIN_EMAIL promotion
+// path has its own test below).
+async function makeAdmin(db, email = "admin@example.com") {
+  const user = await createUser(db, { name: "Admin", email });
+  await run(db, "UPDATE core_users SET is_admin = 1 WHERE id = ?", user.id);
+  const token = await issueToken(db, user.id, "test");
+  return { user: { ...user, is_admin: 1 }, token };
+}
+
+async function logRows(db, where = "", ...args) {
+  return all(db, `SELECT * FROM core_request_log ${where} ORDER BY id`, ...args);
+}
+
+async function seedLog(db, { userId = 1, surface = "rest", name = "GET /api/v1/tools", module = null, status = 200, errorCode = null, errorMessage = null, ts }) {
+  await run(
+    db,
+    `INSERT INTO core_request_log (request_id, ts, user_id, surface, name, module, status, duration_ms, error_code, error_message)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    crypto.randomUUID(), ts, userId, surface, name, module, status, 5, errorCode, errorMessage,
+  );
+}
+
+// A timestamp inside the given Denver date (noon UTC is always the
+// same Denver calendar date), offset by whole minutes.
+function denverTs(dateStr, minuteOffset = 0) {
+  return new Date(new Date(`${dateStr}T12:00:00.000Z`).getTime() + minuteOffset * 60000).toISOString();
+}
+
+test("request log: REST and MCP calls are logged; error responses carry request_id", async () => {
+  const { db, client, tokens, users } = await setup();
+
+  const ok = await client.req("GET", "/api/v1/tools", { token: tokens.a });
+  assert.equal(ok.status, 200);
+  const mcp = await client.mcpCall(tokens.a, "get_today", {});
+  assert.ok(mcp && typeof mcp === "object");
+
+  // A failing REST call: tasks is not enabled for A.
+  const err = await client.req("GET", "/api/v1/tasks", { token: tokens.a });
+  assert.equal(err.status, 404);
+  assert.equal(err.json.error.code, "tool_not_enabled");
+  const requestId = err.json.error.request_id;
+  assert.ok(requestId, "error response carries request_id");
+
+  const rows = await logRows(db, "WHERE user_id = ?", users.a.id);
+  const byName = new Map(rows.map((r) => [r.name, r]));
+  assert.equal(byName.get("GET /api/v1/tools").status, 200);
+  assert.equal(byName.get("GET /api/v1/tools").surface, "rest");
+  assert.equal(byName.get("get_today").surface, "mcp");
+  assert.equal(byName.get("get_today").module, "calories");
+  const errRow = rows.find((r) => r.request_id === requestId);
+  assert.ok(errRow, "log row findable by the quoted request_id");
+  assert.equal(errRow.status, 404);
+  assert.equal(errRow.error_code, "tool_not_enabled");
+});
+
+test("request log: bodies and token material never reach the log", async () => {
+  const { db, client, tokens } = await setup();
+  const secretDesc = "ZZSECRETZX tuna melt deluxe";
+  const created = await client.req("POST", "/api/v1/entries", {
+    token: tokens.a,
+    body: { ...RITZ, description: secretDesc },
+  });
+  assert.equal(created.status, 201);
+  const rows = await logRows(db);
+  assert.ok(rows.length >= 1);
+  const everything = JSON.stringify(rows);
+  assert.ok(!everything.includes("ZZSECRETZX"), "request body content is not logged");
+  assert.ok(!everything.includes(tokens.a), "bearer tokens are not logged");
+  assert.ok(!everything.includes("Ritz"), "response body content is not logged");
+});
+
+test("request log: failed-auth attempts are logged with a null user", async () => {
+  const { db, app } = await setup();
+  const res = await app.handle(new Request("http://test/api/v1/tools", {
+    headers: { authorization: "Bearer tb_deadbeef" },
+  }));
+  assert.equal(res.status, 401);
+  const body = JSON.parse(await res.text());
+  assert.ok(body.error.request_id, "401 carries request_id");
+  const rows = await logRows(db, "WHERE user_id IS NULL");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 401);
+  assert.equal(rows[0].error_code, "unauthorized");
+  assert.equal(rows[0].request_id, body.error.request_id);
+});
+
+test("admin endpoints: admin reads all five; non-admin 404; anonymous 401", async () => {
+  const { db, client, tokens } = await setup();
+  const { token: adminToken } = await makeAdmin(db);
+
+  for (const path of ["/api/v1/admin/overview", "/api/v1/admin/errors", "/api/v1/admin/usage", "/api/v1/admin/users", "/api/v1/admin/settings"]) {
+    const asAdmin = await client.req("GET", path, { token: adminToken });
+    assert.equal(asAdmin.status, 200, `admin GET ${path}`);
+    const asUser = await client.req("GET", path, { token: tokens.a });
+    assert.equal(asUser.status, 404, `non-admin GET ${path} is 404`);
+    const anon = await client.req("GET", path, {});
+    assert.equal(anon.status, 401, `anonymous GET ${path} is 401`);
+  }
+
+  const patched = await client.req("PATCH", "/api/v1/admin/settings", {
+    token: adminToken, body: { daily_call_cap: 1234 },
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.json.settings.daily_call_cap, 1234);
+  const badPatch = await client.req("PATCH", "/api/v1/admin/settings", {
+    token: adminToken, body: { nope: true },
+  });
+  assert.equal(badPatch.status, 400);
+});
+
+test("admin promotion: the ADMIN_EMAIL account becomes admin at sign-in", async () => {
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, MIGRATIONS);
+  const sent = [];
+  const env = {
+    EMAIL: { async send(msg) { sent.push(msg); } },
+    ADMIN_EMAIL: "owner@example.com",
+  };
+  const app = createApp({ db, env, foodProviders: [] });
+  const raw = async (method, path, body) => app.handle(new Request(`http://test${path}`, {
+    method,
+    headers: body !== undefined ? { "content-type": "application/json", accept: "application/json" } : { accept: "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }));
+
+  await raw("POST", "/auth/magic-link", { email: "owner@example.com" });
+  const token = /token=(ml_[0-9a-f]+)/.exec(sent[0].text)[1];
+  const verify = await raw("GET", "/auth/verify?token=" + token);
+  assert.equal(verify.status, 200);
+  const { token: apiToken } = JSON.parse(await verify.text());
+  const user = await first(db, "SELECT * FROM core_users WHERE email = ?", "owner@example.com");
+  assert.equal(user.is_admin, 1);
+  const overview = await raw("GET", "/api/v1/admin/overview");
+  assert.equal(overview.status, 401, "no token, no admin");
+  const withToken = await app.handle(new Request("http://test/api/v1/admin/overview", {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }));
+  assert.equal(withToken.status, 200);
+
+  // A different email on the same deployment is NOT promoted.
+  await raw("POST", "/auth/magic-link", { email: "someone@example.com" });
+  const token2 = /token=(ml_[0-9a-f]+)/.exec(sent[1].text)[1];
+  await raw("GET", "/auth/verify?token=" + token2);
+  const other = await first(db, "SELECT * FROM core_users WHERE email = ?", "someone@example.com");
+  assert.equal(other.is_admin, 0);
+});
+
+test("overview aggregation math on seeded rows", async () => {
+  const { db, client, users } = await setup();
+  const { token: adminToken } = await makeAdmin(db);
+  const today = denverDate();
+  const yesterday = addDays(today, -1);
+  // Today: A 3 calls (1 error), B 2 calls. Yesterday: A 5 calls (2 errors).
+  for (let i = 0; i < 3; i++) {
+    await seedLog(db, { userId: users.a.id, ts: denverTs(today, i), status: i === 0 ? 500 : 200, errorCode: i === 0 ? "internal_error" : null });
+  }
+  for (let i = 0; i < 2; i++) await seedLog(db, { userId: users.b.id, ts: denverTs(today, 10 + i) });
+  for (let i = 0; i < 5; i++) {
+    await seedLog(db, {
+      userId: users.a.id, ts: denverTs(yesterday, i),
+      name: "POST /api/v1/entries", module: "calories",
+      status: i < 2 ? 400 : 201, errorCode: i < 2 ? "validation_error" : null,
+    });
+  }
+
+  const r = await client.req("GET", "/api/v1/admin/overview", { token: adminToken });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.json.today, { calls: 5, errors: 1, active_users: 2 });
+  assert.deepEqual(r.json.last_7d, { calls: 10, errors: 3, active_users: 2 });
+  assert.deepEqual(r.json.last_30d, { calls: 10, errors: 3, active_users: 2 });
+  const topErr = r.json.top_errors.find((e) => e.error_code === "validation_error");
+  assert.equal(topErr.count, 2);
+  assert.equal(topErr.name, "POST /api/v1/entries");
+  const topUser = r.json.top_users[0];
+  assert.equal(topUser.user_id, users.a.id);
+  assert.equal(topUser.calls, 8);
+});
+
+test("usage aggregation: rollup rows plus today's live rows", async () => {
+  const { db, client, users } = await setup();
+  const { token: adminToken } = await makeAdmin(db);
+  const today = denverDate();
+  const yesterday = addDays(today, -1);
+  await run(
+    db,
+    `INSERT INTO core_usage_daily (date, user_id, surface, name, module, calls, errors)
+     VALUES (?, ?, 'rest', 'GET /api/v1/tasks', 'tasks', 10, 1), (?, ?, 'mcp', 'get_today', 'calories', 4, 0)`,
+    yesterday, users.a.id, yesterday, users.a.id,
+  );
+  await seedLog(db, { userId: users.a.id, ts: denverTs(today), name: "GET /api/v1/tasks", module: "tasks" });
+
+  const r = await client.req("GET", "/api/v1/admin/usage?days=30", { token: adminToken });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.per_day.length, 30);
+  const y = r.json.per_day.find((d) => d.date === yesterday);
+  assert.deepEqual({ calls: y.calls, errors: y.errors }, { calls: 14, errors: 1 });
+  const t = r.json.per_day.find((d) => d.date === today);
+  assert.equal(t.calls, 1);
+  const tasks = r.json.per_module.find((m) => m.module === "tasks");
+  assert.equal(tasks.calls, 11);
+  const tool = r.json.per_tool.find((x) => x.name === "get_today");
+  assert.equal(tool.calls, 4);
+  assert.equal(tool.surface, "mcp");
+});
+
+test("admin users view: enablement, 30d calls, last active", async () => {
+  const { db, client, users } = await setup();
+  const { token: adminToken } = await makeAdmin(db);
+  const today = denverDate();
+  await seedLog(db, { userId: users.a.id, ts: denverTs(today, 3) });
+  await seedLog(db, { userId: users.a.id, ts: denverTs(today, 9) });
+
+  const r = await client.req("GET", "/api/v1/admin/users", { token: adminToken });
+  assert.equal(r.status, 200);
+  const a = r.json.users.find((u) => u.id === users.a.id);
+  assert.deepEqual(a.modules_enabled, ["calories"]);
+  assert.equal(a.calls_last_30d, 2);
+  assert.equal(a.last_active_at, denverTs(today, 9));
+  assert.equal(a.is_admin, false);
+  const admin = r.json.users.find((u) => u.email === "admin@example.com");
+  assert.equal(admin.is_admin, true);
+});
+
+test("daily cap: 429 past the cap, admin exempt, yesterday does not count", async () => {
+  const { db, client, tokens, users } = await setup();
+  const { token: adminToken } = await makeAdmin(db);
+  const set = await client.req("PATCH", "/api/v1/admin/settings", {
+    token: adminToken, body: { daily_call_cap: 2 },
+  });
+  assert.equal(set.status, 200);
+
+  // Yesterday's calls (Denver) never count toward today's cap.
+  const yesterday = addDays(denverDate(), -1);
+  for (let i = 0; i < 5; i++) await seedLog(db, { userId: users.a.id, ts: denverTs(yesterday, i) });
+
+  assert.equal((await client.req("GET", "/api/v1/tools", { token: tokens.a })).status, 200);
+  assert.equal((await client.req("GET", "/api/v1/tools", { token: tokens.a })).status, 200);
+  const third = await client.req("GET", "/api/v1/tools", { token: tokens.a });
+  assert.equal(third.status, 429);
+  assert.equal(third.json.error.code, "daily_cap_exceeded");
+  assert.ok(third.json.error.request_id, "cap refusal carries request_id");
+
+  // The admin is exempt from the cap.
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await client.req("GET", "/api/v1/tools", { token: adminToken })).status, 200);
+  }
+});
+
+test("kill switch: service_paused blocks API and MCP, not admin or health", async () => {
+  const { db, client, tokens } = await setup();
+  const { token: adminToken } = await makeAdmin(db);
+  await client.req("PATCH", "/api/v1/admin/settings", { token: adminToken, body: { service_paused: true } });
+
+  const api = await client.req("GET", "/api/v1/tools", { token: tokens.a });
+  assert.equal(api.status, 503);
+  assert.equal(api.json.error.code, "service_paused");
+  assert.ok(api.json.error.request_id);
+  const mcp = await client.mcp(tokens.a, "tools/list");
+  assert.equal(mcp.status, 503);
+  assert.equal(mcp.json.error.code, "service_paused");
+
+  const admin = await client.req("GET", "/api/v1/admin/overview", { token: adminToken });
+  assert.equal(admin.status, 200, "admin endpoints stay up while paused");
+  const health = await client.req("GET", "/health", {});
+  assert.equal(health.status, 200);
+
+  // And the owner can unpause through the same exempt surface.
+  const un = await client.req("PATCH", "/api/v1/admin/settings", { token: adminToken, body: { service_paused: false } });
+  assert.equal(un.status, 200);
+  assert.equal((await client.req("GET", "/api/v1/tools", { token: tokens.a })).status, 200);
+});
+
+test("kill switch: signups disabled refuses new accounts, existing users still sign in", async () => {
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, MIGRATIONS);
+  const sent = [];
+  const env = { EMAIL: { async send(msg) { sent.push(msg); } } };
+  const app = createApp({ db, env, foodProviders: [] });
+  const raw = async (method, path, { body, headers = {} } = {}) => app.handle(new Request(`http://test${path}`, {
+    method,
+    headers: { ...(body !== undefined ? { "content-type": "application/json" } : {}), ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }));
+  async function signIn(email) {
+    const before = sent.length;
+    await raw("POST", "/auth/magic-link", { body: { email } });
+    assert.equal(sent.length, before + 1);
+    const token = /token=(ml_[0-9a-f]+)/.exec(sent[sent.length - 1].text)[1];
+    return raw("GET", "/auth/verify?token=" + token, { headers: { accept: "application/json" } });
+  }
+
+  // Existing user created while signups are open.
+  assert.equal((await signIn("existing@example.com")).status, 200);
+  const { user: adminUser } = await makeAdmin(db);
+  assert.ok(adminUser);
+  const adminRow = await first(db, "SELECT id FROM core_users WHERE email = ?", "admin@example.com");
+  const adminToken = await issueToken(db, adminRow.id, "test");
+  const off = await raw("PATCH", "/api/v1/admin/settings", {
+    body: { signups_enabled: false },
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(off.status, 200);
+
+  const refused = await signIn("newcomer@example.com");
+  assert.equal(refused.status, 403);
+  assert.equal(JSON.parse(await refused.text()).error.code, "signups_disabled");
+  assert.equal(await first(db, "SELECT id FROM core_users WHERE email = ?", "newcomer@example.com"), null);
+
+  const again = await signIn("existing@example.com");
+  assert.equal(again.status, 200, "existing users still sign in");
+});
+
+test("daily job: rollup is idempotent, excludes unauthenticated, prunes >90d", async () => {
+  const { db, users } = await setup();
+  const today = denverDate();
+  const yesterday = addDays(today, -1);
+  const ancient = new Date(Date.now() - 100 * 24 * 60 * 60 * 1000).toISOString();
+
+  await seedLog(db, { userId: users.a.id, ts: denverTs(yesterday, 1), name: "GET /api/v1/tasks", module: "tasks" });
+  await seedLog(db, { userId: users.a.id, ts: denverTs(yesterday, 2), name: "GET /api/v1/tasks", module: "tasks", status: 500, errorCode: "internal_error" });
+  await seedLog(db, { userId: users.a.id, ts: denverTs(yesterday, 3), name: "get_today", surface: "mcp", module: "calories" });
+  await seedLog(db, { userId: null, ts: denverTs(yesterday, 4), status: 401, errorCode: "unauthorized" });
+  await seedLog(db, { userId: users.a.id, ts: ancient, name: "GET /api/v1/old" });
+  await seedLog(db, { userId: users.a.id, ts: denverTs(today, 1), name: "GET /api/v1/tools" });
+
+  const result = await runDailyMaintenance(db, new Date());
+  assert.equal(result.rolled_up_date, yesterday);
+  const rollup = await all(db, "SELECT * FROM core_usage_daily ORDER BY name");
+  assert.equal(rollup.length, 2, "unauthenticated rows are not rolled up");
+  const tasksRow = rollup.find((r) => r.name === "GET /api/v1/tasks");
+  assert.equal(tasksRow.date, yesterday);
+  assert.equal(tasksRow.calls, 2);
+  assert.equal(tasksRow.errors, 1);
+
+  // Re-running replaces rather than accumulates.
+  await runDailyMaintenance(db, new Date());
+  const again = await all(db, "SELECT * FROM core_usage_daily WHERE name = 'GET /api/v1/tasks'");
+  assert.equal(again.length, 1);
+  assert.equal(again[0].calls, 2);
+
+  const remaining = await logRows(db);
+  assert.ok(!remaining.some((r) => r.name === "GET /api/v1/old"), "rows older than 90 days are pruned");
+  assert.ok(remaining.some((r) => r.name === "GET /api/v1/tools"), "recent rows survive the prune");
+});
+
+test("/admin page: admin session renders; non-admin and anonymous get 404", async () => {
+  const { db, app, users } = await setup();
+  const { user: adminUser } = await makeAdmin(db);
+  const get = (cookie) => app.handle(new Request("http://test/admin", {
+    headers: cookie ? { cookie } : {},
+  }));
+
+  assert.equal((await get(null)).status, 404);
+  const userSession = await createSession(db, users.a.id);
+  assert.equal((await get(`tb_session=${userSession.token}`)).status, 404);
+
+  const adminSession = await createSession(db, adminUser.id);
+  const page = await get(`tb_session=${adminSession.token}`);
+  assert.equal(page.status, 200);
+  const text = await page.text();
+  assert.ok(text.includes("Toolbox admin"));
+  assert.ok(text.includes("Daily call cap per user"));
+  assert.ok(text.includes("admin@example.com"));
+});
+
+test("denver day range: DST boundaries land on local midnights", async () => {
+  // 2026-03-08 is the spring-forward day in America/Denver (MDT begins).
+  const { start, end } = denverDayRangeUtc("2026-03-08");
+  assert.equal(start, "2026-03-08T07:00:00.000Z"); // midnight MST
+  assert.equal(end, "2026-03-09T06:00:00.000Z"); // midnight MDT (23h day)
+  const fall = denverDayRangeUtc("2026-11-01"); // fall-back day
+  assert.equal(fall.start, "2026-11-01T06:00:00.000Z"); // midnight MDT
+  assert.equal(fall.end, "2026-11-02T07:00:00.000Z"); // midnight MST (25h day)
+});

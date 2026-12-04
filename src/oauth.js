@@ -43,7 +43,7 @@ export const SCOPES_SUPPORTED = ["toolbox", "offline_access"];
 async function loadUser(db, userId) {
   const id = Number(userId);
   if (!Number.isInteger(id)) return null;
-  return first(db, "SELECT id, name, email FROM core_users WHERE id = ?", id);
+  return first(db, "SELECT id, name, email, is_admin FROM core_users WHERE id = ?", id);
 }
 
 // API handler for /mcp: the provider has already authenticated the
@@ -63,7 +63,7 @@ const apiHandler = {
         { status: 401, headers: { "content-type": "application/json" } },
       );
     }
-    const app = createApp({ db: env.DB, env });
+    const app = createApp({ db: env.DB, env, waitUntil: ctx?.waitUntil?.bind(ctx) ?? null });
     return app.handleAuthed(request, user);
   },
 };
@@ -74,7 +74,7 @@ const defaultHandler = {
     if (url.pathname === "/oauth/authorize") {
       return handleAuthorize(request, env);
     }
-    const app = createApp({ db: env.DB, env });
+    const app = createApp({ db: env.DB, env, waitUntil: ctx?.waitUntil?.bind(ctx) ?? null });
     return app.handle(request);
   },
 };
