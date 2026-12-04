@@ -38,6 +38,7 @@ import { createSession, sessionCookieHeader } from "./sessions.js";
 import { promoteAdminIfMatches } from "./observability.js";
 import { badRequest, HttpError, jsonResponse, notFound } from "./errors.js";
 import { baseUrl, EMAIL_RE, escapeHtml, FROM_EMAIL } from "./magic-links.js";
+import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { htmlPage, pageShell } from "./page-style.js";
 
 export const INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -98,7 +99,9 @@ async function findInviteByToken(db, token) {
 
 // Send the invite email via the EMAIL send_email binding when present;
 // otherwise (local dev) log the link. Modeled on sendMagicLinkEmail.
-export async function sendInviteEmail(env, email, link) {
+// When TEST_OUTBOX=1 (staging only, issue #23) a copy is also stored
+// in core_test_outbox, like the sign-in mail.
+export async function sendInviteEmail(env, email, link, db = null) {
   const text = [
     "You're invited to Toolbox",
     "",
@@ -124,6 +127,13 @@ behalf, so your data lives in one place whichever assistant you use.</p>
 <p>This invite is personal to ${escapeHtml(email)} and expires in 30 days.<br>
 If you weren't expecting it, you can ignore this email.</p>
 </body></html>`;
+  if (db && testOutboxEnabled(env)) {
+    try {
+      await recordOutboxMessage(db, { to: email, subject: "You're invited to Toolbox", body: text });
+    } catch (err) {
+      console.error(`[invite] test outbox write failed: ${err?.message ?? err}`);
+    }
+  }
   if (env?.EMAIL && typeof env.EMAIL.send === "function") {
     await env.EMAIL.send({
       from: { email: env?.AUTH_SENDER_EMAIL ?? FROM_EMAIL, name: "Toolbox" },
@@ -162,7 +172,7 @@ async function createInvite(db, env, { email, note, createdBy }) {
   );
   const link = `${baseUrl(env)}/invite/${token}`;
   try {
-    await sendInviteEmail(env, email, link);
+    await sendInviteEmail(env, email, link, db);
   } catch (err) {
     // Same rule as magic links: a delivery failure must not fail the
     // request; the admin can resend. The invite row stands.

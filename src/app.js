@@ -43,6 +43,9 @@
 //       GET  /docs            the agent guide (docs/agents.md rendered;
 //                             core/docs-page.js, issue #32).
 //       GET  /llms.txt        short plain-text summary for agents.
+//       GET  /__test__/outbox latest stored email for an address;
+//                             registered ONLY when TEST_OUTBOX=1
+//                             (staging smoke tests, issue #23).
 //   - API requests authenticate with a per-user bearer token
 //     (core/auth.js authenticate()). Under the OAuth wrapper, an OAuth
 //     access token is also accepted anywhere a bearer token is (it is
@@ -71,6 +74,7 @@ import { handleAdminApi } from "./core/admin.js";
 import { handleAdminPage } from "./core/admin-page.js";
 import { handleInviteAccept, handleInvitePage } from "./core/invites.js";
 import { handleDocsPage, handleLlmsTxt } from "./core/docs-page.js";
+import { handleTestOutbox, testOutboxEnabled } from "./core/test-outbox.js";
 import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
@@ -121,6 +125,19 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // never blocked by the kill switches.
     if (url.pathname === "/health" && request.method === "GET") {
       return jsonResponse(200, { ok: true, service: "toolbox", version: "0.1.0" });
+    }
+    // Test outbox (issue #23): registered ONLY when TEST_OUTBOX=1
+    // (staging). Lets the smoke suite read the sign-in email and
+    // complete the real magic-link flow. Without the var this falls
+    // through to the normal auth path and 404s like any unknown
+    // route. Unauthenticated by design; on staging it sits behind
+    // Cloudflare Access like the rest of the host.
+    if (url.pathname === "/__test__/outbox" && request.method === "GET" && testOutboxEnabled(env)) {
+      try {
+        return await handleTestOutbox(db, url);
+      } catch (err) {
+        return await withRequestId(errorResponse(err), requestId);
+      }
     }
     // Magic-link sign-in: unauthenticated by design (see header comment).
     if (url.pathname === "/auth/magic-link" && request.method === "POST") {
