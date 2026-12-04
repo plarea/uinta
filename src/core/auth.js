@@ -57,12 +57,13 @@ export async function mintToken(db, userId, label = "dev") {
 export async function listUserTokens(db, userId) {
   const rows = await all(
     db,
-    `SELECT id, label, created_at, revoked_at FROM core_api_tokens
+    `SELECT id, label, created_at, last_used_at, revoked_at FROM core_api_tokens
       WHERE user_id = ? ORDER BY created_at DESC, id DESC`,
     userId,
   );
   return rows.map((r) => ({
-    id: r.id, label: r.label, created_at: r.created_at, revoked_at: r.revoked_at,
+    id: r.id, label: r.label, created_at: r.created_at,
+    last_used_at: r.last_used_at, revoked_at: r.revoked_at,
   }));
 }
 
@@ -87,6 +88,11 @@ export async function revokeUserToken(db, userId, tokenId) {
   return "revoked";
 }
 
+// How stale last_used_at may get before authenticate() refreshes it.
+// Display data only (the Modules & tokens table); the throttle keeps
+// the auth hot path from writing on every request.
+export const LAST_USED_REFRESH_MS = 5 * 60 * 1000;
+
 // Resolve the request's bearer token to a user, or throw 401.
 export async function authenticate(db, request) {
   const header = request.headers.get("authorization") ?? "";
@@ -95,11 +101,21 @@ export async function authenticate(db, request) {
   const tokenHash = await sha256Hex(match[1].trim());
   const row = await first(
     db,
-    `SELECT u.id AS id, u.name AS name, u.email AS email, u.is_admin AS is_admin
+    `SELECT u.id AS id, u.name AS name, u.email AS email, u.is_admin AS is_admin,
+            t.id AS token_id, t.last_used_at AS last_used_at
        FROM core_api_tokens t JOIN core_users u ON u.id = t.user_id
       WHERE t.token_hash = ? AND t.revoked_at IS NULL`,
     tokenHash,
   );
   if (!row) throw unauthorized("invalid token");
-  return row;
+  const now = new Date();
+  if (row.last_used_at === null
+    || Date.parse(row.last_used_at) < now.getTime() - LAST_USED_REFRESH_MS) {
+    await run(
+      db,
+      "UPDATE core_api_tokens SET last_used_at = ? WHERE id = ?",
+      now.toISOString(), row.token_id,
+    );
+  }
+  return { id: row.id, name: row.name, email: row.email, is_admin: row.is_admin };
 }

@@ -17,7 +17,7 @@
 // (a page, or an in-flight OAuth authorize request), but only ever to an
 // allowlisted same-origin path — never to an external URL.
 
-import { first, run } from "./db.js";
+import { all, first, run } from "./db.js";
 import { sha256Hex } from "./auth.js";
 
 export const SESSION_COOKIE = "tb_session";
@@ -28,7 +28,7 @@ export const PAGE_HEADER = "x-toolbox-page";
 // authorize path is what lets an OAuth sign-in round trip land back on
 // the consent page; its query string (the whole authorize request) is
 // preserved.
-const NEXT_ALLOWED_PATHS = new Set(["/tools", "/connect", "/oauth/authorize"]);
+const NEXT_ALLOWED_PATHS = new Set(["/tools", "/connect", "/account", "/oauth/authorize"]);
 
 // Validate a user-supplied continuation target. Returns the normalized
 // "path + query" string, or null when the value is not an allowlisted
@@ -107,6 +107,45 @@ export async function resolveSession(db, request) {
     session: { id: row.session_id, expiresAt: row.expires_at },
     user: { id: row.id, name: row.name, email: row.email, is_admin: row.is_admin },
   };
+}
+
+// A user's live sessions (not revoked, not expired), newest first, for
+// the account page. Only id and timestamps are selected — the token
+// hash never leaves this module.
+export async function listUserSessions(db, userId) {
+  const rows = await all(
+    db,
+    `SELECT id, created_at, expires_at FROM core_sessions
+      WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+      ORDER BY created_at DESC, id DESC`,
+    userId, new Date().toISOString(),
+  );
+  return rows.map((r) => ({ id: r.id, created_at: r.created_at, expires_at: r.expires_at }));
+}
+
+// Revoke one of the user's own sessions by id. Returns true when a
+// live session of this user was revoked; false when no such session
+// exists for this user (indistinguishable from nonexistent, so
+// cross-tenant probing learns nothing — same rule as token revoke).
+export async function revokeUserSession(db, userId, sessionId) {
+  const res = await run(
+    db,
+    `UPDATE core_sessions SET revoked_at = ?
+      WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
+    new Date().toISOString(), sessionId, userId,
+  );
+  return (res.meta?.changes ?? 0) === 1;
+}
+
+// Revoke every live session of the user ("sign out everywhere").
+// Returns how many sessions were revoked.
+export async function revokeAllUserSessions(db, userId) {
+  const res = await run(
+    db,
+    "UPDATE core_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+    new Date().toISOString(), userId,
+  );
+  return res.meta?.changes ?? 0;
 }
 
 // Revoke the session carried by this request (logout). Returns true

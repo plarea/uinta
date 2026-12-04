@@ -29,6 +29,7 @@ import { createUser, issueToken, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
 import { badRequest, jsonResponse } from "./errors.js";
+import { pageShell } from "./page-style.js";
 
 export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000;
 export const MAGIC_LINK_PER_EMAIL_PER_HOUR = 5;
@@ -156,14 +157,14 @@ function verifyErrorPage(wantsJson) {
       error: { code: "invalid_magic_link", message: "sign-in link is invalid or expired" },
     });
   }
-  return htmlResponse(400, `<!doctype html>
-<html><head><title>Toolbox sign-in</title></head>
-<body style="font-family: system-ui, sans-serif; line-height: 1.5; max-width: 40rem; margin: 2rem auto; padding: 0 1rem;">
+  return htmlResponse(400, pageShell({
+    title: "Toolbox sign-in",
+    content: `
 <h1>Sign-in link invalid or expired</h1>
 <p>This sign-in link is invalid or has expired. Sign-in links expire after
 15 minutes and can only be used once.</p>
-<p>Request a fresh link and try again.</p>
-</body></html>`);
+<p>Request a fresh link and try again.</p>`,
+  }));
 }
 
 // The signups kill switch (core_settings signups_enabled) is on and
@@ -175,13 +176,13 @@ function signupsDisabledPage(wantsJson) {
       error: { code: "signups_disabled", message: "signups are currently disabled" },
     });
   }
-  return htmlResponse(403, `<!doctype html>
-<html><head><title>Toolbox sign-in</title></head>
-<body style="font-family: system-ui, sans-serif; line-height: 1.5; max-width: 40rem; margin: 2rem auto; padding: 0 1rem;">
+  return htmlResponse(403, pageShell({
+    title: "Toolbox sign-in",
+    content: `
 <h1>Signups are closed</h1>
 <p>Toolbox is not accepting new accounts right now. If you already have
-an account, sign in with the email address you used before.</p>
-</body></html>`);
+an account, sign in with the email address you used before.</p>`,
+  }));
 }
 
 // GET /auth/verify handler (public, like /health). Returns an HTML page
@@ -249,12 +250,12 @@ export async function handleMagicLinkVerify(db, request, registry, env = {}) {
       headers: { location: next, "set-cookie": cookie },
     });
   }
-  const page = htmlResponse(200, `<!doctype html>
-<html><head><title>Toolbox sign-in</title></head>
-<body style="font-family: system-ui, sans-serif; line-height: 1.5; max-width: 40rem; margin: 2rem auto; padding: 0 1rem;">
+  const page = htmlResponse(200, pageShell({
+    title: "Toolbox sign-in",
+    content: `
 <h1>You are signed in</h1>
 <p>Signed in as <strong>${escapeHtml(row.email)}</strong>. Your Toolbox access token is:</p>
-<pre style="background: #f4f4f4; padding: 1rem; overflow-x: auto; user-select: all;">${escapeHtml(apiToken)}</pre>
+<pre class="token-box">${escapeHtml(apiToken)}</pre>
 <p><strong>Copy this token now. It will not be shown again.</strong></p>
 <p><a href="/tools#token=${escapeHtml(apiToken)}">Choose your tools</a> —
 pick which Toolbox modules your assistant can use. The calories module is
@@ -262,8 +263,8 @@ enabled for new accounts; you can turn modules on or off at any time.</p>
 <p>Add it to your assistant's configuration as the bearer token for the
 Toolbox MCP endpoint (<code>https://toolbox.txe.app/mcp</code>), for
 example as an <code>Authorization: Bearer &lt;token&gt;</code> header.
-If you lose it, just request a new sign-in link.</p>
-</body></html>`);
+If you lose it, just request a new sign-in link.</p>`,
+  }));
   page.headers.set("set-cookie", cookie);
   return page;
 }
