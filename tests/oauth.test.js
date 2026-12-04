@@ -1,0 +1,343 @@
+// OAuth 2.1 (Part 3 of the OAuth/sessions build), against the real
+// @cloudflare/workers-oauth-provider with an in-memory KV stub:
+//   - discovery + RFC 9728 resource metadata shapes
+//   - unauthenticated /mcp gets the provider's 401 challenge
+//   - DCR registration of a public client
+//   - full authorization-code + PKCE S256 flow: session-gated consent,
+//     approve, token exchange, the access token on /mcp and on REST,
+//     and a refresh-token grant
+//   - consent deny -> error=access_denied back to the client
+//   - signed-out authorize redirects to /connect, and the magic-link
+//     round trip lands back on the authorize URL (continuation)
+//   - tb_ bearer regression through the provider on /mcp AND REST
+//
+// The provider imports `cloudflare:workers`, which only exists in the
+// Workers runtime, so the specifier is stubbed first (see
+// cloudflare-workers-hook.mjs) and the provider is imported
+// dynamically, after registration.
+
+import { register } from "node:module";
+register("./cloudflare-workers-hook.mjs", import.meta.url);
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
+import { createUser, issueToken } from "../src/core/auth.js";
+import { createSession } from "../src/core/sessions.js";
+import { createMemoryKv } from "../src/local/kv-stub.js";
+import { registry } from "../src/index.js";
+
+const { createOAuthProvider } = await import("../src/oauth.js");
+
+// CIMD support is gated on this compatibility flag in the Workers
+// runtime; the library reads it off the global. Mirror it here.
+globalThis.Cloudflare = { compatibilityFlags: { global_fetch_strictly_public: true } };
+
+const BASE = "https://toolbox.txe.app";
+const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
+const REDIRECT_URI = "https://client.example.com/callback";
+
+async function harness() {
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, MIGRATIONS);
+  const sent = [];
+  const env = {
+    DB: db,
+    OAUTH_KV: createMemoryKv(),
+    EMAIL: { async send(message) { sent.push(message); } },
+  };
+  const provider = createOAuthProvider();
+  const ctx = { waitUntil() {}, passThroughOnException() {} };
+  const call = (request) => provider.fetch(request, env, ctx);
+  return { db, env, sent, provider, call };
+}
+
+async function makeUser(h, { email = "tyler@example.com", calories = true } = {}) {
+  const user = await createUser(h.db, { name: "Tyler", email });
+  if (calories) await registry.setEnabled(h.db, user.id, "calories", true);
+  const { token } = await createSession(h.db, user.id);
+  return { user, cookie: `tb_session=${token}` };
+}
+
+async function registerClient(h) {
+  const res = await h.call(new Request(`${BASE}/oauth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Test Client",
+      redirect_uris: [REDIRECT_URI],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    }),
+  }));
+  assert.equal(res.status, 201);
+  return res.json();
+}
+
+function pkce() {
+  const verifier = `test-verifier-${"v".repeat(40)}`;
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  return { verifier, challenge };
+}
+
+function authorizeUrl(clientId, challenge, { scope = "toolbox offline_access", state = "state-123" } = {}) {
+  const url = new URL(`${BASE}/oauth/authorize`);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", clientId);
+  url.searchParams.set("redirect_uri", REDIRECT_URI);
+  url.searchParams.set("scope", scope);
+  url.searchParams.set("state", state);
+  url.searchParams.set("code_challenge", challenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  return url;
+}
+
+function cookieHeaderFrom(res) {
+  return res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+}
+
+// GET the consent page; returns { res, html, handle, consentCookie }.
+async function getConsent(h, clientId, challenge, sessionCookie) {
+  const res = await h.call(new Request(authorizeUrl(clientId, challenge), {
+    headers: { cookie: sessionCookie },
+  }));
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  const handle = /name="handle" value="([^"]+)"/.exec(html)?.[1];
+  assert.ok(handle, "consent page carries the transaction handle");
+  return { res, html, handle, consentCookie: cookieHeaderFrom(res) };
+}
+
+async function postDecision(h, { handle, consentCookie, sessionCookie, decision, scopes = ["toolbox", "offline_access"] }) {
+  const form = new URLSearchParams();
+  form.set("handle", handle);
+  form.set("decision", decision);
+  for (const s of scopes) form.append("scope", s);
+  return h.call(new Request(`${BASE}/oauth/authorize`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: `${sessionCookie}; ${consentCookie}`,
+    },
+    body: form.toString(),
+  }));
+}
+
+async function exchangeCode(h, clientId, code, verifier) {
+  const form = new URLSearchParams({
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: REDIRECT_URI,
+    client_id: clientId,
+    code_verifier: verifier,
+  });
+  const res = await h.call(new Request(`${BASE}/oauth/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+  }));
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+async function mcpWith(h, token, method = "tools/list", params = undefined) {
+  const res = await h.call(new Request(`${BASE}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) }),
+  }));
+  return { res, json: res.status === 200 ? await res.json() : null };
+}
+
+test("discovery: authorization-server metadata has the expected shape", async () => {
+  const h = await harness();
+  const res = await h.call(new Request(`${BASE}/.well-known/oauth-authorization-server`));
+  assert.equal(res.status, 200);
+  const meta = await res.json();
+  assert.equal(meta.issuer, BASE);
+  assert.equal(meta.authorization_endpoint, `${BASE}/oauth/authorize`);
+  assert.equal(meta.token_endpoint, `${BASE}/oauth/token`);
+  assert.equal(meta.registration_endpoint, `${BASE}/oauth/register`);
+  assert.ok(meta.code_challenge_methods_supported.includes("S256"));
+  assert.ok(meta.scopes_supported.includes("toolbox"));
+  assert.ok(meta.scopes_supported.includes("offline_access"));
+  assert.equal(meta.client_id_metadata_document_supported, true, "CIMD advertised");
+});
+
+test("discovery: RFC 9728 resource metadata names the origin as the resource", async () => {
+  const h = await harness();
+  const res = await h.call(new Request(`${BASE}/.well-known/oauth-protected-resource`));
+  assert.equal(res.status, 200);
+  const meta = await res.json();
+  assert.equal(meta.resource, BASE);
+  assert.deepEqual(meta.authorization_servers, [BASE]);
+  assert.ok(meta.scopes_supported.includes("toolbox"));
+  assert.ok(meta.bearer_methods_supported.includes("header"));
+});
+
+test("unauthenticated /mcp gets the OAuth 401 challenge", async () => {
+  const h = await harness();
+  const { res } = await mcpWith(h, "");
+  assert.equal(res.status, 401);
+  const challenge = res.headers.get("www-authenticate") ?? "";
+  assert.ok(challenge.includes(`${BASE}/.well-known/oauth-protected-resource`), `challenge points at the resource metadata: ${challenge}`);
+
+  const garbage = await mcpWith(h, "not-a-real-token");
+  assert.equal(garbage.res.status, 401);
+  assert.equal((await garbage.res.json()).error, "invalid_token");
+});
+
+test("DCR registers a public client", async () => {
+  const h = await harness();
+  const client = await registerClient(h);
+  assert.equal(typeof client.client_id, "string");
+  assert.ok(client.client_id.length >= 8, "an opaque client_id was issued");
+  assert.equal(client.token_endpoint_auth_method, "none");
+  assert.deepEqual(client.redirect_uris, [REDIRECT_URI]);
+});
+
+test("full flow: consent approve -> code + PKCE exchange -> /mcp, REST, refresh", async () => {
+  const h = await harness();
+  const { cookie } = await makeUser(h);
+  const client = await registerClient(h);
+  const { verifier, challenge } = pkce();
+
+  const { html, handle, consentCookie } = await getConsent(h, client.client_id, challenge, cookie);
+  assert.ok(html.includes("Test Client"), "consent names the client");
+  assert.ok(html.includes("tyler@example.com"), "consent names the account");
+  assert.ok(html.includes("Calories"), "consent lists enabled modules");
+  assert.ok(html.includes("toolbox"), "consent shows the requested scope");
+
+  const decision = await postDecision(h, { handle, consentCookie, sessionCookie: cookie, decision: "approve" });
+  assert.equal(decision.status, 302);
+  const back = new URL(decision.headers.get("location"));
+  assert.equal(`${back.origin}${back.pathname}`, REDIRECT_URI);
+  assert.equal(back.searchParams.get("state"), "state-123");
+  assert.ok(back.searchParams.get("code"), "an authorization code came back");
+  assert.equal(back.searchParams.get("iss"), BASE);
+
+  const tokens = await exchangeCode(h, client.client_id, back.searchParams.get("code"), verifier);
+  assert.equal(tokens.token_type.toLowerCase(), "bearer");
+  assert.ok(tokens.access_token);
+  assert.ok(tokens.refresh_token, "refresh token issued");
+  assert.ok(tokens.scope.split(" ").includes("toolbox"));
+
+  // The access token on /mcp returns only the enabled module's tools.
+  const list = await mcpWith(h, tokens.access_token);
+  assert.equal(list.res.status, 200);
+  const names = list.json.result.tools.map((t) => t.name).sort();
+  assert.deepEqual(names, [
+    "delete_entry", "get_range", "get_settings", "get_today", "log_entry",
+    "log_weight", "search_food", "undo_last", "update_target",
+  ], "exactly the enabled calories module's tools");
+
+  // …and the same token works on REST, via the app layer.
+  const rest = await h.call(new Request(`${BASE}/api/v1/modules`, {
+    headers: { authorization: `Bearer ${tokens.access_token}` },
+  }));
+  assert.equal(rest.status, 200);
+  assert.equal((await rest.json()).modules.find((m) => m.key === "calories").enabled, true);
+  const today = await h.call(new Request(`${BASE}/api/v1/today`, {
+    headers: { authorization: `Bearer ${tokens.access_token}` },
+  }));
+  assert.equal(today.status, 200, "module REST route works with the OAuth token");
+
+  // Refresh grant mints a new working access token.
+  const refreshForm = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: tokens.refresh_token,
+    client_id: client.client_id,
+  });
+  const refreshedRes = await h.call(new Request(`${BASE}/oauth/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: refreshForm.toString(),
+  }));
+  assert.equal(refreshedRes.status, 200);
+  const refreshed = await refreshedRes.json();
+  assert.ok(refreshed.access_token);
+  const relist = await mcpWith(h, refreshed.access_token);
+  assert.equal(relist.res.status, 200);
+});
+
+test("consent deny redirects with error=access_denied and the client's state", async () => {
+  const h = await harness();
+  const { cookie } = await makeUser(h);
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const { handle, consentCookie } = await getConsent(h, client.client_id, challenge, cookie);
+
+  const decision = await postDecision(h, { handle, consentCookie, sessionCookie: cookie, decision: "deny" });
+  assert.equal(decision.status, 302);
+  const back = new URL(decision.headers.get("location"));
+  assert.equal(`${back.origin}${back.pathname}`, REDIRECT_URI);
+  assert.equal(back.searchParams.get("error"), "access_denied");
+  assert.equal(back.searchParams.get("state"), "state-123");
+});
+
+test("authorize without a session redirects to /connect carrying the authorize URL", async () => {
+  const h = await harness();
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const res = await h.call(new Request(authorizeUrl(client.client_id, challenge)));
+  assert.equal(res.status, 302);
+  const to = new URL(res.headers.get("location"), BASE);
+  assert.equal(to.pathname, "/connect");
+  const next = to.searchParams.get("next");
+  assert.ok(next.startsWith("/oauth/authorize?"), "continuation is the authorize path");
+  assert.ok(next.includes(`client_id=${client.client_id}`), "continuation keeps the query");
+});
+
+test("magic-link round trip lands back on /oauth/authorize (full continuation)", async () => {
+  const h = await harness();
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const url = authorizeUrl(client.client_id, challenge);
+  const next = url.pathname + url.search;
+
+  const post = await h.call(new Request(`${BASE}/auth/magic-link`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "fresh@example.com", next }),
+  }));
+  assert.equal(post.status, 200);
+  const mail = h.sent[h.sent.length - 1];
+  const mlToken = /token=(ml_[0-9a-f]+)/.exec(mail.text ?? mail.html)[1];
+
+  const verify = await h.call(new Request(`${BASE}/auth/verify?token=${mlToken}`));
+  assert.equal(verify.status, 302);
+  assert.equal(verify.headers.get("location"), next, "verify redirects to the authorize URL, query intact");
+  const cookie = cookieHeaderFrom(verify);
+  assert.ok(cookie.startsWith("tb_session="), "session cookie set by verify");
+
+  const consent = await h.call(new Request(url, { headers: { cookie } }));
+  assert.equal(consent.status, 200);
+  const html = await consent.text();
+  assert.ok(html.includes("Test Client"));
+  assert.ok(html.includes("fresh@example.com"), "the new account is on the consent page");
+  assert.ok(html.includes("Calories"), "new accounts have calories enabled");
+});
+
+test("tb_ bearer regression through the provider: /mcp and REST", async () => {
+  const h = await harness();
+  const user = await createUser(h.db, { name: "Legacy", email: "legacy@example.com" });
+  await registry.setEnabled(h.db, user.id, "calories", true);
+  const tb = await issueToken(h.db, user.id, "test");
+
+  const list = await mcpWith(h, tb);
+  assert.equal(list.res.status, 200, "tb_ token still works on /mcp");
+  assert.equal(list.json.result.tools.length, 9, "the same enabled-tools list as OAuth");
+
+  const rest = await h.call(new Request(`${BASE}/api/v1/modules`, {
+    headers: { authorization: `Bearer ${tb}` },
+  }));
+  assert.equal(rest.status, 200, "tb_ token still works on REST");
+
+  // A revoked tb_ token stops working through the provider too.
+  const { run } = await import("../src/core/db.js");
+  await run(h.db, "UPDATE core_api_tokens SET revoked_at = ? WHERE user_id = ?", new Date().toISOString(), user.id);
+  const dead = await mcpWith(h, tb);
+  assert.equal(dead.res.status, 401);
+});
