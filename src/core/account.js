@@ -11,7 +11,7 @@
 // dispatch. The tenant is always the authenticated user; another user's
 // session id reads as not found, exactly like token revoke.
 
-import { first, run } from "./db.js";
+import { batch, first } from "./db.js";
 import { jsonResponse, notFound } from "./errors.js";
 import { isAdmin } from "./observability.js";
 import {
@@ -26,10 +26,14 @@ const SESSION_PATH = /^\/api\/v1\/account\/sessions\/([^/]+)$/;
 // core_request_log / core_usage_daily are observability metadata, but
 // they are this user's data and the deletion promise is "all of it".
 export const USER_DATA_TABLES = [
-  // module tables
+  // Module tables, CHILD ROWS BEFORE THEIR PARENTS: foreign keys are
+  // enforced and no FK has ON DELETE, so deleting a parent first
+  // fails. task_items reference task_lists; maint_records and
+  // maint_mileage_readings reference maint_assets, and maint_records
+  // also reference maint_tasks.
   "cal_entries", "cal_weights", "cal_settings", "cal_idempotency",
-  "task_lists", "task_items", "task_idempotency",
-  "maint_assets", "maint_tasks", "maint_records", "maint_mileage_readings",
+  "task_items", "task_lists", "task_idempotency",
+  "maint_records", "maint_mileage_readings", "maint_tasks", "maint_assets",
   "maint_idempotency",
   // core tables
   "core_api_tokens", "core_sessions", "core_user_tools",
@@ -37,8 +41,18 @@ export const USER_DATA_TABLES = [
   // feature flags (issue #22): the user's group memberships and the
   // flag targets that name the user. Group/percent targets name no
   // user (user_id NULL) and are not this user's data.
-  "core_group_members", "core_flag_targets",
+  "core_flag_targets", "core_group_members",
 ];
+
+// Tables that carry a user_id column but are deliberately NOT deleted
+// with the account. The schema-guard test (tests/account.test.js)
+// fails if a user_id table appears in neither list, so a future
+// module cannot silently escape account deletion; an entry here needs
+// a comment saying why the rows outlive the user. Currently empty:
+// cal_foods_cache would belong here, but it has no user_id column
+// (shared public-nutrition cache), and core_invites is keyed by email
+// / created_by, not user_id.
+export const USER_DATA_TABLES_ALLOWLIST = [];
 
 // OAuth grants and their access tokens live in the OAUTH_KV namespace,
 // keyed by user id (workers-oauth-provider key layout):
@@ -76,15 +90,21 @@ async function deleteOAuthGrants(env, userId) {
 // Hard-delete a user and all of their data. Returns a summary for the
 // caller (and the report/tests): how many OAuth KV keys were removed.
 export async function deleteUserAccount(db, env, user) {
-  for (const table of USER_DATA_TABLES) {
-    await run(db, `DELETE FROM ${table} WHERE user_id = ?`, user.id);
-  }
+  const statements = USER_DATA_TABLES.map((table) =>
+    db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).bind(user.id));
   // Magic links are keyed by email, not user id.
   if (user.email) {
-    await run(db, "DELETE FROM core_magic_links WHERE email = ?", user.email);
+    statements.push(
+      db.prepare("DELETE FROM core_magic_links WHERE email = ?").bind(user.email));
   }
+  statements.push(db.prepare("DELETE FROM core_users WHERE id = ?").bind(user.id));
+  // One batch = one transaction: if any delete fails, nothing is
+  // deleted (the pre-#40 code deleted table by table and stranded a
+  // half-deleted account on the first FK failure).
+  await batch(db, statements);
+  // OAuth KV cleanup stays outside the batch — KV has no transactions
+  // — and runs only once the D1 side has committed.
   const oauthKeysDeleted = await deleteOAuthGrants(env, user.id);
-  await run(db, "DELETE FROM core_users WHERE id = ?", user.id);
   return { oauthKeysDeleted };
 }
 
