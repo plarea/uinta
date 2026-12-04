@@ -38,7 +38,7 @@ export const MAGIC_LINK_PER_IP_PER_HOUR = 20;
 // Sender address for sign-in mail; overridable via env.AUTH_SENDER_EMAIL.
 export const FROM_EMAIL = "auth@txe.app";
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, (c) => ({
@@ -50,7 +50,7 @@ function htmlResponse(status, body) {
   return new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8" } });
 }
 
-function baseUrl(env) {
+export function baseUrl(env) {
   return (env?.APP_BASE_URL ?? "https://toolbox.txe.app").replace(/\/+$/, "");
 }
 
@@ -214,8 +214,23 @@ export async function handleMagicLinkVerify(db, request, registry, env = {}) {
     // is refused here — the one place accounts come into existence.
     // (The link itself is already claimed; the user can retry once
     // signups reopen, with a fresh link.)
+    // Entitlement exception (issue #15): a pending invite for this
+    // email is a signup entitlement, so creation is allowed even with
+    // open signups off — invites always work; signups_enabled governs
+    // only uninvited signups. The predicate matches
+    // findPendingInviteForEmail in core/invites.js, inlined here to
+    // keep the two modules out of an import cycle.
     const settings = await getSettings(db);
-    if (settings.signups_enabled !== "true") return signupsDisabledPage(wantsJson);
+    if (settings.signups_enabled !== "true") {
+      const invite = await first(
+        db,
+        `SELECT id FROM core_invites
+          WHERE email = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?
+          LIMIT 1`,
+        row.email, nowIso,
+      );
+      if (!invite) return signupsDisabledPage(wantsJson);
+    }
     user = await createUser(db, { name: row.email.split("@")[0], email: row.email });
     // Brand-new user only: enable calories by default. This runs exactly
     // once per user (at creation); later verifies skip this branch, so a

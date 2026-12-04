@@ -12,6 +12,7 @@ import {
   getOverview, getRecentErrors, getSettings, getUsage, getAdminUsers,
   isAdmin, parseSettings, updateSettings,
 } from "./observability.js";
+import { handleAdminInvitesApi } from "./invites.js";
 
 export function requireAdmin(user) {
   if (!isAdmin(user)) throw notFound("not_found", "not found");
@@ -25,8 +26,14 @@ function intParam(url, name, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.trunc(n)));
 }
 
-export async function handleAdminApi(db, request, url, user, readJson) {
+export async function handleAdminApi(db, env, request, url, user, readJson) {
   requireAdmin(user);
+
+  // Invites (issue #15, core/invites.js): batch create/resend, list,
+  // revoke, resend. env is needed for the invite email + link base URL.
+  if (url.pathname === "/api/v1/admin/invites" || url.pathname.startsWith("/api/v1/admin/invites/")) {
+    return handleAdminInvitesApi(db, env, request, url, user, readJson);
+  }
 
   if (url.pathname === "/api/v1/admin/overview" && request.method === "GET") {
     return jsonResponse(200, await getOverview(db));

@@ -18,11 +18,23 @@ export async function handleAccountPage(db, request) {
     return new Response(null, { status: 302, headers: { location: "/" } });
   }
   const user = resolved.user;
+  // Landing notices: invite acceptance (core/invites.js) redirects
+  // here with one of these after starting the session.
+  const noticeParam = new URL(request.url).searchParams.get("notice");
+  const notice = noticeParam === "invite-welcome"
+    ? `<div class="notice">Welcome to Toolbox. Your account is ready.
+To connect your assistant, head to
+<a href="/tools">Modules &amp; tokens</a>.</div>`
+    : noticeParam === "invite-existing"
+      ? `<div class="notice">You already had a Toolbox account, so your
+invite has been marked as accepted and you are signed in to that
+account.</div>`
+      : "";
   return htmlPage(200, pageShell({
     title: "Toolbox — Account",
     user,
     current: "account",
-    content: `
+    content: `${notice}
 <h1>Account</h1>
 <p class="muted">Signed in as <strong>${escapeHtml(user.email ?? user.name ?? "")}</strong>.</p>
 

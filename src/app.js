@@ -26,6 +26,12 @@
 //       GET  /auth/verify     redeem a magic link; issues a bearer
 //                             token AND a browser session cookie.
 //       POST /auth/logout     revoke the browser session.
+//       GET  /invite/<token>  invite landing page (public; the token
+//                             is the credential).
+//       POST /invite/<token>/accept
+//                             accept an invite: find-or-create the
+//                             account, start a session, land on
+//                             /account (core/invites.js, issue #15).
 //       GET  /                landing page (sign-in form, or the
 //                             signed-in link list; renders per session).
 //       GET  /account         account self-service (session-gated;
@@ -60,6 +66,7 @@ import { handleAccountPage } from "./core/account-page.js";
 import { handleAccountEndpoints } from "./core/account.js";
 import { handleAdminApi } from "./core/admin.js";
 import { handleAdminPage } from "./core/admin-page.js";
+import { handleInviteAccept, handleInvitePage } from "./core/invites.js";
 import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
@@ -79,6 +86,8 @@ export const registry = new Registry([caloriesModule, tasksModule, expensesModul
 
 const TOKENS_PATH = /^\/api\/v1\/tokens\/([^/]+)$/;
 const ADMIN_PATH = /^\/api\/v1\/admin(\/|$)/;
+const INVITE_PATH = /^\/invite\/([^/]+)$/;
+const INVITE_ACCEPT_PATH = /^\/invite\/([^/]+)\/accept$/;
 
 function isAccountApi(pathname) {
   return pathname === "/api/v1/modules" || pathname === "/api/v1/tokens" || TOKENS_PATH.test(pathname)
@@ -125,6 +134,22 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
         return new Response("sign-in failed", { status: 500, headers: { "content-type": "text/plain" } });
       }
     }
+    // Invites (issue #15): public landing + acceptance. The invite
+    // token is the credential; both endpoints are rate-limited per IP
+    // inside core/invites.js.
+    const inviteAcceptMatch = INVITE_ACCEPT_PATH.exec(url.pathname);
+    if (inviteAcceptMatch && request.method === "POST") {
+      try {
+        return await handleInviteAccept(db, env, request, registry, decodeURIComponent(inviteAcceptMatch[1]));
+      } catch (err) {
+        console.error(err);
+        return new Response("invite acceptance failed", { status: 500, headers: { "content-type": "text/plain" } });
+      }
+    }
+    const inviteMatch = INVITE_PATH.exec(url.pathname);
+    if (inviteMatch && request.method === "GET") {
+      return handleInvitePage(db, request, decodeURIComponent(inviteMatch[1]));
+    }
     // Logout: revoke the browser session (if any) and clear the cookie.
     // Idempotent and unauthenticated — a stale cookie must always be
     // clearable.
@@ -160,7 +185,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
       try {
         const user = await authenticateAny(request);
         return await observe(request, user, { requestId, adminSurface: true },
-          (obs) => handleAdminApi(db, request, url, user, readJson));
+          (obs) => handleAdminApi(db, env, request, url, user, readJson));
       } catch (err) {
         return await authFailure(request, err, requestId);
       }
