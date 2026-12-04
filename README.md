@@ -110,9 +110,10 @@ src/local/              node:sqlite D1 adapter, in-memory KV stub, dev server, s
 migrations/             D1 migrations (core_, cal_ prefixed tables)
 tests/                  node:test suites
 docs/                   architecture, contracts, tenancy/auth, infrastructure
-scripts/setup-infra.sh  idempotent infrastructure bootstrap (D1, KV, migrations, deploy, verify)
-.github/workflows/      CI (tests on PR/push) + Deploy + Setup (manual bootstrap)
-wrangler.toml           Worker route (toolbox.txe.app) + D1 and KV bindings
+infra/                  Terraform: D1 + KV resources, shared R2 state backend
+scripts/terraform-import.sh  idempotent one-time import of the existing D1/KV into Terraform state
+.github/workflows/      CI (tests on PR/push) + Deploy (verify → Terraform → wrangler) + Terraform PR checks
+wrangler.toml           Worker route (toolbox.txe.app) + D1 and KV bindings (placeholder ids; local dev only — CI renders wrangler.toml.template with Terraform outputs)
 ```
 
 ## CI/CD
@@ -121,15 +122,17 @@ wrangler.toml           Worker route (toolbox.txe.app) + D1 and KV bindings
   install, syntax check (no typechecker is configured; the codebase is
   plain ESM JavaScript with no build step), and the full test suite.
 - **Deploy** (`.github/workflows/deploy.yml`): on push to `main` or
-  manual dispatch — runs the tests, resolves the D1 and KV ids by
-  name/title, applies D1 migrations
-  (`wrangler d1 migrations apply toolbox --remote`), then deploys the
-  Worker, using the official `cloudflare/wrangler-action`.
-- **Setup infrastructure** (`.github/workflows/setup.yml`): runs the
-  same idempotent bootstrap as `npm run setup:infra` (below) in CI —
-  automatically on push to `main` when the setup script, migrations,
-  `wrangler.toml`, or the workflow itself changes, and manually any
-  time via dispatch.
+  manual dispatch — one pipeline with ordered jobs: **verify** (tests)
+  → **infra** (Terraform apply, only when `infra/**`,
+  `wrangler.toml.template`, `migrations/**`, or the workflow changed)
+  → **deploy** (renders `wrangler.toml` from `wrangler.toml.template`
+  using Terraform outputs, applies D1 migrations with
+  `wrangler d1 migrations apply toolbox --remote`, deploys the Worker
+  with the official `cloudflare/wrangler-action`, health-checks). A
+  failed infra job blocks the deploy; a skipped one does not.
+- **Terraform plan checks** (`.github/workflows/terraform-plan.yml`):
+  on PRs touching `infra/**` — credential-free `terraform fmt -check`,
+  `init -backend=false`, and `validate` (no secrets, no state access).
 
 ### Required GitHub secrets
 
@@ -137,31 +140,41 @@ wrangler.toml           Worker route (toolbox.txe.app) + D1 and KV bindings
 | --- | --- |
 | `CLOUDFLARE_API_TOKEN` | Cloudflare API token with Workers Scripts + D1 + Workers KV Storage edit permissions for the account |
 | `CLOUDFLARE_ACCOUNT_ID` | The Cloudflare account ID that owns the Worker and D1 database |
+| `TF_STATE_R2_ACCESS_KEY_ID` | Access Key ID of the bucket-scoped R2 token for the shared `terraform-state` bucket (Terraform state backend only) |
+| `TF_STATE_R2_SECRET_ACCESS_KEY` | Secret Access Key of the same R2 token |
 
-These can be set at repository or organization level. No other secrets
-are needed; `USDA_API_KEY`, if used, is a Worker secret set with
-`wrangler secret put USDA_API_KEY`, not a GitHub secret.
+These can be set at repository or organization level (organization
+level recommended — every project in the account shares the state
+bucket and its token). No other secrets are needed; `USDA_API_KEY`, if
+used, is a Worker secret set with `wrangler secret put USDA_API_KEY`,
+not a GitHub secret.
 
-### One-time Cloudflare setup (before the first deploy)
+### One-time Cloudflare setup (before the first Terraform deploy)
 
-```sh
-wrangler login            # or export CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID
-npm run setup:infra       # creates D1 + the OAuth KV namespace, writes their
-                          # ids into wrangler.toml, applies migrations,
-                          # deploys, health-checks
-```
+Infrastructure is Terraform (`infra/`), with state in a shared,
+account-level R2 bucket named `terraform-state` — one bucket for every
+project in the account, each with its own state key (this project's is
+`uinta/terraform.tfstate`). The one-time bootstrap:
 
-The script (`scripts/setup-infra.sh`) is idempotent — safe to re-run
-any time — and supports `--dry-run` and `--no-deploy`. The same
-bootstrap is available in GitHub Actions as the
-**Setup infrastructure** workflow, which also re-runs automatically
-whenever the infrastructure definitions change on `main`. The resource
-ids in the committed `wrangler.toml` stay clearly marked placeholders
-on purpose: the real ids are random UUIDs assigned at creation, and
-both the setup script and the Deploy workflow resolve them by name at
-run time (`wrangler d1 list --json` returns `uuid` + `name`;
-`wrangler kv namespace list` returns `id` + `title`). Full details:
-[`docs/infrastructure.md`](docs/infrastructure.md).
+1. Create the R2 bucket `terraform-state`
+   (`npx wrangler r2 bucket create terraform-state`, or the dashboard).
+2. Create a bucket-scoped R2 API token (dashboard → R2 → Manage API
+   tokens; Object Read & Write on `terraform-state` only).
+3. Add the plarea org secrets `TF_STATE_R2_ACCESS_KEY_ID` and
+   `TF_STATE_R2_SECRET_ACCESS_KEY` from that token.
+4. Confirm the existing `CLOUDFLARE_API_TOKEN` covers D1 + Workers KV
+   (it already deploys both today).
+
+The existing production D1 database is adopted by one-time import
+(`scripts/terraform-import.sh`, run automatically by the Deploy
+workflow before apply) — never recreated. The `toolbox-oauth` KV
+namespace does not exist yet, so the import script skips it and the
+first apply creates it. The committed
+`wrangler.toml` keeps placeholder ids for local dev; CI renders its
+own from `wrangler.toml.template` with the ids from Terraform state.
+Terraform owns resource creation only; wrangler owns code deploys and
+migrations; Cloudflare-managed email DNS is never in Terraform. Full
+details: [`docs/infrastructure.md`](docs/infrastructure.md).
 
 ## License
 
