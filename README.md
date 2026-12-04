@@ -104,9 +104,11 @@ wrangler.toml           Worker route (toolbox.txe.app) + D1 binding
   manual dispatch — runs the tests, applies D1 migrations
   (`wrangler d1 migrations apply toolbox --remote`), then deploys the
   Worker, using the official `cloudflare/wrangler-action`.
-- **Setup infrastructure** (`.github/workflows/setup.yml`): manual
-  dispatch only — runs the same idempotent bootstrap as
-  `npm run setup:infra` (below) in CI.
+- **Setup infrastructure** (`.github/workflows/setup.yml`): runs the
+  same idempotent bootstrap as `npm run setup:infra` (below) in CI —
+  automatically on push to `main` when the setup script, migrations,
+  `wrangler.toml`, or the workflow itself changes, and manually any
+  time via dispatch.
 
 ### Required GitHub secrets
 
@@ -129,8 +131,9 @@ npm run setup:infra       # creates D1, writes database_id into wrangler.toml,
 
 The script (`scripts/setup-infra.sh`) is idempotent — safe to re-run
 any time — and supports `--dry-run` and `--no-deploy`. The same
-bootstrap is available in GitHub Actions as the manual-dispatch
-**Setup infrastructure** workflow. The `database_id` in the committed
+bootstrap is available in GitHub Actions as the
+**Setup infrastructure** workflow, which also re-runs automatically
+whenever the infrastructure definitions change on `main`. The `database_id` in the committed
 `wrangler.toml` stays a clearly marked placeholder on purpose: the real
 id is a random UUID assigned at creation, and both the setup script and
 the Deploy workflow resolve it by database name at run time

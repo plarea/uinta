@@ -1,26 +1,27 @@
 name: Setup infrastructure
 
-# One-time (and safe-to-repeat) infrastructure bootstrap for Toolbox.
-# Manual dispatch ONLY — this never runs on push.
+# Infrastructure bootstrap for Toolbox — and, because the script is
+# idempotent, also the standing guarantee that the live resources match
+# what the repo declares.
+#
+# Runs automatically on push to main whenever an infrastructure-defining
+# file changes (the setup script itself, migrations, wrangler.toml, or
+# this workflow), and can also be dispatched manually at any time.
+# Re-running is always safe: existing resources are detected and left
+# alone, applied migrations are no-ops, and deploy updates in place.
 #
 # It runs the exact same script as a local bootstrap
 # (`npm run setup:infra`, see docs/infrastructure.md): creates the D1
-# database if missing, writes its real database_id into wrangler.toml,
-# applies migrations, deploys the Worker, and health-checks
-# https://toolbox.txe.app/health. The script is idempotent, so re-running
-# this workflow is safe.
+# database if missing, resolves its database_id by name, applies
+# migrations, deploys the Worker, and health-checks
+# https://toolbox.txe.app/health.
 #
 # Requires two repository (or organization) secrets:
 #   CLOUDFLARE_API_TOKEN   - token with Workers + D1 edit permissions
 #   CLOUDFLARE_ACCOUNT_ID  - the Cloudflare account that owns the Worker/D1
 #
-# Note: if the run creates the D1 database, it writes the real
-# database_id into the runner's copy of wrangler.toml so this run's
-# migrations + deploy succeed — but that change is NOT committed back.
-# Copy the database_id from the run log and commit it to wrangler.toml,
-# or the ongoing Deploy workflow will keep failing. (Running
-# `npm run setup:infra` locally instead leaves the updated file in your
-# working tree, ready to commit.)
+# Shares the deploy-production concurrency group with the Deploy
+# workflow so the two never migrate/deploy at the same time.
 
 on:
   workflow_dispatch:
@@ -29,9 +30,16 @@ on:
         description: "Stop after migrations (skip deploy + health check)"
         type: boolean
         default: false
+  push:
+    branches: [main]
+    paths:
+      - "scripts/setup-infra.sh"
+      - "migrations/**"
+      - "wrangler.toml"
+      - ".github/workflows/setup.yml"
 
 concurrency:
-  group: setup-infra
+  group: deploy-production
   cancel-in-progress: false
 
 permissions:
