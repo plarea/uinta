@@ -1,0 +1,6 @@
+# CODEOWNERS (issue #23): schema and infrastructure changes always
+# stop for the owner's review — they are the carve-outs that never
+# ride the staging lane's auto-promotion. Ordinary code changes are
+# not listed here and follow the normal PR flow.
+migrations/ @snaveevans
+infra/ @snaveevans

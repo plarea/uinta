@@ -39,6 +39,22 @@ resource "cloudflare_workers_kv_namespace" "oauth" {
   title      = "toolbox-oauth"
 }
 
+# Staging (issue #23): a fully isolated second deployment of the same
+# Worker — its own D1 database and its own OAuth KV namespace, so no
+# production data or grants are ever touched by the staging lane.
+# Unlike the production pair above, these did not exist before
+# Terraform, so there is nothing to adopt: the import script skips
+# them when absent and the first apply creates them.
+resource "cloudflare_d1_database" "toolbox_staging" {
+  account_id = var.account_id
+  name       = "toolbox-staging"
+}
+
+resource "cloudflare_workers_kv_namespace" "oauth_staging" {
+  account_id = var.account_id
+  title      = "toolbox-oauth-staging"
+}
+
 output "d1_database_id" {
   description = "Id of the toolbox D1 database; rendered into wrangler.toml as the DB binding's database_id."
   value       = cloudflare_d1_database.toolbox.id
@@ -47,4 +63,14 @@ output "d1_database_id" {
 output "kv_namespace_id" {
   description = "Id of the toolbox-oauth KV namespace; rendered into wrangler.toml as the OAUTH_KV binding's id."
   value       = cloudflare_workers_kv_namespace.oauth.id
+}
+
+output "staging_d1_database_id" {
+  description = "Id of the toolbox-staging D1 database; rendered into the staging wrangler config as the DB binding's database_id."
+  value       = cloudflare_d1_database.toolbox_staging.id
+}
+
+output "staging_kv_namespace_id" {
+  description = "Id of the toolbox-oauth-staging KV namespace; rendered into the staging wrangler config as the OAUTH_KV binding's id."
+  value       = cloudflare_workers_kv_namespace.oauth_staging.id
 }

@@ -1,0 +1,269 @@
+#!/usr/bin/env node
+// smoke.mjs — the deterministic staging smoke suite (issue #23).
+//
+// Runs against a staging deployment (SMOKE_BASE_URL, default
+// https://staging.toolbox.txe.app) and exercises the production code
+// paths end to end: health, the docs surfaces, the REAL magic-link
+// login flow (via the TEST_OUTBOX test outbox — no auth bypass, no
+// test-only login), token minting, one write+read per module, the MCP
+// surface, and two negative auth checks. Fixed assertions only; a
+// failing step exits non-zero with the step named. This suite is the
+// promotion gate: the deploy pipeline runs it after deploy-staging
+// and production is deployed only when it passes.
+//
+// Environment:
+//   SMOKE_BASE_URL          base URL of the target (no trailing slash)
+//   CF_ACCESS_CLIENT_ID     Cloudflare Access service token id
+//   CF_ACCESS_CLIENT_SECRET Cloudflare Access service token secret
+//                           (both optional; sent on every request when
+//                           set, for when staging sits behind Access)
+//
+// The smoke account is fixed (smoke@toolbox.txe.app) and everything a
+// run creates is named with the run id, so reruns are independent.
+// Cleanup is best-effort at the end (and after a failure): a cleanup
+// error is reported but never masks the suite's own result.
+//
+// Note: magic-link requests are rate-limited per email (5/hour), so
+// this suite can run at most ~5 times an hour against one staging —
+// comfortably above pipeline cadence, and the limit is production
+// behavior working as intended, not a test workaround.
+
+const BASE = (process.env.SMOKE_BASE_URL ?? "https://staging.toolbox.txe.app").replace(/\/+$/, "");
+const SMOKE_EMAIL = "smoke@toolbox.txe.app";
+const RUN_ID = `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
+
+const accessHeaders = {};
+if (process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET) {
+  accessHeaders["CF-Access-Client-Id"] = process.env.CF_ACCESS_CLIENT_ID;
+  accessHeaders["CF-Access-Client-Secret"] = process.env.CF_ACCESS_CLIENT_SECRET;
+}
+
+function denverToday() {
+  // en-CA yields YYYY-MM-DD; the timezone does the Denver conversion.
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Denver" }).format(new Date());
+}
+
+async function request(method, path, { token, cookie, body, headers = {} } = {}) {
+  const h = { ...accessHeaders, ...headers };
+  if (token) h.authorization = `Bearer ${token}`;
+  if (cookie) h.cookie = cookie;
+  if (body !== undefined) h["content-type"] = "application/json";
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers: h,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    redirect: "manual",
+    signal: AbortSignal.timeout(20000),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch { /* HTML pages */ }
+  return { status: res.status, json, text, headers: res.headers };
+}
+
+function assert(cond, detail) {
+  if (!cond) throw new Error(detail);
+}
+
+const created = { entryId: null, listId: null, taskId: null, assetId: null, maintTaskId: null, tokenId: null };
+let apiToken = null;
+let sessionCookie = null;
+
+async function cleanup() {
+  if (!apiToken) return;
+  const del = async (path) => {
+    try { await request("DELETE", path, { token: apiToken }); } catch { /* best effort */ }
+  };
+  if (created.entryId) await del(`/api/v1/entries/${created.entryId}`);
+  if (created.taskId) await del(`/api/v1/tasks/${created.taskId}`);
+  if (created.listId) await del(`/api/v1/tasks/lists/${created.listId}`);
+  if (created.maintTaskId) await del(`/api/v1/maintenance/tasks/${created.maintTaskId}`);
+  if (created.assetId) await del(`/api/v1/maintenance/assets/${created.assetId}`);
+  if (created.tokenId) await del(`/api/v1/tokens/${created.tokenId}`);
+}
+
+const steps = [];
+function step(name, fn) { steps.push([name, fn]); }
+
+step("GET /health returns 200", async () => {
+  const r = await request("GET", "/health");
+  assert(r.status === 200 && r.json?.ok === true, `expected 200 ok, got ${r.status}`);
+});
+
+step("GET /docs and /llms.txt return 200", async () => {
+  const docs = await request("GET", "/docs");
+  assert(docs.status === 200, `/docs: got ${docs.status}`);
+  const llms = await request("GET", "/llms.txt");
+  assert(llms.status === 200, `/llms.txt: got ${llms.status}`);
+});
+
+step("magic-link login via test outbox (real flow)", async () => {
+  // Baseline: the newest stored message BEFORE this run's request, so
+  // a stale link from an earlier run can never be mistaken for ours
+  // (both timestamps come from the server, so clock skew is moot).
+  const before = await request("GET", `/__test__/outbox?email=${encodeURIComponent(SMOKE_EMAIL)}`);
+  const baseline = before.status === 200 ? before.json.created_at : null;
+
+  const req = await request("POST", "/auth/magic-link", { body: { email: SMOKE_EMAIL } });
+  assert(req.status === 200, `magic-link request: got ${req.status}`);
+
+  let message = null;
+  for (let i = 0; i < 30 && !message; i++) {
+    const r = await request("GET", `/__test__/outbox?email=${encodeURIComponent(SMOKE_EMAIL)}`);
+    if (r.status === 200 && (baseline === null || r.json.created_at > baseline)) message = r.json;
+    else await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  assert(message, "no new sign-in email arrived in the test outbox within 30s (rate limited or TEST_OUTBOX off?)");
+
+  const link = (message.body.match(/https?:\/\/\S+/) ?? [])[0];
+  assert(link && link.includes("/auth/verify?token="), "outbox message contains no verify link");
+  // The link is absolute (APP_BASE_URL of the target); fetch it as-is,
+  // with the Access headers in case it is the staging host.
+  const verify = await fetch(link, {
+    headers: { ...accessHeaders, accept: "application/json" },
+    redirect: "manual",
+    signal: AbortSignal.timeout(20000),
+  });
+  const vjson = await verify.json().catch(() => null);
+  assert(verify.status === 200 && vjson?.ok === true && vjson?.email === SMOKE_EMAIL,
+    `verify: got ${verify.status} ${JSON.stringify(vjson)}`);
+  const cookies = typeof verify.headers.getSetCookie === "function" ? verify.headers.getSetCookie() : [];
+  const session = cookies.find((c) => c.startsWith("tb_session="));
+  assert(session, "verify set no tb_session cookie");
+  sessionCookie = session.split(";")[0];
+
+  const account = await request("GET", "/api/v1/account", { cookie: sessionCookie });
+  assert(account.status === 200 && account.json?.email === SMOKE_EMAIL,
+    `GET /api/v1/account with session: got ${account.status} ${JSON.stringify(account.json)}`);
+});
+
+step("mint a tb_ token via the account API", async () => {
+  const r = await request("POST", "/api/v1/tokens", {
+    cookie: sessionCookie,
+    headers: { "X-Toolbox-Page": "1" },
+    body: { label: `smoke-${RUN_ID}` },
+  });
+  assert(r.status === 201 && typeof r.json?.token === "string" && r.json.token.startsWith("tb_"),
+    `token mint: got ${r.status} ${JSON.stringify(r.json)}`);
+  apiToken = r.json.token;
+  created.tokenId = r.json.id;
+});
+
+step("modules: list, enable tasks + maintenance", async () => {
+  const r = await request("GET", "/api/v1/modules", { token: apiToken });
+  assert(r.status === 200 && Array.isArray(r.json?.modules), `modules list: got ${r.status}`);
+  for (const key of ["tasks", "maintenance"]) {
+    const p = await request("PATCH", "/api/v1/modules", { token: apiToken, body: { key, enabled: true } });
+    assert(p.status === 200 && p.json?.module?.enabled === true, `enable ${key}: got ${p.status}`);
+  }
+});
+
+step("calories: create entry, read today back", async () => {
+  const description = `smoke entry ${RUN_ID}`;
+  const c = await request("POST", "/api/v1/entries", {
+    token: apiToken,
+    body: {
+      meal: "snack",
+      description,
+      quantity: 1,
+      serving_label: "1 bar (40 g)",
+      nutrition: { kcal: 150, protein_g: 3, carbs_g: 20, fat_g: 6 },
+      source: "manual",
+      idempotency_key: `smoke-${RUN_ID}`,
+    },
+  });
+  assert(c.status === 201 && c.json?.entry?.id, `entry create: got ${c.status} ${JSON.stringify(c.json)}`);
+  created.entryId = c.json.entry.id;
+  const today = await request("GET", "/api/v1/today", { token: apiToken });
+  assert(today.status === 200, `today: got ${today.status}`);
+  assert((today.json?.entries ?? []).some((e) => e.id === created.entryId && e.description === description),
+    "created entry not present in /api/v1/today");
+});
+
+step("tasks: create list + task, complete it, read back", async () => {
+  const l = await request("POST", "/api/v1/tasks/lists", { token: apiToken, body: { name: `smoke-${RUN_ID}` } });
+  assert(l.status === 201 && l.json?.list?.id, `list create: got ${l.status} ${JSON.stringify(l.json)}`);
+  created.listId = l.json.list.id;
+  const t = await request("POST", "/api/v1/tasks", {
+    token: apiToken,
+    body: { list_id: created.listId, title: `smoke task ${RUN_ID}` },
+  });
+  assert(t.status === 201 && t.json?.task?.id, `task create: got ${t.status} ${JSON.stringify(t.json)}`);
+  created.taskId = t.json.task.id;
+  const done = await request("PATCH", `/api/v1/tasks/${created.taskId}`, { token: apiToken, body: { status: "done" } });
+  assert(done.status === 200 && done.json?.task?.status === "done", `task complete: got ${done.status}`);
+  const list = await request("GET", `/api/v1/tasks?list_id=${created.listId}`, { token: apiToken });
+  const found = (list.json?.tasks ?? []).find((x) => x.id === created.taskId);
+  assert(found && found.status === "done" && found.completed_at, "completed task not read back as done");
+});
+
+step("maintenance: create asset + task, read due back", async () => {
+  const a = await request("POST", "/api/v1/maintenance/assets", {
+    token: apiToken,
+    body: { name: `smoke asset ${RUN_ID}`, type: "other" },
+  });
+  assert(a.status === 201 && a.json?.asset?.id, `asset create: got ${a.status} ${JSON.stringify(a.json)}`);
+  created.assetId = a.json.asset.id;
+  const t = await request("POST", "/api/v1/maintenance/tasks", {
+    token: apiToken,
+    body: {
+      asset_id: created.assetId,
+      title: `smoke maintenance ${RUN_ID}`,
+      interval_value: 1,
+      interval_unit: "month",
+      first_due_date: denverToday(),
+    },
+  });
+  assert(t.status === 201 && t.json?.task?.id, `maint task create: got ${t.status} ${JSON.stringify(t.json)}`);
+  created.maintTaskId = t.json.task.id;
+  const due = await request("GET", "/api/v1/maintenance/due", { token: apiToken });
+  assert(due.status === 200, `due: got ${due.status}`);
+  const all = [...(due.json?.overdue ?? []), ...(due.json?.next_30_days ?? [])];
+  assert(all.some((x) => x.id === created.maintTaskId), "created maintenance task not present in due list");
+});
+
+step("MCP: initialize carries instructions; tools/list + list_lists", async () => {
+  const init = await request("POST", "/mcp", {
+    token: apiToken,
+    body: {
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "smoke", version: "1" } },
+    },
+  });
+  assert(init.status === 200 && typeof init.json?.result?.instructions === "string"
+    && init.json.result.instructions.length > 0,
+    `initialize: got ${init.status}, instructions missing`);
+  const list = await request("POST", "/mcp", { token: apiToken, body: { jsonrpc: "2.0", id: 2, method: "tools/list" } });
+  const names = (list.json?.result?.tools ?? []).map((t) => t.name);
+  assert(names.includes("list_lists"), `tools/list missing list_lists (got ${names.length} tools)`);
+  const call = await request("POST", "/mcp", {
+    token: apiToken,
+    body: { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_lists", arguments: {} } },
+  });
+  const lists = call.json?.result?.structuredContent?.lists ?? [];
+  assert(lists.some((l) => l.id === created.listId), "list_lists does not include the smoke list");
+});
+
+step("negative: no-auth API call is 401; admin endpoint is 404 for the smoke token", async () => {
+  const noAuth = await request("GET", "/api/v1/modules");
+  assert(noAuth.status === 401, `no-auth modules: got ${noAuth.status}`);
+  const admin = await request("GET", "/api/v1/admin/overview", { token: apiToken });
+  assert(admin.status === 404, `admin overview with non-admin token: got ${admin.status}`);
+});
+
+let failed = null;
+for (const [name, fn] of steps) {
+  try {
+    await fn();
+    console.log(`ok - ${name}`);
+  } catch (err) {
+    failed = { name, err };
+    break;
+  }
+}
+await cleanup();
+if (failed) {
+  console.error(`SMOKE FAIL: ${failed.name}: ${failed.err?.message ?? failed.err}`);
+  process.exit(1);
+}
+console.log(`SMOKE PASS: ${steps.length} steps against ${BASE} (run ${RUN_ID})`);
