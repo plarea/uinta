@@ -12,6 +12,13 @@
 //      an HTML page by default, or JSON when the request asks for JSON
 //      (Accept: application/json). authenticate() is unchanged: it only
 //      ever resolves token -> user, no matter how the token was issued.
+//      Verify ALSO creates a browser session (core/sessions.js) and
+//      sets its cookie, and — when the link was requested with a valid
+//      `next` continuation — redirects there instead of showing the
+//      token page.
+//   POST /auth/magic-link accepts an optional `next` (same-origin
+//      allowlisted path, see sessions.js validateNextPath), stored on
+//      the row. It never changes the generic response.
 //
 // Email goes through the Cloudflare Email Sending binding (env.EMAIL,
 // see wrangler.toml). Without the binding (local dev) the link is logged
@@ -19,6 +26,7 @@
 
 import { first, run, all } from "./db.js";
 import { createUser, issueToken, sha256Hex } from "./auth.js";
+import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { badRequest, jsonResponse } from "./errors.js";
 
 export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000;
@@ -102,6 +110,11 @@ export async function handleMagicLinkRequest(db, env, request) {
   if (!EMAIL_RE.test(email) || email.length > 254) {
     throw badRequest("email must be a valid email address");
   }
+  // Optional continuation: where the browser should land after verify
+  // (e.g. back on /connect, or on an in-flight /oauth/authorize request).
+  // Validated against the same-origin allowlist; anything else is
+  // silently dropped — it must never change the generic response.
+  const next = validateNextPath(typeof body?.next === "string" ? body.next : null);
 
   const ip = request.headers.get("cf-connecting-ip")
     ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
@@ -119,10 +132,10 @@ export async function handleMagicLinkRequest(db, env, request) {
   const token = `ml_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
   await run(
     db,
-    `INSERT INTO core_magic_links (id, email, token_hash, created_at, expires_at, used_at, request_ip)
-     VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+    `INSERT INTO core_magic_links (id, email, token_hash, created_at, expires_at, used_at, request_ip, next)
+     VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
     crypto.randomUUID(), email, await sha256Hex(token), now.toISOString(),
-    new Date(now.getTime() + MAGIC_LINK_TTL_MS).toISOString(), ip,
+    new Date(now.getTime() + MAGIC_LINK_TTL_MS).toISOString(), ip, next,
   );
 
   const link = `${baseUrl(env)}/auth/verify?token=${token}`;
@@ -185,10 +198,29 @@ export async function handleMagicLinkVerify(db, request, registry) {
   }
   const apiToken = await issueToken(db, user.id, "magic-link");
 
+  // Sign the browser in too: a session cookie lets the account pages
+  // (/connect, /tools) recognize this user without a pasted token. The
+  // API token above is still issued and shown exactly as before.
+  const session = await createSession(db, user.id);
+  const cookie = sessionCookieHeader(session.token);
+
   if (wantsJson) {
-    return jsonResponse(200, { ok: true, email: row.email, token: apiToken });
+    const res = jsonResponse(200, { ok: true, email: row.email, token: apiToken });
+    res.headers.set("set-cookie", cookie);
+    return res;
   }
-  return htmlResponse(200, `<!doctype html>
+  // Continuation: if this link was requested with a `next`, send the
+  // browser there (re-validated now; the session cookie is what the
+  // destination uses). The token page is skipped in that case — the
+  // destination page can mint/display tokens itself.
+  const next = validateNextPath(row.next);
+  if (next) {
+    return new Response(null, {
+      status: 302,
+      headers: { location: next, "set-cookie": cookie },
+    });
+  }
+  const page = htmlResponse(200, `<!doctype html>
 <html><head><title>Toolbox sign-in</title></head>
 <body style="font-family: system-ui, sans-serif; line-height: 1.5; max-width: 40rem; margin: 2rem auto; padding: 0 1rem;">
 <h1>You are signed in</h1>
@@ -203,4 +235,6 @@ Toolbox MCP endpoint (<code>https://toolbox.txe.app/mcp</code>), for
 example as an <code>Authorization: Bearer &lt;token&gt;</code> header.
 If you lose it, just request a new sign-in link.</p>
 </body></html>`);
+  page.headers.set("set-cookie", cookie);
+  return page;
 }
