@@ -4,9 +4,9 @@ Toolbox runs on Cloudflare in two isolated deployments, production
 (`toolbox.txe.app`) and staging (`staging.toolbox.txe.app`). Their
 resources are managed with **Terraform** (`infra/`); code and schema
 ship through one gated pipeline (`.github/workflows/deploy.yml`). There
-is no setup script: the hand-rolled `scripts/setup-infra.sh` /
-`npm run setup:infra` and the deploy-time ID patching were retired when
-Terraform landed (see `docs/history/`).
+is no setup script: the hand-rolled bootstrap script, its npm script and
+the deploy-time ID patching were retired when Terraform landed (see
+`docs/history/`).
 
 ## The boundary
 
