@@ -1,30 +1,44 @@
 name: Deploy
 
-# Deploys the Toolbox Worker to Cloudflare. Requires two repository (or
-# organization) secrets:
-#   CLOUDFLARE_API_TOKEN   - token with Workers + D1 edit permissions
-#   CLOUDFLARE_ACCOUNT_ID  - the Cloudflare account that owns the Worker/D1
-# See README "CI/CD" for details. Also requires the D1 database to exist.
-# One-time bootstrap (creates the database, migrates, deploys, verifies):
-# run the manual "Setup infrastructure" workflow, or locally
-# `npm run setup:infra` — see docs/infrastructure.md. This Deploy
-# workflow is the ongoing path once that bootstrap has been done.
-# The committed wrangler.toml intentionally keeps placeholder ids for
-# D1 and the OAuth KV namespace: the real ids are random UUIDs
-# Cloudflare assigns at creation, so the "Resolve ..." steps below look
-# them up by name/title at run time and patch only the runner's copy.
+# The single production pipeline for Toolbox:
+#
+#   verify  ->  infra (Terraform, only when infra inputs changed)
+#           ->  deploy (wrangler; needs infra success OR infra skipped)
+#
+# Terraform (infra/) owns RESOURCE CREATION: the D1 database `toolbox`
+# and the KV namespace `toolbox-oauth`, both adopted by one-time import
+# (scripts/terraform-import.sh) and never recreated. Wrangler owns the
+# Worker code deploy and the D1 schema migrations. The deploy job
+# renders wrangler.toml from wrangler.toml.template using the ids from
+# `terraform output`, so the Worker always binds to the resources
+# Terraform manages. The committed wrangler.toml keeps placeholder ids
+# and is only used for local dev (local emulation tolerates them).
+#
+# Required secrets (repository or organization level):
+#   CLOUDFLARE_API_TOKEN          - Workers + D1 + Workers KV edit
+#   CLOUDFLARE_ACCOUNT_ID         - the account that owns the resources
+#   TF_STATE_R2_ACCESS_KEY_ID     - R2 key for the shared terraform-state
+#   TF_STATE_R2_SECRET_ACCESS_KEY   bucket (state backend only)
+# One-time bootstrap for the state bucket + R2 token: see
+# docs/infrastructure.md. Until those secrets exist, the infra job
+# cannot init and this pipeline cannot deploy.
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
 
+# Never run two production pipelines at once; let an in-flight one
+# finish (it may be mid-apply).
 concurrency:
   group: deploy-production
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
-  deploy:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,33 +53,183 @@ jobs:
       - name: Run tests before deploying
         run: npm test
 
-      # `wrangler d1 list --json` always returns each database's uuid
-      # alongside its name, so look the id up by name and patch only this
-      # runner's copy of wrangler.toml. Fails loudly if the database does
-      # not exist yet (run the Setup workflow first).
-      - name: Resolve D1 database_id by name
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          DB_ID=$(npx --yes wrangler d1 list --json | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const db=JSON.parse(s).find(x=>x.name==='toolbox');if(!db){console.error('D1 database toolbox not found. Run the Setup workflow first.');process.exit(1)}console.log(db.uuid||db.id)})")
-          sed -i -E "s/^database_id = \".*\"/database_id = \"$DB_ID\"/" wrangler.toml
-          grep '^database_id' wrangler.toml
+  # Detect whether any Terraform input changed in this push. On manual
+  # dispatch there is no base to diff against, so infra always runs.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      infra: ${{ steps.decide.outputs.infra }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      # Same pattern for the OAuth provider's KV namespace (binding
-      # OAUTH_KV, src/oauth.js): look the id up by the namespace TITLE
-      # and patch only this runner's copy of wrangler.toml. The
-      # namespace's `id = "..."` line is the only bare `id =` line in
-      # the file. Fails loudly if the namespace does not exist yet
-      # (run the Setup workflow first — it creates it).
-      - name: Resolve KV namespace id by title
+      - uses: dorny/paths-filter@v4
+        id: filter
+        if: github.event_name == 'push'
+        with:
+          filters: |
+            infra:
+              - 'infra/**'
+              - 'wrangler.toml.template'
+              - 'migrations/**'
+              - 'scripts/terraform-import.sh'
+              - '.github/workflows/deploy.yml'
+
+      - name: Decide whether the infra job runs
+        id: decide
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FILTER_INFRA: ${{ steps.filter.outputs.infra }}
         run: |
-          KV_ID=$(npx --yes wrangler kv namespace list | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const start=s.indexOf('['),end=s.lastIndexOf(']');const ns=JSON.parse(s.slice(start,end+1)).find(x=>x.title==='toolbox-oauth');if(!ns){console.error('KV namespace toolbox-oauth not found. Run the Setup workflow first.');process.exit(1)}console.log(ns.id)})")
-          sed -i -E "s/^id = \".*\"/id = \"$KV_ID\"/" wrangler.toml
-          grep '^id' wrangler.toml
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$FILTER_INFRA" = "true" ]; then
+            echo "infra=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "infra=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  infra:
+    needs: [verify, changes]
+    if: needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: infra
+    env:
+      # Provider auth: the Cloudflare provider reads the token from the
+      # environment; the account goes in as TF_VAR_account_id.
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      # State backend auth: the S3 backend reads the standard AWS env
+      # names; the values are the bucket-scoped R2 key pair.
+      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Node is needed only so the import script can drive wrangler via
+      # npx; this job never installs the project's npm dependencies
+      # (and its working directory is infra/, which has no package.json).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      # Partial backend configuration (see infra/backend.tf): the
+      # committed backend block carries no endpoint and no credentials,
+      # so generate the endpoint-only backend config from the account
+      # id secret here. Keys come from the AWS_* env vars above.
+      - name: Generate backend config
+        run: |
+          cat > backend.hcl <<EOF
+          endpoints = {
+            s3 = "https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          }
+          EOF
+
+      - name: Terraform init
+        run: terraform init -input=false -backend-config=backend.hcl
+
+      # Adopt the pre-existing production resources on first run;
+      # a no-op once they are in state.
+      - name: Import existing resources (idempotent)
+        run: ../scripts/terraform-import.sh
+
+      - name: Terraform apply
+        run: terraform apply -input=false -auto-approve
+
+      # Surface the resource ids as a job output for the deploy job.
+      # (A skipped infra job produces no outputs; the deploy job then
+      # reads the ids from state itself — see its init step.)
+      - name: Export resource ids
+        id: outputs
+        run: |
+          echo "d1_database_id=$(terraform output -raw d1_database_id)" >> "$GITHUB_OUTPUT"
+          echo "kv_namespace_id=$(terraform output -raw kv_namespace_id)" >> "$GITHUB_OUTPUT"
+    outputs:
+      d1_database_id: ${{ steps.outputs.outputs.d1_database_id }}
+      kv_namespace_id: ${{ steps.outputs.outputs.kv_namespace_id }}
+
+  deploy:
+    needs: [verify, changes, infra]
+    # Run when verify passed AND infra either succeeded or was skipped
+    # (no infra inputs changed). A FAILED or CANCELLED infra — or a
+    # failed change detection — blocks the deploy. `always()` is
+    # required for the job to be evaluated at all when a needed job was
+    # skipped; the explicit result checks below are what actually
+    # gate it.
+    if: >-
+      always() &&
+      needs.verify.result == 'success' &&
+      needs.changes.result == 'success' &&
+      (needs.infra.result == 'success' || needs.infra.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      # Read the resource ids. When the infra job ran in this pipeline,
+      # prefer its outputs; when it was skipped, read them from state
+      # with a read-only init (no apply ever happens in this job).
+      - name: Resolve resource ids
+        id: ids
+        env:
+          FROM_INFRA_D1: ${{ needs.infra.outputs.d1_database_id }}
+          FROM_INFRA_KV: ${{ needs.infra.outputs.kv_namespace_id }}
+        working-directory: infra
+        run: |
+          if [ -n "$FROM_INFRA_D1" ] && [ -n "$FROM_INFRA_KV" ]; then
+            echo "d1_database_id=$FROM_INFRA_D1" >> "$GITHUB_OUTPUT"
+            echo "kv_namespace_id=$FROM_INFRA_KV" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cat > backend.hcl <<EOF
+          endpoints = {
+            s3 = "https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          }
+          EOF
+          terraform init -input=false -backend-config=backend.hcl
+          echo "d1_database_id=$(terraform output -raw d1_database_id)" >> "$GITHUB_OUTPUT"
+          echo "kv_namespace_id=$(terraform output -raw kv_namespace_id)" >> "$GITHUB_OUTPUT"
+
+      # Render the runner's wrangler.toml from the committed template.
+      # The committed wrangler.toml (placeholder ids, local dev) is not
+      # touched; wrangler in this job reads the rendered file because it
+      # is written over ./wrangler.toml in the runner workspace only.
+      - name: Render wrangler.toml from template
+        env:
+          D1_DATABASE_ID: ${{ steps.ids.outputs.d1_database_id }}
+          KV_NAMESPACE_ID: ${{ steps.ids.outputs.kv_namespace_id }}
+        run: |
+          [ -n "$D1_DATABASE_ID" ] || { echo "d1_database_id is empty" >&2; exit 1; }
+          [ -n "$KV_NAMESPACE_ID" ] || { echo "kv_namespace_id is empty" >&2; exit 1; }
+          envsubst '${D1_DATABASE_ID} ${KV_NAMESPACE_ID}' \
+            < wrangler.toml.template > wrangler.toml
+          grep -E '^(database_id|id) =' wrangler.toml
 
       # Apply D1 migrations BEFORE the new Worker code goes live, so the
       # code never runs against an older schema.
@@ -81,5 +245,16 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          # No command = `wrangler deploy` with wrangler.toml
-          # (route: toolbox.txe.app, D1 binding: DB).
+          # No command = `wrangler deploy` with the rendered
+          # wrangler.toml (route: toolbox.txe.app, bindings DB/OAUTH_KV).
+
+      - name: Health check
+        run: |
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' https://toolbox.txe.app/health || true)
+            echo "attempt $i: HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 10
+          done
+          echo "health check never returned 200" >&2
+          exit 1
