@@ -16,10 +16,16 @@
 //     OAuth token works for REST and MCP identically — while the
 //     session-cookie account endpoints are never shadowed by the
 //     provider's bearer challenge.
-//   - The canonical resource is the bare origin (https://toolbox.txe.app):
+//   - The canonical resource is the deployment's own bare origin:
 //     the library treats an origin audience as covering every path, so
 //     one token audience covers /mcp and /api/v1/* alike. The resource
 //     metadata document lives at /.well-known/oauth-protected-resource.
+//     The origin comes from APP_BASE_URL (set per deployment; the
+//     production default is https://toolbox.txe.app). It MUST be the
+//     deployment's own origin: the library also checks token audiences
+//     against the actual request URL, so pinning the production origin
+//     makes every /mcp token check fail on any other host — that is
+//     what broke the staging smoke suite (issue #23).
 //   - Existing tb_ tokens keep working: they are not in the provider's
 //     token format, so the provider passes them to resolveExternalToken,
 //     which validates them against core_api_tokens (the same table and
@@ -40,6 +46,16 @@ import { pageShell } from "./core/page-style.js";
 
 export const RESOURCE = "https://toolbox.txe.app";
 export const SCOPES_SUPPORTED = ["toolbox", "offline_access"];
+
+// The canonical OAuth resource for THIS deployment: its own origin,
+// from APP_BASE_URL (the same source magic-links.js uses for absolute
+// links), falling back to the production origin. Every deployment is
+// its own resource server: staging tokens are bound to the staging
+// origin, production tokens to the production origin, and neither is
+// valid on the other.
+export function resourceFromEnv(env) {
+  return (env?.APP_BASE_URL ?? RESOURCE).replace(/\/+$/, "");
+}
 
 async function loadUser(db, userId) {
   const id = Number(userId);
@@ -93,10 +109,11 @@ async function resolveExternalToken({ token, env }) {
     await sha256Hex(token),
   );
   if (!row) return null;
-  return { props: { userId: String(row.id), email: row.email }, audience: RESOURCE };
+  return { props: { userId: String(row.id), email: row.email }, audience: resourceFromEnv(env) };
 }
 
-export function createOAuthProvider() {
+export function createOAuthProvider(env) {
+  const resource = resourceFromEnv(env);
   return new OAuthProvider({
     apiRoute: "/mcp",
     apiHandler,
@@ -107,12 +124,26 @@ export function createOAuthProvider() {
     scopesSupported: SCOPES_SUPPORTED,
     requiredScopes: ["toolbox"],
     clientIdMetadataDocumentEnabled: true,
-    resourceMetadata: { resource: RESOURCE, resource_name: "Toolbox" },
+    resourceMetadata: { resource, resource_name: "Toolbox" },
     resolveExternalToken,
   });
 }
 
-export default createOAuthProvider();
+// The deployed entry (src/worker.js) resolves the provider per
+// request from env, cached by resource: the provider's configuration
+// is origin-bound (see resourceFromEnv), so a module-level singleton
+// built without env would silently pin the production origin on every
+// deployment — the staging bug this replaces.
+const providersByResource = new Map();
+export function providerForEnv(env) {
+  const resource = resourceFromEnv(env);
+  let provider = providersByResource.get(resource);
+  if (!provider) {
+    provider = createOAuthProvider(env);
+    providersByResource.set(resource, provider);
+  }
+  return provider;
+}
 
 // ---------- /oauth/authorize (owned by defaultHandler) ----------
 

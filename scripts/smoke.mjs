@@ -27,6 +27,16 @@
 // this suite can run at most ~5 times an hour against one staging —
 // comfortably above pipeline cadence, and the limit is production
 // behavior working as intended, not a test workaround.
+//
+// LOCAL PRE-MERGE GATE: run this suite against the FULL-ENTRY local
+// server (src/local/server-full.js — the deployed src/worker.js
+// entry, OAuth provider included), never only against
+// src/local/server.js, which serves the app directly and bypasses
+// the provider. The app-only path is how the staging MCP 401 of
+// Deploy 47430010112 passed every local check and failed hosted.
+//   rm -f /tmp/toolbox-full.db
+//   TOOLBOX_DB=/tmp/toolbox-full.db TEST_OUTBOX=1 PORT=8791 npm run dev:full &
+//   SMOKE_BASE_URL=http://localhost:8791 npm run smoke
 
 const BASE = (process.env.SMOKE_BASE_URL ?? "https://staging.toolbox.txe.app").replace(/\/+$/, "");
 const SMOKE_EMAIL = "smoke@toolbox.txe.app";
