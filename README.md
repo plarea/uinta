@@ -9,12 +9,19 @@ Design constraints: easy for agents to use, **minimal token use**. Only a
 user's **enabled** modules expose MCP tools or REST routes to that user,
 so the tool list stays small as the suite grows.
 
+**Building an agent integration? Start here:**
+[`docs/agents.md`](docs/agents.md) — the agent guide (connect via OAuth
+or a bearer token, the module catalog, conventions, errors, and how to
+advise your human). The same guide is served at
+<https://toolbox.txe.app/docs>, with a short summary for agents at
+<https://toolbox.txe.app/llms.txt>.
+
 Source-available under the [Functional Source License 1.1](LICENSE)
 (FSL-1.1-ALv2): free to use, modify, and self-host for any purpose except
 a competing commercial use; each version converts to Apache 2.0 two years
 after release. The spec is public too — see [`docs/`](docs/).
 
-## Status (Phase A)
+## Status
 
 - **Core**: multi-tenancy (`user_id` on every user-data table), per-user
   bearer-token auth, tool registry with per-user enablement.
@@ -23,13 +30,27 @@ after release. The spec is public too — see [`docs/`](docs/).
   existing `tb_` bearer tokens keep working throughout.
 - **Calories**: implemented to the public contracts in
   [`docs/contracts.md`](docs/contracts.md) — `log_entry`, `get_today`,
-  `get_range`, `search_food`, `log_weight`, `undo_last`, `delete_entry`,
-  `get_settings`, `update_target` — over REST (`/api/v1/...`) and MCP
+  `get_range`, `search_food`, `log_weight`, `get_weights`, `undo_last`,
+  `delete_entry`, `get_settings`, `update_target` — over REST (`/api/v1/...`) and MCP
   (`POST /mcp`) with identical names, arguments, and return shapes.
-- **Tasks / Expenses / Maintenance**: registered stubs only, no tools yet.
+- **Tasks**: implemented — lists and tasks with due dates
+  (`create_list`, `list_lists`, `create_task`, `list_tasks`,
+  `update_task`, `delete_task`, `get_due`), REST under `/api/v1/tasks`.
+- **Maintenance**: implemented — assets, recurring maintenance tasks,
+  records, and mileage (13 tools), REST under `/api/v1/maintenance`.
+- **Expenses**: registered stub only, no tools yet.
+- **Platform**: request logging with per-request ids, an owner admin
+  page (`/admin`) with usage, errors, and kill switches (service pause,
+  daily call cap, signup switch); invite-only entitlements with an
+  admin batch-invite flow; a limited human UX (`/`, `/account`,
+  `/tools`, `/connect`) in one shared design system, including account
+  deletion with a full data cascade.
 
 ## Docs
 
+- [`docs/agents.md`](docs/agents.md) — the agent guide: how an agent
+  connects and what it should tell its human. Also served at
+  <https://toolbox.txe.app/docs> (summary: `/llms.txt`).
 - [`docs/architecture.md`](docs/architecture.md) — modular monolith,
   token-minimal design, request flow, storage, deployment shape.
 - [`docs/contracts.md`](docs/contracts.md) — the full MCP/REST contracts
@@ -42,7 +63,7 @@ after release. The spec is public too — see [`docs/`](docs/).
 ## Run locally (no dependencies, Node >= 22)
 
 ```sh
-npm test          # 73 tests: contracts, tenant isolation, registry/auth, magic links, module enablement, sessions, OAuth
+npm test          # 161 tests: contracts, tenant isolation, registry/auth, magic links, module enablement, sessions, OAuth, tasks, maintenance, observability, account UX, invites, docs
 npm run seed      # creates ./toolbox-dev.db, prints local dev tokens
 npm run dev       # http://localhost:8787 (PORT / TOOLBOX_DB overridable)
 ```
@@ -105,11 +126,14 @@ src/app.js              the application (routes, account API, MCP)
 src/oauth.js            OAuth 2.1 provider wiring + authorize/consent endpoint
 src/core/               auth, sessions, registry, db helpers, time (America/Denver), errors
 src/tools/calories/     calories module (+ upstream providers)
-src/tools/{tasks,expenses,maintenance}/   stubs
+src/tools/tasks/        tasks module
+src/tools/maintenance/  maintenance module
+src/tools/expenses/     stub (registered, not implemented)
 src/local/              node:sqlite D1 adapter, in-memory KV stub, dev server, seed script
-migrations/             D1 migrations (core_, cal_ prefixed tables)
+migrations/             D1 migrations (core_ plus per-module prefixed tables)
 tests/                  node:test suites
-docs/                   architecture, contracts, tenancy/auth, infrastructure
+docs/                   agents guide, architecture, contracts, tenancy/auth, infrastructure
+scripts/build-docs.mjs  regenerates src/core/agents-guide-content.js from docs/agents.md (the served guide's single source of truth; a test fails if they drift)
 infra/                  Terraform: D1 + KV resources, shared R2 state backend
 scripts/terraform-import.sh  idempotent one-time import of the existing D1/KV into Terraform state
 .github/workflows/      CI (tests on PR/push) + Deploy (verify → Terraform → wrangler) + Terraform PR checks
