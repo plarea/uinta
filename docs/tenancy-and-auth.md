@@ -119,7 +119,9 @@ The public page shells hold no user data: each renders per the
 caller's session or gates inside its own handler (`/admin` is 404 for
 non-admins). The exact public set is pinned by a test
 (`tests/routes.test.js`); adding a public route is a deliberate edit
-there. Unknown paths answer `401` without a credential and a `404
+there. (The provider's own public endpoints, `/oauth/*` and
+`/.well-known/*`, are served before the app and are outside this
+table; `/oauth/authorize` is session-gated by `src/oauth.js`.) Unknown paths answer `401` without a credential and a `404
 route_not_found` with a data credential, so they never confirm which
 paths exist.
 
