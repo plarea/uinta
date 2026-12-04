@@ -178,8 +178,54 @@ jobs:
       - name: Import existing resources (idempotent)
         run: ../scripts/terraform-import.sh
 
+      # Plan first, apply the saved plan (H4a, #42). Until now this
+      # job applied -auto-approve directly, so nothing ever inspected
+      # what an infra change was about to do. The plan is written to
+      # tfplan, checked by the guard step below, and only then
+      # applied — the apply executes exactly the plan that was
+      # checked, never a fresh one.
+      - name: Terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -input=false -detailed-exitcode -out=tfplan
+          rc=$?
+          set -e
+          # -detailed-exitcode: 0 = no changes, 1 = error, 2 = changes present.
+          if [ "$rc" -eq 1 ]; then
+            echo "::error::terraform plan failed (exit 1)" >&2
+            exit 1
+          fi
+          echo "plan_exit_code=$rc" >> "$GITHUB_OUTPUT"
+
+      # Refuse to apply any plan that deletes or replaces a resource.
+      # A replace shows up in the plan JSON as actions containing
+      # "delete" (["delete","create"] or ["create","delete"]), so one
+      # check covers both. This is the second layer behind
+      # prevent_destroy in infra/main.tf: that fails such plans at
+      # plan time for the protected resources; this guard fails the
+      # job with the offending addresses named, for ANY resource.
+      - name: Refuse plans that delete or replace resources
+        run: |
+          terraform show -json tfplan > tfplan.json
+          node -e '
+            const plan = require("./tfplan.json");
+            const bad = (plan.resource_changes || []).filter(
+              (rc) => (rc.change.actions || []).includes("delete")
+            );
+            if (bad.length > 0) {
+              console.error("Refusing to apply: the plan deletes or replaces these resources:");
+              for (const rc of bad) {
+                console.error(`  ${rc.address}: ${(rc.change.actions || []).join(", ")}`);
+              }
+              console.error("If this is intentional, apply it manually outside the pipeline.");
+              process.exit(1);
+            }
+            console.log("plan guard: no deletes or replacements in this plan");
+          '
+
       - name: Terraform apply
-        run: terraform apply -input=false -auto-approve
+        run: terraform apply -input=false tfplan
 
       # Surface the resource ids as job outputs for the deploy jobs.
       # (A skipped infra job produces no outputs; the deploy jobs then
