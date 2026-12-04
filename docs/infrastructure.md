@@ -8,8 +8,9 @@ create it from scratch, and how to re-run setup safely. The short version:
 
 | Resource | What it is |
 | --- | --- |
-| Worker `toolbox` | One Cloudflare Worker (`src/index.js`) serving REST (`/api/v1/...`), MCP (`POST /mcp`), `GET /health`, and magic-link auth (`POST /auth/magic-link`, `GET /auth/verify`). Defined in `wrangler.toml`. |
+| Worker `toolbox` | One Cloudflare Worker (entry `src/worker.js`: the app in `src/app.js` wrapped with the OAuth provider in `src/oauth.js`) serving REST (`/api/v1/...`), MCP (`POST /mcp`), `GET /health`, magic-link auth (`POST /auth/magic-link`, `GET /auth/verify`), the account pages (`/connect`, `/tools`), and OAuth 2.1 (`/oauth/*`, `/.well-known/*`). Defined in `wrangler.toml`. |
 | D1 database `toolbox` | One D1 database for the whole suite, bound to the Worker as `DB`. Tables are prefixed per module (`core_`, `cal_`, `task_`, `exp_`, `maint_`). Schema lives in `migrations/` and is applied with `wrangler d1 migrations apply toolbox --remote`. |
+| KV namespace `toolbox-oauth` | OAuth grant/token storage for `@cloudflare/workers-oauth-provider`, bound to the Worker as `OAUTH_KV`. Created by the setup script (step 3) only if missing; the committed `wrangler.toml` carries a placeholder id, resolved at deploy time exactly like `database_id` (see below). |
 | Custom domain route `toolbox.txe.app` | Declared in `wrangler.toml` as a `custom_domain` route; `wrangler deploy` creates/updates the Worker and the route (including its DNS) together. |
 | Worker secret `USDA_API_KEY` (optional) | Enables USDA FoodData Central in `search_food`. Without it, search falls back to the foods cache + Open Food Facts. Set with `wrangler secret put USDA_API_KEY` — never committed, never set by the setup script. |
 | Email Sending binding `EMAIL` | Cloudflare Email Sending, bound in `wrangler.toml` as `env.EMAIL`. Used for exactly one thing: magic-link sign-in email from `auth@txe.app` (see `docs/tenancy-and-auth.md`). Requires the one-time domain onboarding below. Without the binding (local dev), the app logs sign-in links to the console instead. |
@@ -70,13 +71,16 @@ secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. An optional
    Then writes the real `database_id` into `wrangler.toml`, replacing the
    `REPLACE_WITH_REAL_D1_DATABASE_ID` placeholder — and only rewrites the
    file when the value actually differs.
-3. **Migrations** — `wrangler d1 migrations apply toolbox --remote`.
-4. **Deploy** — `wrangler deploy` (skipped with `--no-deploy`).
-5. **Verify** — polls `https://toolbox.txe.app/health` until it returns
-   HTTP 200 (up to 120s). `GET /health` is the app's one unauthenticated
-   route; it returns `{ ok: true, ... }` and no user data. Skipped when
-   deploy is skipped.
-6. **Secrets check** — lists Worker secrets and warns about any missing
+3. **KV** — lists namespaces; creates `toolbox-oauth` only if it is
+   missing, and writes its real id into `wrangler.toml` the same way
+   (replacing the `REPLACE_WITH_REAL_KV_NAMESPACE_ID` placeholder on
+   the KV binding's `id =` line, only when it differs).
+4. **Migrations** — `wrangler d1 migrations apply toolbox --remote`.
+5. **Deploy** — `wrangler deploy` (skipped with `--no-deploy`).
+6. **Verify** — polls `https://toolbox.txe.app/health` until it returns
+   HTTP 200 (up to 120s). `GET /health` returns `{ ok: true, ... }` and
+   no user data. Skipped when deploy is skipped.
+7. **Secrets check** — lists Worker secrets and warns about any missing
    optional ones (currently just `USDA_API_KEY`), printing the exact
    `wrangler secret put ...` command for each.
 
@@ -89,25 +93,29 @@ npm run setup:infra -- --dry-run
 npm run setup:infra -- --no-deploy
 ```
 
-### The `database_id` in `wrangler.toml` stays a placeholder
+### The resource ids in `wrangler.toml` stay placeholders
 
-A D1 `database_id` is a random UUID Cloudflare assigns at creation time;
-it cannot be chosen or derived from the database name. Nothing needs it
-committed, though: `wrangler d1 list --json` always returns each
-database's `uuid` alongside its `name`, so every consumer resolves the
-id by name at run time. The setup script does this locally (and updates
-your working-tree `wrangler.toml` as a convenience), and the Deploy
-workflow patches its own runner copy the same way before migrating and
-deploying. The committed placeholder is therefore permanent and
-harmless.
+A D1 `database_id` (and a KV namespace id) is a random UUID Cloudflare
+assigns at creation time; it cannot be chosen or derived from the
+resource's name. Nothing needs either committed, though:
+`wrangler d1 list --json` always returns each database's `uuid`
+alongside its `name`, and `wrangler kv namespace list` returns each
+namespace's `id` alongside its `title`, so every consumer resolves the
+ids by name/title at run time. The setup script does this locally (and
+updates your working-tree `wrangler.toml` as a convenience), and the
+Deploy workflow patches its own runner copy the same way — the
+"Resolve D1 database_id by name" and "Resolve KV namespace id by
+title" steps — before migrating and deploying. The committed
+placeholders are therefore permanent and harmless.
 
 ## Re-running safely
 
 The script is idempotent by construction:
 
-- An existing D1 database is detected and never recreated.
-- `wrangler.toml` is rewritten only when its `database_id` differs from
-  the real one.
+- An existing D1 database or KV namespace is detected and never
+  recreated.
+- `wrangler.toml` is rewritten only when a resource id in it differs
+  from the real one.
 - Wrangler tracks which migrations a database has already applied, so
   re-applying is a no-op.
 - `wrangler deploy` updates the same Worker and route in place.
@@ -134,6 +142,7 @@ have drifted, or just to confirm everything is in place.
 
 Once bootstrapped, day-to-day deployment is the Deploy workflow
 (`.github/workflows/deploy.yml`): on push to `main` (or manual dispatch)
-it runs the tests, applies D1 migrations, then deploys the Worker. The
-setup script/workflow is the bootstrap and repair path, not a
-replacement for it.
+it runs the tests, resolves the D1 and KV ids by name/title into the
+runner's `wrangler.toml`, applies D1 migrations, then deploys the
+Worker. The setup script/workflow is the bootstrap and repair path, not
+a replacement for it.
