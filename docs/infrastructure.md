@@ -1,13 +1,17 @@
 # Infrastructure
 
-Toolbox runs on Cloudflare. Its resources are managed with
-**Terraform** (`infra/`), replacing the hand-rolled setup script and
-the deploy-time ID patching that preceded it.
+Toolbox runs on Cloudflare in two isolated deployments, production
+(`toolbox.txe.app`) and staging (`staging.toolbox.txe.app`). Their
+resources are managed with **Terraform** (`infra/`); code and schema
+ship through one gated pipeline (`.github/workflows/deploy.yml`). There
+is no setup script: the hand-rolled `scripts/setup-infra.sh` /
+`npm run setup:infra` and the deploy-time ID patching were retired when
+Terraform landed (see `docs/history/`).
 
 ## The boundary
 
-- **Terraform owns resource creation** — the D1 database and the KV
-  namespace below, and any future Cloudflare resources, are declared
+- **Terraform owns resource creation** — the D1 databases and the KV
+  namespaces below (production and staging), and any future Cloudflare resources, are declared
   in `infra/` and created/adopted by `terraform apply`.
 - **Wrangler owns code** — Worker deploys and D1 schema migrations
   stay with wrangler. Terraform never manages the Worker script.
@@ -21,8 +25,11 @@ the deploy-time ID patching that preceded it.
 | Resource | What it is |
 | --- | --- |
 | Worker `toolbox` | One Cloudflare Worker (entry `src/worker.js`: the app in `src/app.js` wrapped with the OAuth provider in `src/oauth.js`) serving REST (`/api/v1/...`), MCP (`POST /mcp`), `GET /health`, magic-link auth (`POST /auth/magic-link`, `GET /auth/verify`), the account pages (`/connect`, `/tools`), and OAuth 2.1 (`/oauth/*`, `/.well-known/*`). Deployed by wrangler from the rendered `wrangler.toml` (see below). |
-| D1 database `toolbox` | One D1 database for the whole suite, bound to the Worker as `DB`. Terraform resource `cloudflare_d1_database.toolbox`. Exists in production (id `f5643ead-b0e4-4af2-a78f-1f63daaae2fa`, created 2026-12-03; verified in the dashboard 2026-12-04) and is adopted by import. Tables are prefixed per module (`core_`, `cal_`, `task_`, `exp_`, `maint_`). Schema lives in `migrations/` and is applied with `wrangler d1 migrations apply toolbox --remote` — migrations are wrangler's job, not Terraform's. |
-| KV namespace `toolbox-oauth` | OAuth grant/token storage for `@cloudflare/workers-oauth-provider`, bound to the Worker as `OAUTH_KV`. Terraform resource `cloudflare_workers_kv_namespace.oauth`. Does **not** exist yet (verified 2026-12-04: the failed Dec 4 Setup run died before creating it) — the first `terraform apply` creates it. |
+| D1 database `toolbox` | One D1 database for the whole suite, bound to the Worker as `DB`. Terraform resource `cloudflare_d1_database.toolbox`. It predates Terraform (production id `f5643ead-b0e4-4af2-a78f-1f63daaae2fa`) and was adopted by import, never recreated. Tables are prefixed per module (`core_`, `cal_`, `task_`, `exp_`, `maint_`). Schema lives in `migrations/` and is applied with `wrangler d1 migrations apply toolbox --remote` — migrations are wrangler's job, not Terraform's. |
+| KV namespace `toolbox-oauth` | OAuth grant/token storage for `@cloudflare/workers-oauth-provider`, bound to the Worker as `OAUTH_KV`. Terraform resource `cloudflare_workers_kv_namespace.oauth`. Created by Terraform; the import script adopts it instead if it is ever found outside state, so live OAuth grants are never orphaned. |
+| Staging Worker `toolbox-staging` | A second, fully isolated deployment of the same code at `staging.toolbox.txe.app` (see "Staging" below). Rendered from `wrangler.staging.toml.template`; `workers_dev` disabled, no cron trigger, behind Cloudflare Access. |
+| D1 database `toolbox-staging` | Staging's own database, bound as `DB` on the staging Worker. Terraform resource `cloudflare_d1_database.toolbox_staging`. Same migrations as production, applied before every staging deploy. |
+| KV namespace `toolbox-oauth-staging` | Staging's own OAuth KV, bound as `OAUTH_KV`. Terraform resource `cloudflare_workers_kv_namespace.oauth_staging`. |
 | Terraform state bucket `terraform-state` (R2) | Shared, account-level — see "State" below. Not project infrastructure; created once by hand (bootstrap below). |
 | Custom domain route `toolbox.txe.app` | Declared in `wrangler.toml` as a `custom_domain` route; `wrangler deploy` creates/updates the Worker and the route (including its DNS) together. |
 | Worker secret `USDA_API_KEY` (optional) | Enables USDA FoodData Central in `search_food`. Without it, search falls back to the foods cache + Open Food Facts. Set with `wrangler secret put USDA_API_KEY` — never committed, never managed by Terraform. |
@@ -69,30 +76,31 @@ Mechanics:
 
 ## Import-once: adopting the existing resources
 
-The D1 database predates Terraform (created by the retired setup
-script). It is **adopted, never recreated**: recreating it would
-orphan all production data. The KV namespace is the opposite case —
-it does not exist yet, so there is nothing to adopt and the first
-apply simply creates it.
+The production D1 database predates Terraform (created by the retired
+setup script). It is **adopted, never recreated**: recreating it would
+orphan all production data. The KV namespaces and the staging D1 are
+the opposite case: Terraform-native, so absence is expected and the
+first apply simply creates them; the import script only adopts a
+same-named resource if one somehow exists outside state.
 
-`scripts/terraform-import.sh` handles both, idempotently, before
+`scripts/terraform-import.sh` handles all of these, idempotently, before
 every apply in the Deploy workflow:
 
 - It checks `terraform state show` for each resource; anything already
   in state is skipped.
-- **D1**: if missing from state, it resolves the id by name via
-  `wrangler d1 list --json` and imports it. The expected import target
-  is `f5643ead-b0e4-4af2-a78f-1f63daaae2fa` (verified in production
-  2026-12-04). If no database named `toolbox` can be found at all, the
-  script **fails loudly** — the database provably exists, so absence
-  means wrong account or broken credentials, and letting an apply
-  proceed would try to create a duplicate.
-- **KV**: if missing from state, it looks the namespace up by title
-  via `wrangler kv namespace list`. If one is found, it is imported
-  (the path that protects live OAuth grants if the namespace is ever
-  created outside Terraform). If none is found, the import is
-  **skipped with a clear message** — that is the expected initial
-  state, and the apply that follows creates the namespace.
+- **Production D1** (`toolbox`): if missing from state, it resolves
+  the id by name via `wrangler d1 list --json` and imports it
+  (expected id `f5643ead-b0e4-4af2-a78f-1f63daaae2fa`). If no database
+  named `toolbox` can be found at all, the script **fails loudly**:
+  the database provably exists, so absence means wrong account or
+  broken credentials, and letting an apply proceed would try to create
+  a duplicate.
+- **KV namespaces and staging D1**: if missing from state, it looks
+  the resource up by name/title via wrangler. If one is found, it is
+  imported (the path that protects live OAuth grants if a namespace
+  is ever created outside Terraform). If none is found, the import is
+  **skipped with a clear message** and the apply that follows creates
+  it.
 
 ## How `wrangler.toml` gets its ids
 
@@ -102,35 +110,133 @@ and is used **only for local dev** — wrangler's local emulation
 tolerates placeholder ids. CI never deploys with it.
 
 `wrangler.toml.template` is the same file with `${D1_DATABASE_ID}` and
-`${KV_NAMESPACE_ID}` placeholders. The Deploy workflow renders the
-runner's `wrangler.toml` from the template using `terraform output`
-values, then migrates and deploys with the rendered file. Resource ids
-therefore flow from exactly one source of truth: Terraform state.
+`${KV_NAMESPACE_ID}` placeholders (the two must stay identical apart
+from those id lines), and `wrangler.staging.toml.template` is the
+staging equivalent. The Deploy workflow renders the runner's
+`wrangler.toml` from the right template using `terraform output`
+values (via `scripts/render-wrangler.mjs`, which also fails on any
+unresolved placeholder), then migrates and deploys with the rendered
+file. Resource ids therefore flow from exactly one source of truth:
+Terraform state.
 
 ## The pipeline
 
-One workflow, `.github/workflows/deploy.yml`, with ordered jobs:
+One workflow, `.github/workflows/deploy.yml`, is the **only** path to
+production. Manual dispatch runs the same full pipeline; there is no
+production-only entry point.
 
-1. **verify** — `npm ci` + `npm test`.
-2. **infra** — only when `infra/**`, `wrangler.toml.template`,
-   `migrations/**`, `scripts/terraform-import.sh`, or the workflow
-   itself changed (always on manual dispatch): setup-terraform,
-   init against the R2 backend, `scripts/terraform-import.sh`,
-   `terraform apply -auto-approve`.
-3. **deploy** — needs infra **success or skipped**: when infra ran it
-   consumes that job's outputs; when infra was skipped it reads the
-   ids from state with a read-only init. Then: render `wrangler.toml`,
-   apply D1 migrations, `wrangler deploy`, health-check
-   `https://toolbox.txe.app/health`. A **failed** infra job blocks the
-   deploy; a skipped one does not.
+```
+verify --> changes --> infra (only when infra inputs changed)
+       --> deploy-staging --> smoke --> deploy-production
+       --> gate-check (always runs)
+```
+
+1. **verify**: `npm ci` + `npm test`.
+2. **changes**: path filter. Did `infra/**`, either wrangler template,
+   `scripts/terraform-import.sh`, `scripts/render-wrangler.mjs` or the
+   workflow change? (Always true on manual dispatch.)
+3. **infra**: only when the filter says so. setup-terraform, init
+   against the R2 backend, `scripts/terraform-import.sh`,
+   `terraform apply -auto-approve`; exports the four resource ids.
+4. **deploy-staging**: resolves the staging ids (from infra's outputs,
+   or read-only from state when infra was skipped), renders
+   `wrangler.staging.toml.template`, applies D1 migrations to
+   `toolbox-staging`, asserts staging settings
+   (`scripts/staging-settings.sql`), deploys, and health-checks
+   `https://staging.toolbox.txe.app/health`.
+5. **smoke**: `node scripts/smoke.mjs` against staging (see below).
+6. **deploy-production**: only after smoke passed on the same commit.
+   Renders `wrangler.toml.template` with the `--forbid=TEST_OUTBOX`
+   guard, applies migrations to `toolbox`, deploys, and health-checks
+   `https://toolbox.txe.app/health`.
+7. **gate-check**: fails the run if deploy-staging succeeded but smoke
+   or deploy-production did not.
+
+**Gating rule: every job after `changes` carries an explicit `if` with
+`always()` plus explicit result checks on its needs.** With GitHub's
+implicit `success()` default, a *skipped* job anywhere in the needs
+graph (normally `infra`, skipped on every code-only push) silently
+skips the dependents even when their direct needs succeeded. That once
+let a run conclude green with staging deployed but the smoke gate and
+the production promotion both skipped. A failed or cancelled infra job
+blocks the deploy; a skipped one does not. Do not remove an
+`always()`, and keep `gate-check`: it is the backstop for exactly this
+class of mistake.
 
 All jobs share the `deploy-production` concurrency group, so pipelines
 never overlap. Separately, `.github/workflows/terraform-plan.yml` runs
 credential-free checks on PRs touching `infra/**`
 (`terraform fmt -check`, `init -backend=false`, `terraform validate`)
-— no secrets, no state access.
+with no secrets and no state access. `.github/CODEOWNERS` requires the
+owner's review for `migrations/` and `infra/`.
 
-## One-time bootstrap (Tyler, before the first Terraform deploy)
+## Staging
+
+Staging is a fully isolated second deployment of the same code:
+hostname `staging.toolbox.txe.app`, its own D1 and OAuth KV, no
+production data and no production secrets.
+
+- **Separate template, not `[env.staging]`.**
+  `wrangler.staging.toml.template` is its own file (name
+  `toolbox-staging`, route, `workers_dev = false`, own bindings, no
+  cron triggers). With one combined file the rendered production config
+  would literally contain staging-only vars, making the production
+  guard below meaningless.
+- **Vars.** `APP_BASE_URL` is the staging origin (each deployment is
+  its own OAuth resource server; see `docs/tenancy-and-auth.md`),
+  `ADMIN_EMAIL` is the owner's email, and `TEST_OUTBOX=1`.
+- **Test outbox.** With `TEST_OUTBOX=1`, outgoing mail (magic links,
+  invites) is also stored in `core_test_outbox` and
+  `GET /__test__/outbox?email=` is registered, so the smoke suite can
+  run the real magic-link login. There is no auth bypass and no
+  test-only login endpoint. The var must never reach production: the
+  production template never contains it, and the production render
+  runs with `--forbid=TEST_OUTBOX`. Without the var the route 404s and
+  nothing is stored.
+- **Settings.** A fresh database seeds `signups_enabled=true`, and the
+  deploy job re-asserts it on every deploy so it is deterministic, not
+  dashboard residue.
+- **Smoke suite** (`scripts/smoke.mjs`, `npm run smoke`): zero
+  dependencies, env `SMOKE_BASE_URL` (default the staging URL) and
+  optional `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`, sent on
+  every request when set. It covers health, docs, the full magic-link
+  login via the outbox, token minting, module enablement, one
+  create-and-read-back per module, MCP initialize/tools/list/call, and
+  negative auth checks. Everything it creates is named with the run id
+  and cleaned up best-effort. Magic-link requests are rate-limited to 5
+  per email per hour, so the suite can run about five times an hour
+  against one staging; that is the real limit, not something to work
+  around. To run it locally, start `npm run dev:full` with
+  `TEST_OUTBOX=1` (and a fresh `TOOLBOX_DB`), then `npm run smoke` with
+  `SMOKE_BASE_URL` pointing at it (see the header of
+  `scripts/smoke.mjs`).
+
+### Cloudflare Access in front of staging
+
+Staging is gated by Cloudflare Access: identity for humans, a service
+token for CI. This is dashboard work (the CI API token has no Zero
+Trust scope), so it is documented here for a from-scratch rebuild:
+
+1. Zero Trust, Access, Applications, Add an application, Self-hosted:
+   name `Toolbox Staging`, application domain `staging.toolbox.txe.app`
+   (all paths).
+2. Policy `Owner`: Allow, Include: Emails, the owner's email.
+3. Zero Trust, Access, Service credentials, Service Tokens, Create,
+   name `toolbox-staging-ci`. Add a second policy on the same
+   application, `CI smoke`: action **Service Auth**, Include: Service
+   Token, `toolbox-staging-ci`.
+4. Add the token's Client ID and Client Secret as GitHub secrets named
+   exactly `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`
+   (repository or organization level). The staging health check and the
+   smoke job read exactly these names and send the headers only when
+   both are set.
+5. Re-run the Deploy workflow and confirm the smoke job passes with
+   Access in front.
+
+Access is live on staging. `workers_dev = false` in the staging config
+means the custom domain (behind Access) is the only way in.
+
+## One-time bootstrap (owner, before the first Terraform deploy)
 
 The pipeline cannot run until the shared state backend exists and CI
 can authenticate to it. This is a one-time, account-level setup; every
@@ -156,8 +262,8 @@ future project reuses it.
    Scripts, D1, and Workers KV Storage edit permissions on the
    account, which the Terraform provider uses through the same token.
 
-Until steps 1–3 are done, do not merge the Terraform PR: the Deploy
-workflow's infra job cannot init without the backend secrets.
+Until steps 1–3 are done the Deploy workflow's infra job cannot init
+without the backend secrets, so the pipeline cannot run.
 
 ## One-time dashboard step: Email Sending domain onboarding
 
@@ -199,7 +305,7 @@ terraform apply
 - **Set secret values** (`USDA_API_KEY`, user tokens). Worker secrets
   are set with `wrangler secret put`; user API tokens are issued by
   magic-link sign-in (see `docs/tenancy-and-auth.md`).
-- **Touch `calorie.txe.app`** or any resource outside the two it
+- **Touch `calorie.txe.app`** or any resource outside the ones it
   declares.
 - **Manage Email Sending DNS.** Cloudflare owns those records.
 - **Delete anything on its own.** A resource removed from `infra/`
