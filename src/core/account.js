@@ -34,6 +34,10 @@ export const USER_DATA_TABLES = [
   // core tables
   "core_api_tokens", "core_sessions", "core_user_tools",
   "core_request_log", "core_usage_daily",
+  // feature flags (issue #22): the user's group memberships and the
+  // flag targets that name the user. Group/percent targets name no
+  // user (user_id NULL) and are not this user's data.
+  "core_group_members", "core_flag_targets",
 ];
 
 // OAuth grants and their access tokens live in the OAUTH_KV namespace,

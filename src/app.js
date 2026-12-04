@@ -6,6 +6,8 @@
 //   Core: GET|PATCH /api/v1/modules (module catalogue + enable/disable)
 //   Core: GET|POST /api/v1/tokens, DELETE /api/v1/tokens/<id>
 //         (the caller's own API tokens: list / mint / revoke)
+//   Core: GET /api/v1/flags  (the caller's effective feature flags,
+//         core/flags.js, issue #22; administration is admin-only)
 //   Core: GET|DELETE /api/v1/account, GET /api/v1/account/sessions,
 //         DELETE /api/v1/account/sessions/<id>,
 //         POST /api/v1/account/sessions/revoke-all
@@ -84,6 +86,7 @@ import {
 import { first } from "./core/db.js";
 import { badRequest, errorResponse, jsonResponse, HttpError, notFound, unauthorized } from "./core/errors.js";
 import { Registry } from "./core/registry.js";
+import { effectiveFlags } from "./core/flags.js";
 import { caloriesModule } from "./tools/calories/index.js";
 import { defaultProviders } from "./tools/calories/providers.js";
 import { tasksModule } from "./tools/tasks/index.js";
@@ -99,7 +102,8 @@ const INVITE_ACCEPT_PATH = /^\/invite\/([^/]+)\/accept$/;
 
 function isAccountApi(pathname) {
   return pathname === "/api/v1/modules" || pathname === "/api/v1/tokens" || TOKENS_PATH.test(pathname)
-    || pathname === "/api/v1/account" || pathname.startsWith("/api/v1/account/");
+    || pathname === "/api/v1/account" || pathname.startsWith("/api/v1/account/")
+    || pathname === "/api/v1/flags";
 }
 
 function isApiSurface(pathname) {
@@ -391,6 +395,12 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
   async function handleAccountApi(request, url, user) {
     if (url.pathname === "/api/v1/account" || url.pathname.startsWith("/api/v1/account/")) {
       return handleAccountEndpoints(db, env, request, url, user, await currentSessionId(request, user));
+    }
+    // Caller read for feature flags (issue #22): the caller's own
+    // effective flags. Read-only; flag administration is admin-only
+    // and never exposed here or over MCP.
+    if (url.pathname === "/api/v1/flags" && request.method === "GET") {
+      return jsonResponse(200, { flags: await effectiveFlags(db, user.id) });
     }
     if (url.pathname === "/api/v1/modules" && request.method === "GET") {
       const enabled = new Set(await registry.enabledKeys(db, user.id));
