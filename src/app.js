@@ -8,7 +8,7 @@
 //         (the caller's own API tokens: list / mint / revoke)
 //
 // This module is the application only. The deployed Worker entry
-// (src/index.js) wraps it with the OAuth 2.1 provider
+// (src/worker.js) wraps it with the OAuth 2.1 provider
 // (@cloudflare/workers-oauth-provider, see src/oauth.js), which fronts
 // /mcp and injects env.OAUTH_PROVIDER for the rest.
 //
