@@ -28,6 +28,7 @@ import { first, run, all } from "./db.js";
 import { createUser, issueToken, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
+import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { badRequest, jsonResponse } from "./errors.js";
 import { pageShell } from "./page-style.js";
 
@@ -56,8 +57,10 @@ export function baseUrl(env) {
 
 // Send the sign-in email via the EMAIL send_email binding when present;
 // otherwise (local dev) log the link so it can be copy-pasted from the
-// console. Never throws for a missing binding.
-export async function sendMagicLinkEmail(env, email, link) {
+// console. Never throws for a missing binding. When TEST_OUTBOX=1
+// (staging only, issue #23) a copy is also stored in core_test_outbox
+// so the smoke suite can complete this real flow deterministically.
+export async function sendMagicLinkEmail(env, email, link, db = null) {
   const text = [
     "Sign in to Toolbox",
     "",
@@ -77,6 +80,15 @@ export async function sendMagicLinkEmail(env, email, link) {
 <p>The link expires in 15 minutes and can only be used once.<br>
 If you did not request it, you can ignore this email.</p>
 </body></html>`;
+  if (db && testOutboxEnabled(env)) {
+    // Staging smoke support: store a copy for /__test__/outbox. A
+    // failure here must not affect the real send below.
+    try {
+      await recordOutboxMessage(db, { to: email, subject: "Your Toolbox sign-in link", body: text });
+    } catch (err) {
+      console.error(`[magic-link] test outbox write failed: ${err?.message ?? err}`);
+    }
+  }
   if (env?.EMAIL && typeof env.EMAIL.send === "function") {
     await env.EMAIL.send({
       from: { email: env?.AUTH_SENDER_EMAIL ?? FROM_EMAIL, name: "Toolbox" },
@@ -142,7 +154,7 @@ export async function handleMagicLinkRequest(db, env, request) {
 
   const link = `${baseUrl(env)}/auth/verify?token=${token}`;
   try {
-    await sendMagicLinkEmail(env, email, link);
+    await sendMagicLinkEmail(env, email, link, db);
   } catch (err) {
     // Delivery failure must not change the response (it would leak
     // account/system state); the user can simply request another link.

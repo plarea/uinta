@@ -104,4 +104,47 @@ else
   fi
 fi
 
+# ------------------------------------- Staging (issue #23): toolbox-staging
+# The staging resources are Terraform-native (they never existed
+# outside it), so there is nothing that MUST be adopted: when a
+# resource is missing from state AND missing from the account, the
+# import is skipped and the apply creates it. The lookups below only
+# adopt a resource that somehow already exists outside state (created
+# by hand, or state was lost) — recreating a D1 database or KV
+# namespace that already holds data would orphan it, staging or not.
+if terraform state show cloudflare_d1_database.toolbox_staging >/dev/null 2>&1; then
+  echo "terraform-import: cloudflare_d1_database.toolbox_staging already in state; skipping."
+else
+  D1_JSON="$(npx --yes wrangler d1 list --json)" \
+    || fail "wrangler d1 list failed; cannot check for a pre-existing staging database."
+  STAGING_DB_ID="$(json_id "$D1_JSON" "toolbox-staging" "name" "uuid" || true)"
+  [ -n "${STAGING_DB_ID:-}" ] || STAGING_DB_ID="$(json_id "$D1_JSON" "toolbox-staging" "name" "id" || true)"
+  if [ -z "${STAGING_DB_ID:-}" ]; then
+    echo "terraform-import: no D1 database named 'toolbox-staging' exists yet; skipping import. The terraform apply that follows will create it."
+  else
+    echo "terraform-import: importing D1 database 'toolbox-staging' ($STAGING_DB_ID)..."
+    terraform import "cloudflare_d1_database.toolbox_staging" "$ACCOUNT_ID/$STAGING_DB_ID"
+  fi
+fi
+
+# --------------------------------- Staging KV namespace toolbox-oauth-staging
+if terraform state show cloudflare_workers_kv_namespace.oauth_staging >/dev/null 2>&1; then
+  echo "terraform-import: cloudflare_workers_kv_namespace.oauth_staging already in state; skipping."
+else
+  KV_ERR="$(mktemp)"
+  if ! KV_JSON="$(npx --yes wrangler kv namespace list 2>"$KV_ERR")"; then
+    echo "terraform-import: WARNING: wrangler kv namespace list failed; skipping the staging KV import check. If a 'toolbox-oauth-staging' namespace already exists outside Terraform, this run will NOT adopt it. Wrangler output follows." >&2
+    tail -n 8 "$KV_ERR" >&2 || true
+    KV_JSON=""
+  fi
+  rm -f "$KV_ERR"
+  STAGING_KV_ID="$(json_id "$KV_JSON" "toolbox-oauth-staging" "title" "id" || true)"
+  if [ -z "${STAGING_KV_ID:-}" ]; then
+    echo "terraform-import: no KV namespace titled 'toolbox-oauth-staging' exists yet; skipping import. The terraform apply that follows will create it."
+  else
+    echo "terraform-import: importing KV namespace 'toolbox-oauth-staging' ($STAGING_KV_ID)..."
+    terraform import "cloudflare_workers_kv_namespace.oauth_staging" "$ACCOUNT_ID/$STAGING_KV_ID"
+  fi
+fi
+
 echo "terraform-import: done."
