@@ -4,6 +4,7 @@
 export const expensesModule = {
   key: "expenses",
   name: "Expenses",
+  description: "Manual expense logging and spending review.",
   implemented: false,
   mcpTools: [],
   routes: [],

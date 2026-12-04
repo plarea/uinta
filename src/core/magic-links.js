@@ -153,8 +153,11 @@ function verifyErrorPage(wantsJson) {
 }
 
 // GET /auth/verify handler (public, like /health). Returns an HTML page
-// by default, or JSON when the request asks for JSON.
-export async function handleMagicLinkVerify(db, request) {
+// by default, or JSON when the request asks for JSON. A brand-new user
+// gets the calories module enabled by default (registry.setEnabled) so
+// their first tools/list is not empty; an existing user's toggles are
+// never touched here.
+export async function handleMagicLinkVerify(db, request, registry) {
   const url = new URL(request.url);
   const wantsJson = (request.headers.get("accept") ?? "").includes("application/json");
   const token = url.searchParams.get("token") ?? "";
@@ -175,6 +178,10 @@ export async function handleMagicLinkVerify(db, request) {
   let user = await first(db, "SELECT * FROM core_users WHERE email = ? ORDER BY id LIMIT 1", row.email);
   if (!user) {
     user = await createUser(db, { name: row.email.split("@")[0], email: row.email });
+    // Brand-new user only: enable calories by default. This runs exactly
+    // once per user (at creation); later verifies skip this branch, so a
+    // module the user has since disabled is never silently re-enabled.
+    if (registry) await registry.setEnabled(db, user.id, "calories", true);
   }
   const apiToken = await issueToken(db, user.id, "magic-link");
 
@@ -188,6 +195,9 @@ export async function handleMagicLinkVerify(db, request) {
 <p>Signed in as <strong>${escapeHtml(row.email)}</strong>. Your Toolbox access token is:</p>
 <pre style="background: #f4f4f4; padding: 1rem; overflow-x: auto; user-select: all;">${escapeHtml(apiToken)}</pre>
 <p><strong>Copy this token now. It will not be shown again.</strong></p>
+<p><a href="/tools#token=${escapeHtml(apiToken)}">Choose your tools</a> —
+pick which Toolbox modules your assistant can use. The calories module is
+enabled for new accounts; you can turn modules on or off at any time.</p>
 <p>Add it to your assistant's configuration as the bearer token for the
 Toolbox MCP endpoint (<code>https://toolbox.txe.app/mcp</code>), for
 example as an <code>Authorization: Bearer &lt;token&gt;</code> header.
