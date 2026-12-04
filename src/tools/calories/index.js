@@ -355,7 +355,9 @@ function candidateFromCacheRow(r) {
     upc: r.upc,
     serving_label: r.serving_label,
     nutrition_per_serving: { kcal: r.kcal, protein_g: r.protein_g, carbs_g: r.carbs_g, fat_g: r.fat_g },
-    source: r.source,
+    // Cache hits are reported as source "cache" (as in v1); the stored
+    // upstream source stays in the row for provenance.
+    source: "cache",
   };
 }
 
@@ -476,6 +478,10 @@ const TOOLS = [
   {
     def: { name: "log_weight", description: "Log weight for a date (upsert).", inputSchema: { type: "object", properties: { idempotency_key: { type: "string" }, date: { type: "string" }, weight_lb: { type: "number", exclusiveMinimum: 0 } }, required: ["weight_lb"] } },
     handler: logWeight,
+  },
+  {
+    def: { name: "get_weights", description: "List logged weights for an inclusive date range (max 366d).", inputSchema: { type: "object", properties: { from: { type: "string" }, to: { type: "string" } }, required: ["from", "to"] } },
+    handler: getWeights,
   },
   {
     def: { name: "undo_last", description: "Soft-delete the most recent entry.", inputSchema: { type: "object", properties: {} } },
