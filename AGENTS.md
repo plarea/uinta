@@ -118,8 +118,9 @@ regenerated `src/core/agents-guide-content.js` (a test fails on drift).
 ## Owner review required
 
 Changes under `migrations/`, `infra/` or `.github/` need the owner's
-review. CODEOWNERS enforces `migrations/` and `infra/`; `.github/` (the
-deploy gate) is held to the same rule by the shared workflow. Say
+review. CODEOWNERS lists `migrations/` and `infra/`, but the branch
+ruleset does not enforce code-owner review yet (issue #43), so treat all
+three paths as owner-review-required by convention. Say
 "needs owner review" in the PR description. Infra path changes also
 run a Terraform apply when merged.
 
