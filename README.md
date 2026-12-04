@@ -165,9 +165,11 @@ project in the account, each with its own state key (this project's is
 4. Confirm the existing `CLOUDFLARE_API_TOKEN` covers D1 + Workers KV
    (it already deploys both today).
 
-The existing production D1 database and KV namespace are adopted by
-one-time import (`scripts/terraform-import.sh`, run automatically by
-the Deploy workflow before apply) — never recreated. The committed
+The existing production D1 database is adopted by one-time import
+(`scripts/terraform-import.sh`, run automatically by the Deploy
+workflow before apply) — never recreated. The `toolbox-oauth` KV
+namespace does not exist yet, so the import script skips it and the
+first apply creates it. The committed
 `wrangler.toml` keeps placeholder ids for local dev; CI renders its
 own from `wrangler.toml.template` with the ids from Terraform state.
 Terraform owns resource creation only; wrangler owns code deploys and
