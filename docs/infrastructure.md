@@ -53,10 +53,12 @@ npm run setup:infra
 ### GitHub Actions
 
 Run the **Setup infrastructure** workflow
-(`.github/workflows/setup.yml`) from the Actions tab. It is
-`workflow_dispatch` only — it never runs on push. It uses the org/repo
+(`.github/workflows/setup.yml`) from the Actions tab, or just merge a
+change to the infrastructure definitions: it also runs automatically on
+push to `main` when `scripts/setup-infra.sh`, `migrations/**`,
+`wrangler.toml`, or the workflow itself changes. It uses the org/repo
 secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. An optional
-`no_deploy` input stops after migrations.
+`no_deploy` input on manual dispatch stops after migrations.
 
 ### What the script does, in order
 
