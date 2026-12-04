@@ -6,6 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setup } from "./helpers.js";
+import { PAGE_ASSETS } from "../src/core/page-assets-content.js";
 
 // Stub for the Cloudflare Email Sending binding: captures every send.
 function emailStub() {
@@ -237,8 +238,13 @@ test("GET /tools serves the enablement page publicly, without a token", async ()
   assert.ok(r.text.includes("Choose your tools"));
   assert.ok(r.text.includes('id="token"'), "page has the token paste field");
   assert.ok(r.text.includes('id="modules"'), "page has the module list container");
-  assert.ok(r.text.includes("/api/v1/modules"), "page calls the modules API");
+  // The page's behavior lives in its script asset (issue #74); the
+  // API wiring and the never-persist rules are asserted against the
+  // asset the page loads.
+  assert.ok(r.text.includes('src="/assets/tools.js?v='), "page loads its script asset");
+  const script = PAGE_ASSETS["tools.js"];
+  assert.ok(script.includes("/api/v1/modules"), "page calls the modules API");
   // The token must never be persisted by the page.
-  assert.ok(!r.text.includes("localStorage"), "page does not use localStorage");
-  assert.ok(!r.text.includes("document.cookie"), "page does not use cookies");
+  assert.ok(!script.includes("localStorage"), "page does not use localStorage");
+  assert.ok(!script.includes("document.cookie"), "page does not use cookies");
 });
