@@ -37,7 +37,9 @@ test("stub modules expose no tools even when listed in /api/v1/tools", async () 
   assert.equal(byKey.calories.implemented, true);
   assert.equal(byKey.tasks.implemented, true);
   assert.equal(byKey.tasks.enabled, false);
-  for (const key of ["expenses", "maintenance"]) {
+  assert.equal(byKey.maintenance.implemented, true);
+  assert.equal(byKey.maintenance.enabled, false);
+  for (const key of ["expenses"]) {
     assert.equal(byKey[key].implemented, false);
     assert.equal(byKey[key].enabled, false);
   }
