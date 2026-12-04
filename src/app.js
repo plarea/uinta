@@ -40,6 +40,9 @@
 //       GET  /connect         account page (renders per session state).
 //       GET  /admin           owner observability page (session-gated,
 //                             admin only; everyone else gets 404).
+//       GET  /docs            the agent guide (docs/agents.md rendered;
+//                             core/docs-page.js, issue #32).
+//       GET  /llms.txt        short plain-text summary for agents.
 //   - API requests authenticate with a per-user bearer token
 //     (core/auth.js authenticate()). Under the OAuth wrapper, an OAuth
 //     access token is also accepted anywhere a bearer token is (it is
@@ -67,6 +70,7 @@ import { handleAccountEndpoints } from "./core/account.js";
 import { handleAdminApi } from "./core/admin.js";
 import { handleAdminPage } from "./core/admin-page.js";
 import { handleInviteAccept, handleInvitePage } from "./core/invites.js";
+import { handleDocsPage, handleLlmsTxt } from "./core/docs-page.js";
 import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
@@ -176,6 +180,13 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     }
     if (url.pathname === "/admin" && request.method === "GET") {
       return handleAdminPage(db, request);
+    }
+    // Agent documentation: public, static content (issue #32).
+    if (url.pathname === "/docs" && request.method === "GET") {
+      return handleDocsPage();
+    }
+    if (url.pathname === "/llms.txt" && request.method === "GET") {
+      return handleLlmsTxt();
     }
     // Admin endpoints: bearer OR session (like the account endpoints),
     // then the admin check inside. Exempt from the kill switches — the
@@ -571,6 +582,7 @@ async function handleMcp(ctx, request, obs) {
         protocolVersion: msg.params?.protocolVersion ?? "2025-03-26",
         capabilities: { tools: {} },
         serverInfo: { name: "toolbox", version: "0.1.0" },
+        instructions: "Toolbox is an agent-first suite of personal-admin modules (calories, tasks, maintenance) behind this one MCP endpoint. Your tool list contains only the modules your human has enabled; if one you need is missing, ask them to enable it at https://toolbox.txe.app/tools rather than failing silently. Dates are America/Denver calendar days. The full agent guide is at https://toolbox.txe.app/docs.",
       });
     case "notifications/initialized":
       return new Response(null, { status: 202 });

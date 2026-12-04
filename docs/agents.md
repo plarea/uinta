@@ -1,0 +1,247 @@
+# Toolbox — Agent Guide
+
+This guide is for AI agents (and the people building agent integrations).
+It describes what Toolbox is, how to connect, what you can call, and how
+to advise your human about the system. Everything here is derived from
+the running code; if this guide and the service disagree, the service is
+right and the guide is a bug.
+
+## What Toolbox is
+
+Toolbox is an agent-first suite of small personal-admin modules —
+calories, tasks, and maintenance tracking — behind one MCP endpoint and
+one REST API. The account belongs to the human; you connect to it. The
+data lives in Toolbox, not in any one assistant, so when your human
+switches assistants, the new one reconnects to the same endpoint and
+picks up where you left off.
+
+- MCP endpoint: `POST https://toolbox.txe.app/mcp`
+- REST base: `https://toolbox.txe.app/api/v1`
+- Health check (no auth): `GET https://toolbox.txe.app/health`
+- This guide, as a page: `https://toolbox.txe.app/docs`
+
+## Connect
+
+Two ways in. Prefer OAuth when your client supports it; use a bearer
+token when it does not.
+
+### OAuth 2.1 (Sign in)
+
+Toolbox is an OAuth 2.1 protected resource. The canonical resource is
+the bare origin, `https://toolbox.txe.app`, so one grant covers both
+`/mcp` and the REST API.
+
+- Resource metadata (RFC 9728):
+  `GET https://toolbox.txe.app/.well-known/oauth-protected-resource`
+- Authorization endpoint: `/oauth/authorize`
+- Token endpoint: `/oauth/token`
+- Client registration: dynamic client registration at
+  `/oauth/register`, and client ID metadata documents (CIMD) are
+  accepted.
+- Scopes: `toolbox` (required) and `offline_access` (refresh token —
+  "stay signed in").
+
+An unauthenticated `POST /mcp` returns `401` with a `WWW-Authenticate`
+challenge pointing at the resource metadata; that is where sign-in
+starts. What your human sees: they are sent to Toolbox to sign in with
+a magic link (see below), then shown a consent page naming your client
+and listing the modules they currently have enabled. They approve or
+deny; on approve, your client receives its token. Module enablement —
+not the OAuth grant — is the permission layer: the grant acts as the
+human, through whichever modules are enabled.
+
+### Bearer token (fallback)
+
+A human can create a personal API token and paste it into your
+connector configuration as `Authorization: Bearer <token>`:
+
+- Tokens start with `tb_`, are shown **exactly once** at creation, and
+  only their SHA-256 hash is stored server-side.
+- The human creates and revokes tokens at `/tools` (paste-a-token flow)
+  or, signed in, at `/connect`. The API equivalent is
+  `POST /api/v1/tokens` with an optional `label` (1–80 characters);
+  `GET /api/v1/tokens` lists them and `DELETE /api/v1/tokens/<id>`
+  revokes one.
+- A `tb_` token works everywhere an OAuth token does: `/mcp` and REST.
+
+### The /connect page
+
+`/connect` is the human's account page and the landing spot for OAuth
+sign-in: an unsigned-in visitor gets the email sign-in form, and the
+authorize flow carries them back to the consent page after the email
+round trip. Signed in, it shows their modules and tokens.
+
+## The module model
+
+Only the modules your human has enabled exist for you:
+
+- `tools/list` returns only the tools of enabled modules. A module
+  that is off contributes nothing — its tools are absent, not errored.
+- Calling a tool whose module is off returns a JSON-RPC error
+  (`-32602`): "tool module '<key>' is not enabled for this user". Its
+  REST routes return `404` with code `tool_not_enabled`.
+- Check state with `GET /api/v1/modules`: every module with `key`,
+  `name`, `description`, `implemented`, and this user's `enabled`.
+  (`GET /api/v1/tools` returns the same catalogue in shorter form.)
+- If a module you need is off, **tell your human** to enable it at
+  `https://toolbox.txe.app/tools` (or `/connect`). Do not fail silently
+  and do not work around it. Brand-new accounts get `calories` enabled
+  by default; everything else starts off.
+
+### Module catalog
+
+Tool names below are the exact MCP names from the registry. REST and
+MCP run the same handlers, so names, arguments, and return shapes
+match across both surfaces.
+
+#### calories — Calories
+
+Log meals, search foods, and track calories and weight against daily
+targets.
+
+- MCP tools: `log_entry`, `get_today`, `get_range`, `search_food`,
+  `log_weight`, `get_weights`, `undo_last`, `delete_entry`,
+  `get_settings`, `update_target`
+- REST: `POST /api/v1/entries`, `POST /api/v1/entries/undo-last`,
+  `DELETE /api/v1/entries/<id>`, `GET /api/v1/today`,
+  `GET /api/v1/range`, `GET /api/v1/foods/search`,
+  `POST /api/v1/weights`, `GET /api/v1/weights`,
+  `GET /api/v1/settings`, `PATCH /api/v1/settings`
+
+#### tasks — Tasks
+
+To-do lists and task tracking, with due-date views.
+
+- MCP tools: `create_list`, `list_lists`, `create_task`, `list_tasks`,
+  `update_task`, `delete_task`, `get_due`
+- REST: `GET /api/v1/tasks/lists`, `POST /api/v1/tasks/lists`,
+  `PATCH /api/v1/tasks/lists/<id>`, `DELETE /api/v1/tasks/lists/<id>`,
+  `GET /api/v1/tasks/due`, `GET /api/v1/tasks`, `POST /api/v1/tasks`,
+  `PATCH /api/v1/tasks/<id>`, `DELETE /api/v1/tasks/<id>`
+
+#### maintenance — Maintenance
+
+Maintenance reminders for a home, vehicles, and equipment: assets,
+recurring tasks, completion records, and mileage readings.
+
+- MCP tools: `create_asset`, `list_assets`, `get_asset`,
+  `update_asset`, `delete_asset`, `create_maintenance_task`,
+  `update_maintenance_task`, `delete_maintenance_task`,
+  `get_asset_maintenance`, `record_maintenance`,
+  `get_due_maintenance`, `record_mileage`, `get_mileage`
+- REST: `POST /api/v1/maintenance/assets`,
+  `GET /api/v1/maintenance/assets`,
+  `GET /api/v1/maintenance/assets/<id>`,
+  `PATCH /api/v1/maintenance/assets/<id>`,
+  `DELETE /api/v1/maintenance/assets/<id>`,
+  `GET /api/v1/maintenance/assets/<id>/maintenance`,
+  `GET /api/v1/maintenance/assets/<id>/mileage`,
+  `GET /api/v1/maintenance/due`, `POST /api/v1/maintenance/tasks`,
+  `PATCH /api/v1/maintenance/tasks/<id>`,
+  `DELETE /api/v1/maintenance/tasks/<id>`,
+  `POST /api/v1/maintenance/records`, `POST /api/v1/maintenance/mileage`
+
+#### expenses — Expenses
+
+Registered in the catalogue with `implemented: false`. It exposes no
+tools and no routes yet; enabling it changes nothing today.
+
+## Conventions you must know
+
+- **Dates are America/Denver calendar days.** "Today", due dates, and
+  daily totals all follow the America/Denver date, whatever your host's
+  timezone is. Dates are `YYYY-MM-DD` strings.
+- **Creates are idempotent.** The create operations in all three
+  modules accept an `idempotency_key`. Repeating a call with the same
+  key and the same payload returns the original result with
+  `idempotent_replay: true` instead of creating a duplicate. Reusing a
+  key with a *different* payload is a `409` (`idempotency_conflict`).
+  Use a fresh key per logical operation and retry safely with the same
+  one.
+- **Deletes are soft.** Deleted entries, tasks, and assets are marked
+  deleted and stop appearing in reads; they are not instantly erased.
+- **Tenancy is strict.** Every id belongs to one user. Another user's
+  id returns `404`, exactly like an id that does not exist. Treat a
+  `404` as "not yours / not there" and move on — never probe ids.
+- **Be economical.** The tool list is deliberately small; return the
+  favor. Batch reads (ranges, due views, lists) instead of chattering
+  one call per item, and do not poll. Every call counts against your
+  human's daily cap (below).
+
+## Errors and limits
+
+REST errors have one shape; the `request_id` is added to every error
+the service returns:
+
+```json
+{ "error": { "code": "validation_error", "message": "...", "request_id": "..." } }
+```
+
+Over MCP, a tool-level failure comes back as a tool result with
+`isError: true` whose text is that same error body. Protocol-level
+problems (unknown method, unknown tool) come back as JSON-RPC errors.
+
+**Quote the `request_id`** when you report a failure to your human or
+the owner — it is the key that finds the exact request in the service
+log.
+
+| Status | Code(s) | What it means | What you do |
+| --- | --- | --- | --- |
+| 400 | `validation_error` | Malformed request or arguments. | Fix the call; do not retry it unchanged. |
+| 401 | `unauthorized` | Missing, revoked, or unknown credential. On `/mcp` under OAuth this arrives as the sign-in challenge. | Start (or restart) sign-in; if a `tb_` token was revoked, your human must create a new one at `/tools`. |
+| 403 | `signups_disabled` | Account creation refused at sign-in: open signups are off and the email has no invite. | Tell your human they need an invite from the owner (see Advising). Existing accounts are unaffected. |
+| 404 | `route_not_found`, `tool_not_enabled`, `*_not_found` | The route, module, or id does not exist *for this user*. | Check the module is enabled; otherwise treat the thing as not existing. Do not probe. |
+| 409 | `idempotency_conflict` | An `idempotency_key` was reused with a different payload. | Use a new key for the new operation. |
+| 429 | `daily_cap_exceeded` | Your human hit the daily call cap — **2,000 requests per day** by default (the owner can change it; the owner is exempt). | Stop calling. Tell your human; the cap resets on the next America/Denver day. |
+| 503 | `service_paused` | The owner has paused the service. API and MCP are refused; only admin endpoints and `/health` answer. | Tell your human the service is paused. Do not retry in a loop. |
+| 500 | `internal_error` | A server fault. | Report it with the `request_id`; a retry later is reasonable. |
+
+## Advising your human
+
+Things your human may ask you, and the answers the system supports:
+
+- **"How do I sign in?"** There are no passwords. At
+  `https://toolbox.txe.app` (or `/connect`) they enter their email and
+  get a sign-in link: single-use, expires in 15 minutes. Opening it
+  signs them in in the browser and, the first time, creates their
+  account.
+- **"Where do I…?"** `/` is the landing and sign-in page. `/account`
+  is their profile, browser sessions, and account deletion. `/tools`
+  is module toggles and API tokens. `/connect` is the account page the
+  OAuth flow uses. `/admin` is owner-only — do not send ordinary users
+  there; it returns 404 for them.
+- **"I can't create an account."** While open signups are off, access
+  is invite-only: a new account requires a pending invite for that
+  email (invites are single-use links, good for 30 days). Only the
+  owner issues invites, from the admin page. **You cannot issue one**
+  and there is no waitlist form to point at yet — tell them to ask the
+  owner.
+- **"How do I connect / disconnect an assistant?"** Connect by OAuth
+  sign-in from the assistant, or by creating a token at `/tools` and
+  pasting it into the assistant's connector config. Disconnect by
+  revoking that token at `/tools` or `/connect`, or by removing the
+  OAuth connection in the assistant. Never ask your human to paste a
+  token anywhere except their own assistant's connector configuration
+  — not into a web page, a form, or this chat. A token is shown once;
+  if one is lost or leaks, the fix is revoke and create a new one, not
+  recovery.
+- **"What happens to my data?"** It is theirs. They can delete the
+  whole account — and all of its data, across every module, including
+  tokens, sessions, and OAuth grants — at `/account`, immediately and
+  permanently. A full data **export is on the roadmap** (issue #31);
+  do not promise it as available today. The service logs request
+  metadata only — route, status, timing, and the request id — never
+  request bodies or tokens.
+- **Your own limits.** You cannot change service settings or feature
+  flags, and admin endpoints are not available to you — they are not
+  MCP tools and they refuse non-admin accounts. Never hold your
+  human's credentials: there is no password to hold, a magic link is
+  theirs alone, and a token belongs in the connector config, not in
+  your memory or your messages.
+
+## Support
+
+In-product feedback is on the roadmap (issue #17) and does not exist
+yet. Until it does, the service owner is the contact: if something is
+broken, tell your human to reach the owner, and include the failing
+request's `request_id` — it is the fastest path to a diagnosis.
