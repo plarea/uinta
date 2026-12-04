@@ -513,6 +513,7 @@ const ROUTES = [
 export const caloriesModule = {
   key: "calories",
   name: "Calories",
+  description: "Log meals, search foods, and track calories and weight against daily targets.",
   implemented: true,
   mcpTools: TOOLS,
   routes: ROUTES,

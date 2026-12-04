@@ -44,12 +44,41 @@ user has turned on. Enablement gates everything:
 - `GET /api/v1/tools` reports each module's `implemented` and `enabled`
   state for the caller.
 
+### Managing enablement
+
+- `GET /api/v1/modules` (authenticated) returns the full module
+  catalogue for the caller:
+  `{ "modules": [{ "key", "name", "description", "implemented", "enabled" }] }`.
+  `name`/`description` come from the module definitions; `enabled` is
+  this user's state.
+- `PATCH /api/v1/modules` (authenticated) with
+  `{ "key": "<module key>", "enabled": true|false }` toggles one module
+  for the caller and returns the updated entry as `{ "module": {...} }`.
+  It is idempotent. An unknown key is a `404 module_not_found`; a
+  malformed body is a `400 validation_error`. The tenant is always the
+  token's user — there is no way to toggle another user's modules.
+- `GET /tools` is a public page (it serves only a static shell; all
+  data flows through the authenticated endpoints above). The user
+  pastes their bearer token, or arrives with it in the URL fragment
+  (`/tools#token=...`, which the magic-link verify page links to; the
+  fragment is never sent to the server). The page lists one checkbox
+  per module and PATCHes on toggle. The token lives only in page
+  memory — no cookies, no web storage.
+
+### New-user default
+
+A user created at magic-link verify starts with the `calories` module
+enabled, so a first sign-in never lands on an empty tool list. The
+default is applied exactly once, at user creation; verifying again
+later never resets or re-enables anything the user has since changed.
+
 ## Authentication
 
 There is exactly **one auth point**: `authenticate()` in
 `src/core/auth.js`. REST and MCP both pass through it before any routing.
-The only public routes are `GET /health`, `POST /auth/magic-link`, and
-`GET /auth/verify`.
+The only public routes are `GET /health`, `POST /auth/magic-link`,
+`GET /auth/verify`, and `GET /tools` (a static page shell that holds no
+user data; it calls the authenticated API with the user's token).
 
 ### Bearer tokens
 
@@ -98,6 +127,10 @@ There are no passwords. Email is the identity proof
    `Accept: application/json` the verify response is JSON instead —
    `{ ok, email, token }` — for programmatic clients; the error cases
    return the standard error shape with code `invalid_magic_link`.)
+   If the verify created the user, the `calories` module is enabled
+   for them by default (see "New-user default" above), and the HTML
+   page links to `/tools#token=<the issued token>` ("Choose your
+   tools") so they can adjust module enablement right away.
 
 Tokens are also still issued out-of-band for local dev
 (`src/local/seed.js`).

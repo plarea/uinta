@@ -52,6 +52,27 @@ Lists all modules with the caller's state:
 ] }
 ```
 
+### GET /api/v1/modules
+
+Lists all modules with catalogue metadata and the caller's state:
+
+```json
+{ "modules": [
+  { "key": "calories", "name": "Calories", "description": "Log meals, search foods, and track calories and weight against daily targets.", "implemented": true, "enabled": true },
+  { "key": "tasks", "name": "Tasks", "description": "To-do lists and task tracking.", "implemented": false, "enabled": false }
+] }
+```
+
+### PATCH /api/v1/modules
+
+Enables or disables one module for the caller. Body:
+`{ "key": "calories", "enabled": false }`. Returns the updated entry as
+`{ "module": { ... } }` (same shape as one element of the GET list).
+Idempotent. Unknown key: 404 `module_not_found`. Malformed body: 400
+`validation_error`. Users can only toggle their own modules; the
+tenant is implied by auth. The public page at `GET /tools` is a thin
+UI over these two endpoints.
+
 ### MCP endpoint
 
 `POST /mcp` speaks JSON-RPC 2.0: `initialize`, `tools/list`,
