@@ -4,12 +4,16 @@
 //   MCP:  POST /mcp          (JSON-RPC 2.0: initialize, tools/list, tools/call)
 //   Core: GET /api/v1/tools  (module list + this user's enablement state)
 //
-// Everything requires auth (core/auth.js), with one exception: GET /health
-// is public so the infra setup script (and any uptime monitor) can verify
-// the deployed Worker is responding. It returns no user data. Only a
-// user's ENABLED modules expose routes or MCP tools to that user.
+// Everything requires auth (core/auth.js), with three public exceptions:
+//   GET  /health          uptime/health probe; returns no user data.
+//   POST /auth/magic-link request a magic-link sign-in email (generic
+//                         response, no account enumeration).
+//   GET  /auth/verify     redeem a magic link; issues a bearer token.
+// See core/magic-links.js. Only a user's ENABLED modules expose routes
+// or MCP tools to that user.
 
 import { authenticate } from "./core/auth.js";
+import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { errorResponse, jsonResponse, HttpError, notFound } from "./core/errors.js";
 import { Registry } from "./core/registry.js";
 import { caloriesModule } from "./tools/calories/index.js";
@@ -23,9 +27,25 @@ export const registry = new Registry([caloriesModule, tasksModule, expensesModul
 export function createApp({ db, foodProviders = null, env = {} }) {
   async function handle(request) {
     const url = new URL(request.url);
-    // Health check: the only unauthenticated route (see header comment).
+    // Health check: unauthenticated (see header comment).
     if (url.pathname === "/health" && request.method === "GET") {
       return jsonResponse(200, { ok: true, service: "toolbox", version: "0.1.0" });
+    }
+    // Magic-link sign-in: unauthenticated by design (see header comment).
+    if (url.pathname === "/auth/magic-link" && request.method === "POST") {
+      try {
+        return await handleMagicLinkRequest(db, env, request);
+      } catch (err) {
+        return errorResponse(err);
+      }
+    }
+    if (url.pathname === "/auth/verify" && request.method === "GET") {
+      try {
+        return await handleMagicLinkVerify(db, request);
+      } catch (err) {
+        console.error(err);
+        return new Response("sign-in failed", { status: 500, headers: { "content-type": "text/plain" } });
+      }
     }
     try {
       const user = await authenticate(db, request);

@@ -8,10 +8,11 @@ create it from scratch, and how to re-run setup safely. The short version:
 
 | Resource | What it is |
 | --- | --- |
-| Worker `toolbox` | One Cloudflare Worker (`src/index.js`) serving REST (`/api/v1/...`), MCP (`POST /mcp`), and `GET /health`. Defined in `wrangler.toml`. |
+| Worker `toolbox` | One Cloudflare Worker (`src/index.js`) serving REST (`/api/v1/...`), MCP (`POST /mcp`), `GET /health`, and magic-link auth (`POST /auth/magic-link`, `GET /auth/verify`). Defined in `wrangler.toml`. |
 | D1 database `toolbox` | One D1 database for the whole suite, bound to the Worker as `DB`. Tables are prefixed per module (`core_`, `cal_`, `task_`, `exp_`, `maint_`). Schema lives in `migrations/` and is applied with `wrangler d1 migrations apply toolbox --remote`. |
 | Custom domain route `toolbox.txe.app` | Declared in `wrangler.toml` as a `custom_domain` route; `wrangler deploy` creates/updates the Worker and the route (including its DNS) together. |
 | Worker secret `USDA_API_KEY` (optional) | Enables USDA FoodData Central in `search_food`. Without it, search falls back to the foods cache + Open Food Facts. Set with `wrangler secret put USDA_API_KEY` — never committed, never set by the setup script. |
+| Email Sending binding `EMAIL` | Cloudflare Email Sending, bound in `wrangler.toml` as `env.EMAIL`. Used for exactly one thing: magic-link sign-in email from `auth@txe.app` (see `docs/tenancy-and-auth.md`). Requires the one-time domain onboarding below. Without the binding (local dev), the app logs sign-in links to the console instead. |
 
 `calorie.txe.app` is a separate, pre-existing service. Nothing here
 creates, modifies, or deletes it; Toolbox deploys in parallel on its own
@@ -21,6 +22,26 @@ domain.
 
 Either route works; both run the same script
 (`scripts/setup-infra.sh`).
+
+### One-time dashboard step: Email Sending domain onboarding
+
+Magic-link sign-in email needs the `txe.app` domain onboarded with
+Cloudflare Email Sending. This is a manual dashboard step — the setup
+script does not do it:
+
+1. Cloudflare dashboard → **Compute** > **Email Service** >
+   **Email Sending** → **Onboard Domain** → choose `txe.app`.
+2. Cloudflare adds the DNS records it needs (MX on the `cf-bounce`
+   subdomain, SPF, DKIM, and a DMARC record). Sending from
+   `auth@txe.app` works once they propagate.
+3. Note the plan limits: on Workers Free, Email Sending can only send
+   to verified destination addresses (enough to test sign-in to your
+   own inbox); sending to arbitrary user addresses requires Workers
+   Paid (3,000 emails/month included, then $0.35 per 1,000), which the
+   rest of the stack already assumes.
+
+Until this is done, sign-in links cannot be emailed to real users;
+everything else (Worker, D1, routes) works without it.
 
 ### Local
 
@@ -101,8 +122,11 @@ have drifted, or just to confirm everything is in place.
 - **Delete anything.** There is no delete/drop/teardown path in it.
 - **Create GitHub secrets or Cloudflare API tokens.** Those are one-time
   account setup (see the README's "Required GitHub secrets" table).
-- **Issue user API tokens.** Bearer <redacted> are issued out-of-band (see
-  `docs/tenancy-and-auth.md`).
+- **Onboard the Email Sending domain.** That is the one-time dashboard
+  step above; the script cannot do it.
+- **Issue user API tokens.** Users get tokens by signing in with a
+  magic link (see `docs/tenancy-and-auth.md`); the script is not
+  involved.
 
 ## Ongoing deploys
 

@@ -32,14 +32,14 @@ after release. The spec is public too — see [`docs/`](docs/).
 - [`docs/contracts.md`](docs/contracts.md) — the full MCP/REST contracts
   for core + calories, including invariants.
 - [`docs/tenancy-and-auth.md`](docs/tenancy-and-auth.md) — tenancy rules,
-  tool enablement, bearer tokens now, and where OAuth slots in later.
+  tool enablement, magic-link sign-in, and where OAuth slots in later.
 - [`docs/infrastructure.md`](docs/infrastructure.md) — the Cloudflare
   resources, how to bootstrap them, and how to re-run setup safely.
 
 ## Run locally (no dependencies, Node >= 22)
 
 ```sh
-npm test          # 28 tests: contracts, tenant isolation, registry/auth
+npm test          # 38 tests: contracts, tenant isolation, registry/auth, magic links
 npm run seed      # creates ./toolbox-dev.db, prints local dev tokens
 npm run dev       # http://localhost:8787 (PORT / TOOLBOX_DB overridable)
 ```
@@ -64,11 +64,21 @@ enabled, so tenant isolation is easy to try by hand.
 
 ## Auth
 
-Every request requires `Authorization: Bearer <token>`. Tokens are
-per-user; only SHA-256 hashes are stored (`core_api_tokens`). Phase A
-tokens are for local/dev, issued out-of-band. For remote MCP, an OAuth
-2.1 flow will mint tokens into the same table — the auth middleware
-already just resolves token → user, so nothing downstream changes. See
+Sign-in is by **magic link** — no passwords. `POST /auth/magic-link`
+with an email always returns the same generic `200` (no account
+enumeration), emails a single-use link that expires in 15 minutes, and
+opening it (`GET /auth/verify`) find-or-creates your user and shows a
+bearer token exactly once. Only SHA-256 hashes of both the link token
+and the API token are ever stored (`core_magic_links`,
+`core_api_tokens`).
+
+Every API/MCP request then requires `Authorization: Bearer <token>`.
+Tokens are per-user and revocable. Email is sent via the Cloudflare
+Email Sending binding (`env.EMAIL`); in local dev the link is logged
+to the console instead. An OAuth 2.1 wrapper (with the magic link as
+its login step) is future work, only for directory-listed MCP clients —
+the auth middleware already just resolves token → user, so nothing
+downstream changes. See
 [`docs/tenancy-and-auth.md`](docs/tenancy-and-auth.md).
 
 ## Env
