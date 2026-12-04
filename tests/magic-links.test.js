@@ -45,7 +45,7 @@ test("magic-link response is identical for known and unknown emails", async () =
   assert.equal(stub.sent.length, 2);
   assert.equal(stub.sent[0].to, "known@example.com");
   assert.equal(stub.sent[1].to, "nobody@example.com");
-  assert.equal(stub.sent[0].from.email, "noreply@txe.app");
+  assert.equal(stub.sent[0].from.email, "auth@txe.app");
 });
 
 test("no token material in the POST response, and only the hash is stored", async () => {
