@@ -2,21 +2,31 @@
 # terraform-import.sh — one-time import of the pre-existing production
 # resources into Terraform state.
 #
-# The D1 database `toolbox` and the KV namespace `toolbox-oauth` were
-# created before Terraform managed this project's infrastructure (by the
-# retired scripts/setup-infra.sh). Terraform must adopt them, never
-# recreate them: recreating the D1 database would orphan all production
-# data, and recreating the KV namespace would invalidate every live
-# OAuth grant.
+# The D1 database `toolbox` was created before Terraform managed this
+# project's infrastructure (by the retired scripts/setup-infra.sh).
+# Terraform must adopt it, never recreate it: recreating it would
+# orphan all production data. The KV namespace `toolbox-oauth` does not
+# exist yet (verified 2026-12-04 — the Dec 4 Setup run died before
+# creating it), so for KV this script imports only when a namespace IS
+# found; once it exists and holds OAuth grants, recreating it would
+# invalidate them all, which is why the import path stays.
 #
 # This script is idempotent and safe to run before every
 # `terraform apply` (the deploy workflow does exactly that):
 #   - a resource already in state is skipped;
 #   - a resource missing from state is looked up by name/title via
 #     wrangler and imported;
-#   - a resource that cannot be found at all is a hard failure with
-#     guidance, because applying without it would try to CREATE a
-#     duplicate and either fail or, worse, succeed.
+#   - the D1 database MUST exist (verified in production 2026-12-04,
+#     id f5643ead-b0e4-4af2-a78f-1f63daaae2fa): if it cannot be found
+#     that is a hard failure, because applying without it would try
+#     to CREATE a duplicate and orphan all production data;
+#   - the KV namespace legitimately may NOT exist yet (verified
+#     2026-12-04: the Dec 4 Setup run died before creating it), so a
+#     missing namespace is NOT an error: the import is skipped and the
+#     first `terraform apply` creates it. Once it exists (created by
+#     Terraform or by hand), this script imports it like the database
+#     if it is ever missing from state — recreating it after it holds
+#     live OAuth grants would invalidate them all.
 #
 # Prerequisites: terraform init has already run (state is readable),
 # and CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID are in the
@@ -70,9 +80,15 @@ else
   KV_JSON="$(npx --yes wrangler kv namespace list)" \
     || fail "wrangler kv namespace list failed; cannot resolve the toolbox-oauth namespace id."
   KV_ID="$(json_id "$KV_JSON" "toolbox-oauth" "title" "id" || true)"
-  [ -n "${KV_ID:-}" ] || fail "no KV namespace titled 'toolbox-oauth' found in this account. Terraform must adopt the existing namespace, not create a new one (a new namespace would invalidate every live OAuth grant). If it genuinely does not exist yet, create it once (npx wrangler kv namespace create toolbox-oauth) and re-run; otherwise check CLOUDFLARE_ACCOUNT_ID points at the account that owns it."
-  echo "terraform-import: importing KV namespace 'toolbox-oauth' ($KV_ID)..."
-  terraform import "cloudflare_workers_kv_namespace.oauth" "$ACCOUNT_ID/$KV_ID"
+  if [ -z "${KV_ID:-}" ]; then
+    # Expected on the very first run (verified 2026-12-04: the
+    # namespace was never created). Not an error — there is nothing
+    # to adopt, and the apply that follows this script creates it.
+    echo "terraform-import: no KV namespace titled 'toolbox-oauth' exists yet; skipping import. The terraform apply that follows will create it."
+  else
+    echo "terraform-import: importing KV namespace 'toolbox-oauth' ($KV_ID)..."
+    terraform import "cloudflare_workers_kv_namespace.oauth" "$ACCOUNT_ID/$KV_ID"
+  fi
 fi
 
 echo "terraform-import: done."

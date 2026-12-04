@@ -21,8 +21,8 @@ the deploy-time ID patching that preceded it.
 | Resource | What it is |
 | --- | --- |
 | Worker `toolbox` | One Cloudflare Worker (entry `src/worker.js`: the app in `src/app.js` wrapped with the OAuth provider in `src/oauth.js`) serving REST (`/api/v1/...`), MCP (`POST /mcp`), `GET /health`, magic-link auth (`POST /auth/magic-link`, `GET /auth/verify`), the account pages (`/connect`, `/tools`), and OAuth 2.1 (`/oauth/*`, `/.well-known/*`). Deployed by wrangler from the rendered `wrangler.toml` (see below). |
-| D1 database `toolbox` | One D1 database for the whole suite, bound to the Worker as `DB`. Terraform resource `cloudflare_d1_database.toolbox`. Tables are prefixed per module (`core_`, `cal_`, `task_`, `exp_`, `maint_`). Schema lives in `migrations/` and is applied with `wrangler d1 migrations apply toolbox --remote` — migrations are wrangler's job, not Terraform's. |
-| KV namespace `toolbox-oauth` | OAuth grant/token storage for `@cloudflare/workers-oauth-provider`, bound to the Worker as `OAUTH_KV`. Terraform resource `cloudflare_workers_kv_namespace.oauth`. |
+| D1 database `toolbox` | One D1 database for the whole suite, bound to the Worker as `DB`. Terraform resource `cloudflare_d1_database.toolbox`. Exists in production (id `f5643ead-b0e4-4af2-a78f-1f63daaae2fa`, created 2026-12-03; verified in the dashboard 2026-12-04) and is adopted by import. Tables are prefixed per module (`core_`, `cal_`, `task_`, `exp_`, `maint_`). Schema lives in `migrations/` and is applied with `wrangler d1 migrations apply toolbox --remote` — migrations are wrangler's job, not Terraform's. |
+| KV namespace `toolbox-oauth` | OAuth grant/token storage for `@cloudflare/workers-oauth-provider`, bound to the Worker as `OAUTH_KV`. Terraform resource `cloudflare_workers_kv_namespace.oauth`. Does **not** exist yet (verified 2026-12-04: the failed Dec 4 Setup run died before creating it) — the first `terraform apply` creates it. |
 | Terraform state bucket `terraform-state` (R2) | Shared, account-level — see "State" below. Not project infrastructure; created once by hand (bootstrap below). |
 | Custom domain route `toolbox.txe.app` | Declared in `wrangler.toml` as a `custom_domain` route; `wrangler deploy` creates/updates the Worker and the route (including its DNS) together. |
 | Worker secret `USDA_API_KEY` (optional) | Enables USDA FoodData Central in `search_food`. Without it, search falls back to the foods cache + Open Food Facts. Set with `wrangler secret put USDA_API_KEY` — never committed, never managed by Terraform. |
@@ -61,7 +61,7 @@ Mechanics:
   ```hcl
   # infra/backend.hcl — never commit this file
   endpoints = {
-    s3 = "https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com"
+    s3 = "https://361062ddedd5f7e00c273012223fbb91.r2.cloudflarestorage.com"
   }
   access_key = "<R2 access key id for the terraform-state bucket>"
   secret_key = "<R2 secret access key for the terraform-state bucket>"
@@ -69,19 +69,30 @@ Mechanics:
 
 ## Import-once: adopting the existing resources
 
-The D1 database and KV namespace predate Terraform (they were created
-by the retired setup script). They are **adopted, never recreated**:
-recreating the database would orphan all production data, and
-recreating the KV namespace would invalidate every live OAuth grant.
+The D1 database predates Terraform (created by the retired setup
+script). It is **adopted, never recreated**: recreating it would
+orphan all production data. The KV namespace is the opposite case —
+it does not exist yet, so there is nothing to adopt and the first
+apply simply creates it.
 
-`scripts/terraform-import.sh` performs the adoption and is idempotent:
-before every apply, the Deploy workflow runs it; it checks
-`terraform state show` for each resource, and only for a resource
-missing from state does it resolve the real id by name/title via
-wrangler (`wrangler d1 list --json`, `wrangler kv namespace list`) and
-run `terraform import`. Once both resources are in state it is a
-no-op. If a resource cannot be found at all it fails loudly rather
-than letting an apply try to create a duplicate.
+`scripts/terraform-import.sh` handles both, idempotently, before
+every apply in the Deploy workflow:
+
+- It checks `terraform state show` for each resource; anything already
+  in state is skipped.
+- **D1**: if missing from state, it resolves the id by name via
+  `wrangler d1 list --json` and imports it. The expected import target
+  is `f5643ead-b0e4-4af2-a78f-1f63daaae2fa` (verified in production
+  2026-12-04). If no database named `toolbox` can be found at all, the
+  script **fails loudly** — the database provably exists, so absence
+  means wrong account or broken credentials, and letting an apply
+  proceed would try to create a duplicate.
+- **KV**: if missing from state, it looks the namespace up by title
+  via `wrangler kv namespace list`. If one is found, it is imported
+  (the path that protects live OAuth grants if the namespace is ever
+  created outside Terraform). If none is found, the import is
+  **skipped with a clear message** — that is the expected initial
+  state, and the apply that follows creates the namespace.
 
 ## How `wrangler.toml` gets its ids
 

@@ -119,6 +119,30 @@ to it except for the two id lines).
 - `npm test` — **73/73 pass**, unchanged.
 - `package.json` re-parsed after the script removal — valid JSON.
 
+## Addendum (2026-12-04): verified production facts folded in
+
+From a read-only check of Tyler's Cloudflare dashboard (account
+`361062ddedd5f7e00c273012223fbb91`):
+
+- The `toolbox` D1 database exists; its real id is
+  `f5643ead-b0e4-4af2-a78f-1f63daaae2fa` (created 2026-12-03). It is
+  now recorded in `docs/infrastructure.md` and `infra/main.tf` as the
+  expected import target. The import script's wrangler-based
+  resolution is unchanged and should find exactly this id.
+- The `toolbox-oauth` KV namespace does **not** exist — the Dec 4
+  Setup run died before creating it. `scripts/terraform-import.sh`
+  now **skips** the KV import with a clear message when the namespace
+  is absent (the first apply creates it), while D1 absence still
+  fails loudly. Docs updated to match.
+- Tyler already runs OpenTofu for his homelab (since Oct 2026) with
+  state in an R2 bucket named `homelab-tofu-state`. A tool/bucket
+  decision (OpenTofu vs Terraform, reuse vs new bucket) is being put
+  to Tyler; nothing has been renamed. The HCL written here is
+  tool-agnostic where the language allows — the S3 backend block in
+  particular is identical for Terraform and OpenTofu — so a switch
+  would touch CI wiring (setup-terraform) and naming, not the
+  resource or backend configuration.
+
 ## Bootstrap checklist (verbatim, also in docs/infrastructure.md)
 
 > ## One-time bootstrap (Tyler, before the first Terraform deploy)
