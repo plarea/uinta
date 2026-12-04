@@ -14,7 +14,7 @@ import {
 } from "./observability.js";
 import { listInvites } from "./invites.js";
 import { listFlagsWithTargets, listGroupsWithMembers } from "./flags.js";
-import { htmlPage, pageShell } from "./page-style.js";
+import { htmlPage, pageShell, scriptTag } from "./page-style.js";
 
 function notFoundPage() {
   return htmlPage(404, pageShell({
@@ -122,7 +122,7 @@ ${t.target_type === "percent" ? "" : `<button type="button" data-target-flip dat
 <span class="tag${f.default_enabled ? " on" : ""}">default ${f.default_enabled ? "on" : "off"}</span></h3>
 ${f.description ? `<p>${escapeHtml(f.description)}</p>` : ""}
 ${targetRows}
-<div class="row" style="margin: 12px 0;">
+<div class="row v12">
 <label class="switch">
 <input type="checkbox" data-flag-default="${f.id}"${f.default_enabled ? " checked" : ""}>
 <span class="track"></span>
@@ -213,100 +213,7 @@ and no pending invites.</p>
 <div id="invite-results"></div>
 <p id="invite-status" role="alert" class="error-text"></p>
 ${inviteRows}
-<script>
-"use strict";
-const inviteStatusEl = document.getElementById("invite-status");
-const inviteResultsEl = document.getElementById("invite-results");
-const OUTCOME_LABELS = {
-  sent: "sent",
-  resent: "resent",
-  already_registered: "already registered",
-  invalid_email: "invalid email",
-};
-function showInviteResults(results) {
-  inviteResultsEl.textContent = "";
-  const head = document.createElement("p");
-  head.innerHTML = "<strong>Results</strong>";
-  inviteResultsEl.appendChild(head);
-  const list = document.createElement("ul");
-  for (const r of results) {
-    const li = document.createElement("li");
-    li.textContent = String(r.email) + " — " + (OUTCOME_LABELS[r.outcome] || r.outcome);
-    list.appendChild(li);
-  }
-  inviteResultsEl.appendChild(list);
-}
-// Batch outcomes are shown after the post-send reload (below), so the
-// invites table is fresh underneath them.
-try {
-  const saved = sessionStorage.getItem("inviteResults");
-  if (saved) {
-    sessionStorage.removeItem("inviteResults");
-    showInviteResults(JSON.parse(saved));
-  }
-} catch (e) { /* outcomes are informational only */ }
-async function inviteApi(method, path, body) {
-  const res = await fetch(path, {
-    method,
-    headers: { "content-type": "application/json", "x-toolbox-page": "1" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  let data = null;
-  try { data = await res.json(); } catch (e) { /* non-JSON response */ }
-  if (!res.ok) {
-    throw new Error((data && data.error && data.error.message) || ("request failed (" + res.status + ")"));
-  }
-  return data;
-}
-const sendBtn = document.getElementById("invite-send");
-sendBtn.addEventListener("click", async () => {
-  const raw = document.getElementById("invite-emails").value;
-  const emails = raw.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
-  const note = document.getElementById("invite-note").value.trim();
-  if (emails.length === 0) {
-    inviteStatusEl.textContent = "Enter at least one email address.";
-    return;
-  }
-  sendBtn.disabled = true;
-  inviteStatusEl.textContent = "";
-  try {
-    const data = await inviteApi("POST", "/api/v1/admin/invites",
-      note ? { emails, note } : { emails });
-    try { sessionStorage.setItem("inviteResults", JSON.stringify(data.results)); } catch (e) {}
-    location.reload();
-  } catch (e) {
-    inviteStatusEl.textContent = "Could not send invites: " + e.message;
-    sendBtn.disabled = false;
-  }
-});
-for (const btn of document.querySelectorAll("[data-invite-resend]")) {
-  btn.addEventListener("click", async () => {
-    btn.disabled = true;
-    inviteStatusEl.textContent = "";
-    try {
-      await inviteApi("POST", "/api/v1/admin/invites/" + encodeURIComponent(btn.dataset.inviteResend) + "/resend");
-      location.reload();
-    } catch (e) {
-      inviteStatusEl.textContent = "Could not resend that invite: " + e.message;
-      btn.disabled = false;
-    }
-  });
-}
-for (const btn of document.querySelectorAll("[data-invite-revoke]")) {
-  btn.addEventListener("click", async () => {
-    if (!confirm("Revoke this invite? The link will stop working.")) return;
-    btn.disabled = true;
-    inviteStatusEl.textContent = "";
-    try {
-      await inviteApi("DELETE", "/api/v1/admin/invites/" + encodeURIComponent(btn.dataset.inviteRevoke));
-      location.reload();
-    } catch (e) {
-      inviteStatusEl.textContent = "Could not revoke that invite: " + e.message;
-      btn.disabled = false;
-    }
-  });
-}
-</script>
+${scriptTag("admin-invites.js")}
 
 <h2>Feature flags</h2>
 <p>Flags resolve per user: a user target beats group targets, which
@@ -336,139 +243,21 @@ ${flagBlocks}
 </form>
 ${groupBlocks}
 <p id="flag-status" role="alert" class="error-text"></p>
-<script>
-"use strict";
-const flagStatusEl = document.getElementById("flag-status");
-async function flagApi(method, path, body) {
-  const res = await fetch(path, {
-    method,
-    headers: { "content-type": "application/json", "x-toolbox-page": "1" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  let data = null;
-  try { data = await res.json(); } catch (e) { /* non-JSON response */ }
-  if (!res.ok) {
-    throw new Error((data && data.error && data.error.message) || ("request failed (" + res.status + ")"));
-  }
-  return data;
-}
-async function flagAction(fn) {
-  flagStatusEl.textContent = "";
-  try {
-    await fn();
-    location.reload();
-  } catch (e) {
-    flagStatusEl.textContent = "Could not save that change: " + e.message;
-  }
-}
-document.getElementById("flag-create").addEventListener("submit", (ev) => {
-  ev.preventDefault();
-  const key = document.getElementById("flag-key").value.trim();
-  const description = document.getElementById("flag-description").value.trim();
-  const def = document.getElementById("flag-default").checked;
-  if (!key) { flagStatusEl.textContent = "Enter a flag key."; return; }
-  flagAction(() => flagApi("POST", "/api/v1/admin/flags",
-    { key, description: description || undefined, default_enabled: def }));
-});
-document.getElementById("group-create").addEventListener("submit", (ev) => {
-  ev.preventDefault();
-  const name = document.getElementById("group-name").value.trim();
-  const description = document.getElementById("group-description").value.trim();
-  if (!name) { flagStatusEl.textContent = "Enter a group name."; return; }
-  flagAction(() => flagApi("POST", "/api/v1/admin/groups",
-    { name, description: description || undefined }));
-});
-for (const box of document.querySelectorAll("[data-flag-default]")) {
-  box.addEventListener("change", () => {
-    box.disabled = true;
-    flagAction(() => flagApi("PATCH", "/api/v1/admin/flags/" + box.dataset.flagDefault,
-      { default_enabled: box.checked }));
-  });
-}
-for (const btn of document.querySelectorAll("[data-flag-delete]")) {
-  btn.addEventListener("click", () => {
-    if (!confirm("Delete this flag and all its targets?")) return;
-    flagAction(() => flagApi("DELETE", "/api/v1/admin/flags/" + btn.dataset.flagDelete));
-  });
-}
-for (const btn of document.querySelectorAll("[data-target-remove]")) {
-  btn.addEventListener("click", () => {
-    flagAction(() => flagApi("DELETE",
-      "/api/v1/admin/flags/" + btn.dataset.flagId + "/targets/" + btn.dataset.targetId));
-  });
-}
-for (const btn of document.querySelectorAll("[data-target-flip]")) {
-  btn.addEventListener("click", () => {
-    const enabled = btn.dataset.enabled !== "1";
-    const body = btn.dataset.targetType === "user"
-      ? { target_type: "user", user_id: Number(btn.dataset.userId), enabled }
-      : { target_type: "group", group_id: Number(btn.dataset.groupId), enabled };
-    flagAction(() => flagApi("POST", "/api/v1/admin/flags/" + btn.dataset.flagId + "/targets", body));
-  });
-}
-for (const form of document.querySelectorAll("[data-target-form]")) {
-  form.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    const email = form.querySelector("[data-target-email]").value.trim();
-    const enabled = form.querySelector("[data-target-user-enabled]").checked;
-    if (!email) { flagStatusEl.textContent = "Enter a user email."; return; }
-    flagAction(() => flagApi("POST", "/api/v1/admin/flags/" + form.dataset.flagId + "/targets",
-      { target_type: "user", email, enabled }));
-  });
-}
-for (const form of document.querySelectorAll("[data-target-group-form]")) {
-  form.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    const groupId = Number(form.querySelector("[data-target-group]").value);
-    const enabled = form.querySelector("[data-target-group-enabled]").checked;
-    flagAction(() => flagApi("POST", "/api/v1/admin/flags/" + form.dataset.flagId + "/targets",
-      { target_type: "group", group_id: groupId, enabled }));
-  });
-}
-for (const form of document.querySelectorAll("[data-target-percent-form]")) {
-  form.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    const percent = Number(form.querySelector("[data-target-percent]").value);
-    flagAction(() => flagApi("POST", "/api/v1/admin/flags/" + form.dataset.flagId + "/targets",
-      { target_type: "percent", percent }));
-  });
-}
-for (const form of document.querySelectorAll("[data-member-form]")) {
-  form.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    const email = form.querySelector("[data-member-email]").value.trim();
-    if (!email) { flagStatusEl.textContent = "Enter a member email."; return; }
-    flagAction(() => flagApi("POST", "/api/v1/admin/groups/" + form.dataset.groupId + "/members",
-      { email }));
-  });
-}
-for (const btn of document.querySelectorAll("[data-member-remove]")) {
-  btn.addEventListener("click", () => {
-    flagAction(() => flagApi("DELETE",
-      "/api/v1/admin/groups/" + btn.dataset.groupId + "/members/" + btn.dataset.userId));
-  });
-}
-for (const btn of document.querySelectorAll("[data-group-delete]")) {
-  btn.addEventListener("click", () => {
-    if (!confirm("Delete this group? Its flag targets are removed too.")) return;
-    flagAction(() => flagApi("DELETE", "/api/v1/admin/groups/" + btn.dataset.groupDelete));
-  });
-}
-</script>
+${scriptTag("admin-flags.js")}
 
 <h2>Settings</h2>
 <p>Kill switches take effect immediately. While the service is paused,
 all API and MCP requests except these admin endpoints and /health are
 refused. While signups are off, magic links still sign existing users
 in but no longer create accounts.</p>
-<div class="row" style="margin: 16px 0;">
+<div class="row v16">
 <label class="switch">
 <input type="checkbox" id="signups_enabled"${settings.signups_enabled ? " checked" : ""}>
 <span class="track"></span>
 </label>
 <span><strong>Signups enabled</strong></span>
 </div>
-<div class="row" style="margin: 16px 0;">
+<div class="row v16">
 <label class="switch">
 <input type="checkbox" id="service_paused"${settings.service_paused ? " checked" : ""}>
 <span class="track"></span>
@@ -479,37 +268,6 @@ in but no longer create accounts.</p>
 requests per day (admins exempt). Change it via
 <code>PATCH /api/v1/admin/settings</code>.</p>
 <p id="status" role="alert" class="error-text"></p>
-<script>
-"use strict";
-const statusEl = document.getElementById("status");
-async function save(key, value) {
-  const res = await fetch("/api/v1/admin/settings", {
-    method: "PATCH",
-    headers: { "content-type": "application/json", "x-toolbox-page": "1" },
-    body: JSON.stringify({ [key]: value }),
-  });
-  let data = null;
-  try { data = await res.json(); } catch (e) { /* non-JSON response */ }
-  if (!res.ok) {
-    throw new Error((data && data.error && data.error.message) || ("request failed (" + res.status + ")"));
-  }
-  return data.settings;
-}
-for (const id of ["signups_enabled", "service_paused"]) {
-  const box = document.getElementById(id);
-  box.addEventListener("change", async () => {
-    box.disabled = true;
-    try {
-      const s = await save(id, box.checked);
-      box.checked = s[id];
-      statusEl.textContent = "";
-    } catch (e) {
-      box.checked = !box.checked;
-      statusEl.textContent = "Could not save that change: " + e.message;
-    }
-    box.disabled = false;
-  });
-}
-</script>`,
+${scriptTag("admin-settings.js")}`,
   }));
 }
