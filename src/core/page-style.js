@@ -86,6 +86,11 @@ input[type="text"], input[type="email"], select {
   color: var(--fg); background: var(--bg);
   border: 1px solid var(--border); border-radius: 3px; max-width: 100%;
 }
+textarea {
+  padding: 8px; font: inherit; font-size: 14px; width: 100%;
+  color: var(--fg); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 3px;
+}
 button, .button {
   height: 32px; padding: 4px 12px; font: inherit; font-size: 14px;
   color: var(--fg); background: var(--bg);
