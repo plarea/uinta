@@ -9,7 +9,7 @@ import { createApp, registry } from "../src/index.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 
-export async function setup({ foodProviders = [] } = {}) {
+export async function setup({ foodProviders = [], env = {} } = {}) {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
 
@@ -25,7 +25,7 @@ export async function setup({ foodProviders = [] } = {}) {
     b: await issueToken(db, b.id, "test"),
     c: await issueToken(db, c.id, "test"),
   };
-  const app = createApp({ db, foodProviders, env: {} });
+  const app = createApp({ db, foodProviders, env });
   return { db, app, users: { a, b, c }, tokens, client: makeClient(app) };
 }
 
