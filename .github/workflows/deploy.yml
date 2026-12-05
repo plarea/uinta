@@ -57,6 +57,12 @@ name: Deploy
 # One-time bootstrap for the state bucket + R2 token: see
 # docs/infrastructure.md. Until those secrets exist, the infra job
 # cannot init and this pipeline cannot deploy.
+#
+# Supply-chain hygiene (M6, #49): every third-party action is pinned
+# to a full commit SHA (Dependabot's github-actions updates keep the
+# pins current), npm ci runs with --ignore-scripts, and secrets are
+# scoped to the individual steps that need them — no job-level env
+# carries credentials, so steps like npm ci run with none.
 
 on:
   workflow_dispatch:
@@ -76,14 +82,14 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
 
       - name: Run tests before deploying
         run: npm test
@@ -96,11 +102,11 @@ jobs:
     outputs:
       infra: ${{ steps.decide.outputs.infra }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - uses: dorny/paths-filter@v4
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         if: github.event_name == 'push'
         with:
@@ -132,27 +138,25 @@ jobs:
     defaults:
       run:
         working-directory: infra
-    env:
-      # Provider auth: the Cloudflare provider reads the token from the
-      # environment; the account goes in as TF_VAR_account_id.
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      # State backend auth: the S3 backend reads the standard AWS env
-      # names; the values are the bucket-scoped R2 key pair.
-      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+    # Secrets are scoped to the individual steps that need them (M6,
+    # #49), never set at job level: a step that does not talk to
+    # Cloudflare or the state backend (checkout, tool setup, the plan
+    # guard) runs with no credentials in its environment at all.
+    # Provider auth: the Cloudflare provider reads CLOUDFLARE_API_TOKEN
+    # from the environment; the account goes in as TF_VAR_account_id.
+    # State backend auth: the S3 backend reads the standard AWS env
+    # names; the values are the bucket-scoped R2 key pair.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Node is needed only so the import script can drive wrangler via
       # npx; this job never installs the project's npm dependencies
       # (and its working directory is infra/, which has no package.json).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: "1.10.5"
           terraform_wrapper: false
@@ -162,6 +166,8 @@ jobs:
       # so generate the endpoint-only backend config from the account
       # id secret here. Keys come from the AWS_* env vars above.
       - name: Generate backend config
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           cat > backend.hcl <<EOF
           endpoints = {
@@ -170,11 +176,22 @@ jobs:
           EOF
 
       - name: Terraform init
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
         run: terraform init -input=false -backend-config=backend.hcl
 
       # Adopt the pre-existing production resources on first run;
-      # a no-op once they are in state.
+      # a no-op once they are in state. The script drives both wrangler
+      # (Cloudflare credentials) and terraform import (provider +
+      # backend credentials), so this step gets the full set.
       - name: Import existing resources (idempotent)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
         run: ../scripts/terraform-import.sh
 
       # Plan first, apply the saved plan (H4a, #42). Until now this
@@ -185,6 +202,11 @@ jobs:
       # checked, never a fresh one.
       - name: Terraform plan
         id: plan
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
         run: |
           set +e
           terraform plan -input=false -detailed-exitcode -out=tfplan
@@ -224,13 +246,23 @@ jobs:
           '
 
       - name: Terraform apply
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
         run: terraform apply -input=false tfplan
 
       # Surface the resource ids as job outputs for the deploy jobs.
       # (A skipped infra job produces no outputs; the deploy jobs then
       # read the ids from state themselves — see their init steps.)
+      # `terraform output` reads state through the backend, so this
+      # step needs the R2 key pair and nothing else.
       - name: Export resource ids
         id: outputs
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
         run: |
           echo "d1_database_id=$(terraform output -raw d1_database_id)" >> "$GITHUB_OUTPUT"
           echo "kv_namespace_id=$(terraform output -raw kv_namespace_id)" >> "$GITHUB_OUTPUT"
@@ -257,23 +289,21 @@ jobs:
       (needs.infra.result == 'success' || needs.infra.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+    # No job-level secrets (M6, #49): npm ci and the render steps run
+    # with no credentials in their environment. The only step that
+    # needs credentials is Resolve resource ids (R2 state read); the
+    # wrangler steps receive the Cloudflare token as action inputs.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: "1.10.5"
           terraform_wrapper: false
@@ -286,6 +316,11 @@ jobs:
         env:
           FROM_INFRA_STAGING_D1: ${{ needs.infra.outputs.staging_d1_database_id }}
           FROM_INFRA_STAGING_KV: ${{ needs.infra.outputs.staging_kv_namespace_id }}
+          # Only used on the fallback path (init + output against the
+          # state backend); CLOUDFLARE_ACCOUNT_ID builds the endpoint.
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
         working-directory: infra
         run: |
           if [ -n "$FROM_INFRA_STAGING_D1" ] && [ -n "$FROM_INFRA_STAGING_KV" ]; then
@@ -320,7 +355,7 @@ jobs:
       # Worker code goes live, so the code never runs against an
       # older schema.
       - name: Apply D1 migrations (staging)
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -329,14 +364,14 @@ jobs:
       # Assert staging's signup setting (open — the smoke suite
       # creates its own account; see scripts/staging-settings.sql).
       - name: Assert staging settings
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: d1 execute toolbox-staging --remote --file scripts/staging-settings.sql
 
       - name: Deploy staging Worker
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -376,22 +411,23 @@ jobs:
       needs.deploy-staging.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      SMOKE_BASE_URL: https://staging.toolbox.txe.app
-      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
-      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
       # The promotion gate: fixed assertions against the staging
       # deployment of this exact commit (scripts/smoke.mjs — no
       # dependencies, plain node). A failure here fails the run and
-      # production is never deployed.
+      # production is never deployed. The Access credentials live on
+      # this step only (M6, #49).
       - name: Run smoke suite against staging
+        env:
+          SMOKE_BASE_URL: https://staging.toolbox.txe.app
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: node scripts/smoke.mjs
 
   deploy-production:
@@ -409,23 +445,21 @@ jobs:
       needs.smoke.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
+    # No job-level secrets (M6, #49): npm ci and the render steps run
+    # with no credentials in their environment. The only step that
+    # needs credentials is Resolve resource ids (R2 state read); the
+    # wrangler steps receive the Cloudflare token as action inputs.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: "1.10.5"
           terraform_wrapper: false
@@ -438,6 +472,11 @@ jobs:
         env:
           FROM_INFRA_D1: ${{ needs.infra.outputs.d1_database_id }}
           FROM_INFRA_KV: ${{ needs.infra.outputs.kv_namespace_id }}
+          # Only used on the fallback path (init + output against the
+          # state backend); CLOUDFLARE_ACCOUNT_ID builds the endpoint.
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_R2_SECRET_ACCESS_KEY }}
         working-directory: infra
         run: |
           if [ -n "$FROM_INFRA_D1" ] && [ -n "$FROM_INFRA_KV" ]; then
@@ -474,14 +513,14 @@ jobs:
       # Apply D1 migrations BEFORE the new Worker code goes live, so the
       # code never runs against an older schema.
       - name: Apply D1 migrations
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: d1 migrations apply toolbox --remote
 
       - name: Deploy Worker
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

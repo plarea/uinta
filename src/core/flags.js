@@ -15,7 +15,7 @@
 //   4. the flag's default_enabled
 // Unknown flag keys evaluate to false.
 
-import { all, first, run } from "./db.js";
+import { all, batch, first, run } from "./db.js";
 import { badRequest, HttpError, jsonResponse, notFound } from "./errors.js";
 
 // ---------- evaluation ----------
@@ -398,8 +398,11 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
   if (flagIdMatch && request.method === "DELETE") {
     const flag = await flagById(db, decodeURIComponent(flagIdMatch[1]));
     if (!flag) throw notFound("flag_not_found", "flag not found");
-    await run(db, "DELETE FROM core_flag_targets WHERE flag_id = ?", flag.id);
-    await run(db, "DELETE FROM core_flags WHERE id = ?", flag.id);
+    // The flag and its targets are deleted together, atomically (A6, #59).
+    await batch(db, [
+      db.prepare("DELETE FROM core_flag_targets WHERE flag_id = ?").bind(flag.id),
+      db.prepare("DELETE FROM core_flags WHERE id = ?").bind(flag.id),
+    ]);
     return jsonResponse(200, { ok: true });
   }
 
@@ -469,10 +472,13 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
     const group = await groupById(db, decodeURIComponent(groupIdMatch[1]));
     if (!group) throw notFound("group_not_found", "group not found");
     // Deleting a group removes its memberships and every flag target
-    // that points at it (spec); the flags themselves survive.
-    await run(db, "DELETE FROM core_flag_targets WHERE target_type = 'group' AND group_id = ?", group.id);
-    await run(db, "DELETE FROM core_group_members WHERE group_id = ?", group.id);
-    await run(db, "DELETE FROM core_groups WHERE id = ?", group.id);
+    // that points at it (spec); the flags themselves survive. All
+    // three deletes commit together or not at all (A6, #59).
+    await batch(db, [
+      db.prepare("DELETE FROM core_flag_targets WHERE target_type = 'group' AND group_id = ?").bind(group.id),
+      db.prepare("DELETE FROM core_group_members WHERE group_id = ?").bind(group.id),
+      db.prepare("DELETE FROM core_groups WHERE id = ?").bind(group.id),
+    ]);
     return jsonResponse(200, { ok: true });
   }
 

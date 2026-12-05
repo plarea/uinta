@@ -6,6 +6,7 @@
 import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import { createUser, issueToken } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
+import { setSetting } from "../src/core/observability.js";
 import { createApp, registry } from "../src/index.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
@@ -13,6 +14,11 @@ const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 export async function setup({ foodProviders = [], env = {}, withSessions = false } = {}) {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
+
+  // Fresh databases fail closed since #47 (signups_enabled defaults to
+  // false). The shared fixture exercises sign-up flows, so it opts in
+  // explicitly; tests of the closed default build their own database.
+  await setSetting(db, "signups_enabled", "true");
 
   const a = await createUser(db, { id: 1, name: "Tyler" });
   const b = await createUser(db, { name: "User B" });

@@ -25,6 +25,7 @@ import { createHash } from "node:crypto";
 import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import { createUser, issueToken } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
+import { setSetting } from "../src/core/observability.js";
 import { createMemoryKv } from "../src/local/kv-stub.js";
 import { registry } from "../src/index.js";
 
@@ -41,6 +42,9 @@ const REDIRECT_URI = "https://client.example.com/callback";
 async function harness(envExtra = {}) {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
+  // #47: fresh databases fail closed; the round-trip test signs up a
+  // brand-new user, so the harness enables signups explicitly.
+  await setSetting(db, "signups_enabled", "true");
   const sent = [];
   const env = {
     DB: db,

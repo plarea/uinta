@@ -13,7 +13,7 @@
 // the shared idempotency convention on creates, REST/MCP parity over one
 // set of operations.
 
-import { all, first, run } from "../../core/db.js";
+import { all, batch, first, run } from "../../core/db.js";
 import { badRequest, notFound, HttpError } from "../../core/errors.js";
 import { sha256Hex } from "../../core/auth.js";
 import { addDays, addMonths, addYears, denverDate, isValidDateStr } from "../../core/time.js";
@@ -179,14 +179,20 @@ async function idemLookup(db, userId, operation, key, payload) {
   return { hash, replay: { status: 200, body } };
 }
 
-async function idemStore(db, userId, operation, key, hash, status, body) {
-  if (!key) return;
-  await run(
-    db,
+// The idempotency record as a prepared statement (A6, #59), so the
+// caller can commit it in the same atomic batch as the write it
+// belongs to. Null when no key was supplied.
+function idemStatement(db, userId, operation, key, hash, status, body) {
+  if (!key) return null;
+  return db.prepare(
     `INSERT INTO maint_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    userId, operation, key, hash, status, JSON.stringify(body), new Date().toISOString(),
-  );
+  ).bind(userId, operation, key, hash, status, JSON.stringify(body), new Date().toISOString());
+}
+
+// Commit a module write and its idempotency record atomically (A6).
+async function commitWrite(db, statements) {
+  await batch(db, statements.filter(Boolean));
 }
 
 // ---------- assets ----------
@@ -204,14 +210,14 @@ async function createAsset(ctx, args = {}) {
 
   const now = new Date().toISOString();
   const asset = { id: crypto.randomUUID(), name, type, details, created_at: now, updated_at: now, deleted_at: null };
-  await run(
-    db,
-    `INSERT INTO maint_assets (id, user_id, name, type, details, created_at, updated_at, deleted_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
-    asset.id, user.id, asset.name, asset.type, asset.details, asset.created_at, asset.updated_at,
-  );
   const body = { asset, idempotent_replay: false };
-  await idemStore(db, user.id, "create_asset", args.idempotency_key, idem?.hash, 201, body);
+  await commitWrite(db, [
+    db.prepare(
+      `INSERT INTO maint_assets (id, user_id, name, type, details, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+    ).bind(asset.id, user.id, asset.name, asset.type, asset.details, asset.created_at, asset.updated_at),
+    idemStatement(db, user.id, "create_asset", args.idempotency_key, idem?.hash, 201, body),
+  ]);
   return { status: 201, body };
 }
 
@@ -253,15 +259,18 @@ async function deleteAsset(ctx, args = {}) {
   const { db, user } = ctx;
   const row = await getAssetRow(db, user.id, args.id);
   const now = new Date().toISOString();
-  await run(db, "UPDATE maint_assets SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-    now, now, row.id, user.id);
-  // The asset's children are soft-deleted with it.
-  await run(db, "UPDATE maint_tasks SET deleted_at = ?, updated_at = ? WHERE asset_id = ? AND user_id = ? AND deleted_at IS NULL",
-    now, now, row.id, user.id);
-  await run(db, "UPDATE maint_records SET deleted_at = ?, updated_at = ? WHERE asset_id = ? AND user_id = ? AND deleted_at IS NULL",
-    now, now, row.id, user.id);
-  await run(db, "UPDATE maint_mileage_readings SET deleted_at = ? WHERE asset_id = ? AND user_id = ? AND deleted_at IS NULL",
-    now, row.id, user.id);
+  // The asset and its children are soft-deleted together, atomically
+  // (A6, #59).
+  await batch(db, [
+    db.prepare("UPDATE maint_assets SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?")
+      .bind(now, now, row.id, user.id),
+    db.prepare("UPDATE maint_tasks SET deleted_at = ?, updated_at = ? WHERE asset_id = ? AND user_id = ? AND deleted_at IS NULL")
+      .bind(now, now, row.id, user.id),
+    db.prepare("UPDATE maint_records SET deleted_at = ?, updated_at = ? WHERE asset_id = ? AND user_id = ? AND deleted_at IS NULL")
+      .bind(now, now, row.id, user.id),
+    db.prepare("UPDATE maint_mileage_readings SET deleted_at = ? WHERE asset_id = ? AND user_id = ? AND deleted_at IS NULL")
+      .bind(now, row.id, user.id),
+  ]);
   return { status: 200, body: { deleted: assetFromRow({ ...row, deleted_at: now, updated_at: now }) } };
 }
 
@@ -302,16 +311,16 @@ async function createMaintTask(ctx, args = {}) {
     updated_at: now,
     deleted_at: null,
   };
-  await run(
-    db,
-    `INSERT INTO maint_tasks (id, user_id, asset_id, title, interval_value, interval_unit,
-       last_completed_date, next_due, created_at, updated_at, deleted_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-    task.id, user.id, task.asset_id, task.title, task.interval_value, task.interval_unit,
-    task.last_completed_date, task.next_due, task.created_at, task.updated_at,
-  );
   const body = { task, idempotent_replay: false };
-  await idemStore(db, user.id, "create_maintenance_task", args.idempotency_key, idem?.hash, 201, body);
+  await commitWrite(db, [
+    db.prepare(
+      `INSERT INTO maint_tasks (id, user_id, asset_id, title, interval_value, interval_unit,
+         last_completed_date, next_due, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+    ).bind(task.id, user.id, task.asset_id, task.title, task.interval_value, task.interval_unit,
+      task.last_completed_date, task.next_due, task.created_at, task.updated_at),
+    idemStatement(db, user.id, "create_maintenance_task", args.idempotency_key, idem?.hash, 201, body),
+  ]);
   return { status: 201, body };
 }
 
@@ -407,30 +416,31 @@ async function createRecord(ctx, args = {}) {
     updated_at: now,
     deleted_at: null,
   };
-  await run(
-    db,
-    `INSERT INTO maint_records (id, user_id, asset_id, task_id, title, performed_at, cost_cents,
-       notes, created_at, updated_at, deleted_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-    record.id, user.id, record.asset_id, record.task_id, record.title, record.performed_at,
-    record.cost_cents, record.notes, record.created_at, record.updated_at,
-  );
+  const statements = [
+    db.prepare(
+      `INSERT INTO maint_records (id, user_id, asset_id, task_id, title, performed_at, cost_cents,
+         notes, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+    ).bind(record.id, user.id, record.asset_id, record.task_id, record.title, record.performed_at,
+      record.cost_cents, record.notes, record.created_at, record.updated_at),
+  ];
 
-  // Completing a task advances its schedule from the performed date.
+  // Completing a task advances its schedule from the performed date;
+  // the record, the schedule advance, and the idempotency record
+  // commit together or not at all (A6, #59).
   let updatedTask = null;
   if (task) {
     const nextDue = addInterval(performedAt, task.interval_value, task.interval_unit);
-    await run(
-      db,
+    statements.push(db.prepare(
       `UPDATE maint_tasks SET last_completed_date = ?, next_due = ?, updated_at = ?
        WHERE id = ? AND user_id = ?`,
-      performedAt, nextDue, now, task.id, user.id,
-    );
+    ).bind(performedAt, nextDue, now, task.id, user.id));
     updatedTask = maintTaskFromRow({ ...task, last_completed_date: performedAt, next_due: nextDue, updated_at: now });
   }
 
   const body = { record, task: updatedTask, idempotent_replay: false };
-  await idemStore(db, user.id, "create_record", args.idempotency_key, idem?.hash, 201, body);
+  statements.push(idemStatement(db, user.id, "create_record", args.idempotency_key, idem?.hash, 201, body));
+  await commitWrite(db, statements);
   return { status: 201, body };
 }
 
@@ -498,14 +508,14 @@ async function recordMileage(ctx, args = {}) {
     created_at: now,
     deleted_at: null,
   };
-  await run(
-    db,
-    `INSERT INTO maint_mileage_readings (id, user_id, asset_id, reading, recorded_on, created_at, deleted_at)
-     VALUES (?, ?, ?, ?, ?, ?, NULL)`,
-    reading.id, user.id, reading.asset_id, reading.reading, reading.recorded_on, reading.created_at,
-  );
   const body = { reading, idempotent_replay: false };
-  await idemStore(db, user.id, "record_mileage", args.idempotency_key, idem?.hash, 201, body);
+  await commitWrite(db, [
+    db.prepare(
+      `INSERT INTO maint_mileage_readings (id, user_id, asset_id, reading, recorded_on, created_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+    ).bind(reading.id, user.id, reading.asset_id, reading.reading, reading.recorded_on, reading.created_at),
+    idemStatement(db, user.id, "record_mileage", args.idempotency_key, idem?.hash, 201, body),
+  ]);
   return { status: 201, body };
 }
 

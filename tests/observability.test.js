@@ -24,7 +24,7 @@ import { createUser, issueToken } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { all, first, run } from "../src/core/db.js";
 import { addDays, denverDate, denverDayRangeUtc } from "../src/core/time.js";
-import { runDailyMaintenance } from "../src/core/observability.js";
+import { getSettings, parseSettings, runDailyMaintenance, setSetting } from "../src/core/observability.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 
@@ -144,9 +144,63 @@ test("admin endpoints: admin reads all five; non-admin 404; anonymous 401", asyn
   assert.equal(badPatch.status, 400);
 });
 
+test("signups fail closed on a fresh database (#47)", async () => {
+  // No setup() opt-in: migrations only, exactly what a new deployment
+  // gets. The setting must read false and a brand-new account must be
+  // refused at verify with signups_disabled.
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, MIGRATIONS);
+  assert.equal(parseSettings(await getSettings(db)).signups_enabled, false);
+
+  const sent = [];
+  const env = { EMAIL: { async send(msg) { sent.push(msg); } } };
+  const app = createApp({ db, env, foodProviders: [] });
+  const raw = async (method, path, body) => app.handle(new Request(`http://test${path}`, {
+    method,
+    headers: body !== undefined ? { "content-type": "application/json", accept: "application/json" } : { accept: "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }));
+
+  await raw("POST", "/auth/magic-link", { email: "newcomer@example.com" });
+  const token = /token=(ml_[0-9a-f]+)/.exec(sent[0].text)[1];
+  const verify = await raw("GET", "/auth/verify?token=" + token);
+  assert.equal(verify.status, 403);
+  assert.equal(JSON.parse(await verify.text()).error.code, "signups_disabled");
+});
+
+test("migration 0013 flips only the untouched 0007 seed row (#47)", async () => {
+  const { readdir, readFile } = await import("node:fs/promises");
+  const dir = new URL("../migrations", import.meta.url).pathname;
+  const files = (await readdir(dir)).filter((f) => f.endsWith(".sql")).sort();
+  const preFix = files.filter((f) => f !== "0013_signups_default_closed.sql");
+  const fix = await readFile(`${dir}/0013_signups_default_closed.sql`, "utf8");
+  // The exact pre-0013 state of an existing deployment: every earlier
+  // migration applied, 0013 not yet run.
+  async function preFixDb() {
+    const db = createLocalDb(":memory:");
+    for (const f of preFix) db.exec(await readFile(`${dir}/${f}`, "utf8"));
+    return db;
+  }
+
+  // Fresh database: the 0007 seed says 'true'; 0013 must close it.
+  const fresh = await preFixDb();
+  fresh.exec(fix);
+  assert.equal(parseSettings(await getSettings(fresh)).signups_enabled, false);
+
+  // Owner-set database: a value written through setSetting (real
+  // timestamp) must survive 0013 untouched, in either direction.
+  const owned = await preFixDb();
+  await setSetting(owned, "signups_enabled", "true");
+  owned.exec(fix);
+  assert.equal(parseSettings(await getSettings(owned)).signups_enabled, true);
+});
+
 test("admin promotion: the ADMIN_EMAIL account becomes admin at sign-in", async () => {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
+  // #47: fresh databases fail closed; this test signs in a brand-new
+  // account, so it enables signups explicitly.
+  await setSetting(db, "signups_enabled", "true");
   const sent = [];
   const env = {
     EMAIL: { async send(msg) { sent.push(msg); } },
@@ -314,6 +368,9 @@ test("kill switch: service_paused blocks API and MCP, not admin or health", asyn
 test("kill switch: signups disabled refuses new accounts, existing users still sign in", async () => {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
+  // #47: fresh databases fail closed now; phase one of this test
+  // needs signups open, so it enables them explicitly.
+  await setSetting(db, "signups_enabled", "true");
   const sent = [];
   const env = { EMAIL: { async send(msg) { sent.push(msg); } } };
   const app = createApp({ db, env, foodProviders: [] });
@@ -410,4 +467,25 @@ test("denver day range: DST boundaries land on local midnights", async () => {
   const fall = denverDayRangeUtc("2026-11-01"); // fall-back day
   assert.equal(fall.start, "2026-11-01T06:00:00.000Z"); // midnight MDT
   assert.equal(fall.end, "2026-11-02T07:00:00.000Z"); // midnight MST (25h day)
+});
+
+test("A6 (#59): a settings patch is atomic — an injected mid-batch failure applies nothing", async () => {
+  const { db } = await setup();
+  const { updateSettings, parseSettings, getSettings } = await import("../src/core/observability.js");
+  const { badRequest } = await import("../src/core/errors.js");
+  const before = parseSettings(await getSettings(db));
+  const failingDb = {
+    prepare: (sql) => db.prepare(sql),
+    batch: (statements) => db.batch([
+      ...statements,
+      db.prepare("UPDATE table_that_does_not_exist SET value = 'x'").bind(),
+    ]),
+  };
+  await assert.rejects(() =>
+    updateSettings(failingDb, { signups_enabled: false, daily_call_cap: 42 }, badRequest));
+  assert.deepEqual(parseSettings(await getSettings(db)), before, "no setting changed");
+  // And a valid patch still applies whole.
+  const after = await updateSettings(db, { signups_enabled: false, daily_call_cap: 42 }, badRequest);
+  assert.equal(after.signups_enabled, false);
+  assert.equal(after.daily_call_cap, 42);
 });

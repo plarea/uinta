@@ -33,6 +33,7 @@ import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import { createMemoryKv } from "../src/local/kv-stub.js";
 import { createUser } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
+import { setSetting } from "../src/core/observability.js";
 import { CONTENT_SECURITY_POLICY } from "../src/core/security-headers.js";
 import { PAGE_ASSETS } from "../src/core/page-assets-content.js";
 import { assetsModuleSource, readPageAssets } from "../scripts/build-page-assets.mjs";
@@ -48,6 +49,9 @@ const REDIRECT_URI = "https://client.example.com/callback";
 async function harness() {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
+  // #47: fresh databases fail closed; this harness verifies magic
+  // links for new users, so it enables signups explicitly.
+  await setSetting(db, "signups_enabled", "true");
   const sent = [];
   const env = {
     DB: db,
