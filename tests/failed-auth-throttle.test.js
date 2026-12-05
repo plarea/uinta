@@ -60,6 +60,18 @@ test("a throttled client does not affect another client, and a valid token is ne
   assert.equal(ok.status, 200, "a request that authenticates is never throttled, even from the noisy client");
 });
 
+test("only failed credentials (401) count toward the throttle; a 403 keeps its status", async () => {
+  const { app, users } = await setup();
+  // An OAuth-authenticated caller (handleAuthed) on a session-only route is a 403, every time.
+  const wrongPlane = () => app.handleAuthed(new Request("http://test/api/v1/modules", {
+    method: "PATCH",
+    headers: { "cf-connecting-ip": "203.0.113.25", "content-type": "application/json" },
+    body: JSON.stringify({ key: "tasks", enabled: true }),
+  }), users.a);
+  for (let i = 0; i < FAILED_AUTH_LIMIT * 2; i++) assert.equal((await wrongPlane()).status, 403, `attempt ${i + 1}`);
+  assert.equal((await bad(app, "203.0.113.25")).status, 401, "and the client's failed-credential budget is untouched");
+});
+
 test("many distinct clients are bounded by the global log budget", async () => {
   const { app, db } = await setup();
   for (let i = 0; i < FAILED_AUTH_LOG_GLOBAL + 200; i++) {
@@ -176,7 +188,7 @@ test("deployed entry: bad-bearer /mcp calls keep the provider's 401 challenge (n
   assert.equal((await logRows(db)).length, 0, "the provider's failures write no request-log rows");
 });
 
-test("deployed entry: /oauth/register and /oauth/token get the public per-client budget", async () => {
+test("deployed entry: /oauth/register gets the public per-client budget; /oauth/token does not", async () => {
   const { call } = await deployed();
   const register = (ip) => call(new Request(`${BASE}/oauth/register`, {
     method: "POST",
@@ -189,4 +201,11 @@ test("deployed entry: /oauth/register and /oauth/token get the public per-client
   for (let i = 0; i < PUBLIC_LIMIT; i++) assert.equal((await register("203.0.113.70")).status, 201);
   assert.equal((await register("203.0.113.70")).status, 429);
   assert.equal((await register("203.0.113.71")).status, 201, "another client is unaffected");
+  // Token refreshes come from shared connector egress IPs: never budgeted here.
+  const token = () => call(new Request(`${BASE}/oauth/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": "203.0.113.70" },
+    body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "nope", client_id: "nope" }).toString(),
+  }));
+  for (let i = 0; i < PUBLIC_LIMIT + 10; i++) assert.notEqual((await token()).status, 429);
 });

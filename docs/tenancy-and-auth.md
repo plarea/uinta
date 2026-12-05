@@ -161,11 +161,14 @@ both; the numbers are constants at the top of that file.
   5 rows, then one `auth_suppressed` summary row, then none; and all
   clients together get at most 120 rows. 1,000 failures from one client
   write 7 rows (`tests/failed-auth-throttle.test.js`).
-- **Throttle.** After 30 failed API authentications from one client in a
+- **Throttle.** After 30 failed API credentials (`401`s) from one client in a
   minute, further failures are answered `429 rate_limited` with
   `Retry-After: 60` instead of `401` (one `auth_throttled` summary row
   is written when it trips). A request that **authenticates** is never
-  throttled, so a noisy client cannot lock its own valid token out.
+  throttled, so a noisy client cannot lock its own valid token out. Only a
+  `401` counts: a valid token with the wrong scope or plane (`403`, with
+  its re-authorize challenge) and server faults keep their own response
+  and are only subject to the log bound.
   The public `/auth/*` and `/invite/*` pages (the sign-in, verify and
   invite endpoints) share a budget of 60 requests per client per
   minute, then `429`. Magic-link sending keeps its own per-email and
@@ -179,8 +182,10 @@ both; the numbers are constants at the top of that file.
   refreshing, and hosted MCP connectors share egress IPs, so one bad
   client could do that to the others. A per-client cap on `/mcp` belongs
   in a Cloudflare WAF rate-limiting rule (not in this repo). `src/worker.js`
-  does put the open provider endpoints `/oauth/register` (writes to KV)
-  and `/oauth/token` under the public per-client budget (`429`).
+  does put the open `/oauth/register` endpoint (it writes to KV) under
+  the public per-client budget (`429`). `/oauth/token` is deliberately
+  not budgeted: hosted connectors refresh tokens from shared egress IPs,
+  and a `429` in the app's error shape is not an RFC 6749 token error.
 - **"Client"** is `cf-connecting-ip` (IPv6 reduced to its /64), kept in
   memory only: the log has no IP column and never stores one. A request
   without it (local dev, tests) is never throttled.

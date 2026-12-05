@@ -425,7 +425,11 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // Bounded logging and a per-client budget on failed API auth (#89):
     // a client that keeps failing is answered 429, never 200-ing work,
     // and the log gets a bounded number of rows however many it sends.
-    const verdict = apiSurface ? await noteFailedAuth(env, request) : { throttled: false, log: null };
+    // Only a failed CREDENTIAL (401) counts toward the throttle; a valid
+    // token with the wrong scope (403 + challenge) or a server fault
+    // keeps its own response and is only subject to the log bound.
+    const credential = err instanceof HttpError && err.status === 401;
+    const verdict = apiSurface ? await noteFailedAuth(env, request, { credential }) : { throttled: false, log: null };
     if (verdict.throttled) {
       const throttled = await tooManyRequests(requestId);
       await logFailedAuth(request, url, requestId, throttled.status, err, verdict.log);

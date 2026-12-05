@@ -138,8 +138,13 @@ async function overBudget(env, counter, prefix, client, limit) {
 //                        written when the throttle first trips)
 //   { throttled: false, log: null | "log" | "suppressed" | "throttled" }
 //                        what to write: nothing, the row, or a summary.
-export async function noteFailedAuth(env, request) {
+// `credential: false` is for errors that are not a failed credential
+// (a valid token with the wrong scope, a 500): they get the bounded
+// log but are never counted toward the throttle, and keep their own
+// status and challenge headers.
+export async function noteFailedAuth(env, request, { credential = true } = {}) {
   const client = clientKey(request);
+  if (!credential) return { throttled: false, log: client === null ? "log" : admitLog(client) };
   if (client === null) {
     // No IP: not behind Cloudflare (local dev, tests; in production the
     // header is always set and cannot be removed by the caller). Nothing
@@ -196,10 +201,12 @@ export function rateLimitedResponse() {
 // token from refreshing, and hosted MCP connectors share egress IPs, so
 // one bad client could do that to the others. A per-client cap on /mcp
 // belongs in a Cloudflare WAF rate-limiting rule (docs/infrastructure.md).
-// The open, unauthenticated provider endpoints (/oauth/register writes
-// to KV, /oauth/token) get the public per-client budget before the
-// provider runs.
-const PROVIDER_BUDGETED = new Set(["/oauth/register", "/oauth/token"]);
+// The one open, unauthenticated provider endpoint that writes
+// (/oauth/register, to KV) gets the public per-client budget before the
+// provider runs. /oauth/token is deliberately NOT budgeted: hosted
+// connectors refresh tokens from shared egress IPs, and a 429 in the
+// app's error shape is not an RFC 6749 token error.
+const PROVIDER_BUDGETED = new Set(["/oauth/register"]);
 export async function guardProvider(env, request, run) {
   const path = new URL(request.url).pathname;
   if (PROVIDER_BUDGETED.has(path) && await publicOverBudget(env, request)) return rateLimitedResponse();
