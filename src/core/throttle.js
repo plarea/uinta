@@ -34,6 +34,7 @@
 // no IP (local dev, tests) is never throttled or sampled.
 
 import { HttpError, errorResponse } from "./errors.js";
+import { htmlPage, pageShell } from "./page-style.js";
 
 export const WINDOW_MS = 60_000;
 export const FAILED_AUTH_LOG_PER_CLIENT = 5;
@@ -216,6 +217,32 @@ function admitLog(client, summary = null) {
 
 export function rateLimitedError() {
   return new HttpError(429, "rate_limited", "too many requests from this client; try again in a minute");
+}
+
+// The browser-facing budgeted pages (the emailed sign-in link and the
+// invite landing/accept forms) answer an over-budget visitor with a page,
+// not a raw JSON error. Everything else (e.g. POST /auth/magic-link, which
+// script calls) and any request that asks for JSON keeps the JSON 429.
+export function wantsRateLimitedPage(request) {
+  const { pathname } = new URL(request.url);
+  if (pathname !== "/auth/verify" && !pathname.startsWith("/invite/")) return false;
+  const accept = request.headers.get("accept") ?? "";
+  const type = request.headers.get("content-type") ?? "";
+  return !accept.includes("application/json") && !type.includes("application/json");
+}
+
+export function rateLimitedPage() {
+  const res = htmlPage(429, pageShell({
+    title: "Toolbox",
+    content: `
+<h1>Too many requests</h1>
+<p>There have been too many requests from your network in the last minute.
+Wait a minute, then reload this page or open your link again.</p>`,
+  }));
+  res.headers.set("retry-after", "60");
+  res.headers.set("cache-control", "no-store");
+  res.headers.set("referrer-policy", "no-referrer");
+  return res;
 }
 
 export function rateLimitedResponse() {

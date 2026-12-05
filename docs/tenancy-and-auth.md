@@ -181,7 +181,9 @@ both; the numbers are constants at the top of that file.
   own response and are only subject to the log bound.
   `/auth/magic-link`, `/auth/verify` and `/invite/*` (not logout: it
   guesses nothing, and a stale cookie must always be clearable) share a budget of 60 requests per client per
-  minute, then `429`. Magic-link sending keeps its own per-email and
+  minute, then `429` (a page for the browser-facing `/auth/verify` and
+  `/invite/*` requests, with `Retry-After`; JSON for `POST /auth/magic-link`
+  and for any request that asks for JSON). Magic-link sending keeps its own per-email and
   per-IP limits (see above).
 - **Deployed entry.** The OAuth provider authenticates `/mcp` itself, so
   a bad bearer there never reaches the app's auth path and writes no

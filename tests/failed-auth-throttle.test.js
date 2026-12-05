@@ -173,8 +173,20 @@ test("public /auth and /invite pages: a per-client request budget, then 429", as
   const over = await hit("203.0.113.30", "/invite/inv_nope");
   assert.equal(over.status, 429, "the budget is shared by /auth/* and /invite/*");
   assert.equal(over.headers.get("retry-after"), "60");
-  assert.equal((await over.json()).error.code, "rate_limited");
   assert.equal((await hit("203.0.113.31", "/auth/verify?token=ml_nope")).status, 400, "another client is unaffected");
+  // Browser-facing pages answer with a page, not a raw JSON error.
+  const page = await hit("203.0.113.30", "/auth/verify?token=ml_nope");
+  assert.equal(page.status, 429);
+  assert.match(page.headers.get("content-type"), /text\/html/);
+  assert.equal(page.headers.get("retry-after"), "60");
+  assert.match(await page.text(), /Too many requests/);
+  const invitePage = await hit("203.0.113.30", "/invite/inv_nope");
+  assert.match(invitePage.headers.get("content-type"), /text\/html/);
+  const jsonVerify = await app.handle(new Request("http://test/auth/verify?token=x", {
+    headers: { "cf-connecting-ip": "203.0.113.30", accept: "application/json" },
+  }));
+  assert.equal(jsonVerify.status, 429);
+  assert.equal((await jsonVerify.json()).error.code, "rate_limited", "a JSON client keeps the JSON error");
   assert.equal((await hit("203.0.113.30", "/docs")).status, 200, "other public pages are not counted");
 });
 
@@ -198,7 +210,9 @@ test("the Workers Rate Limiting binding also tightens the public budget (pub:<cl
   const calls = [];
   const env = { AUTH_RATE_LIMIT: { async limit({ key }) { calls.push(key); return { success: false }; } } };
   const { app } = await setup({ env });
-  const res = await app.handle(new Request("http://test/invite/x", { headers: { "cf-connecting-ip": "203.0.113.33" } }));
+  const res = await app.handle(new Request("http://test/invite/x", {
+    headers: { "cf-connecting-ip": "203.0.113.33", accept: "application/json" },
+  }));
   assert.equal(res.status, 429);
   assert.equal((await res.json()).error.code, "rate_limited");
   assert.deepEqual(calls, ["pub:203.0.113.33"]);

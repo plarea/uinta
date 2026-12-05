@@ -72,7 +72,7 @@ import { handleInviteAccept, handleInvitePage } from "./core/invites.js";
 import { handleDocsPage, handleLlmsTxt } from "./core/docs-page.js";
 import { handleTestOutbox } from "./core/test-outbox.js";
 import { parseConfig } from "./core/config.js";
-import { SUMMARY_MESSAGES, isBudgetedPublicPath, isThrottleableCredential, noteFailedAuth, publicOverBudget, rateLimitedError } from "./core/throttle.js";
+import { SUMMARY_MESSAGES, isBudgetedPublicPath, isThrottleableCredential, noteFailedAuth, publicOverBudget, rateLimitedError, rateLimitedPage, wantsRateLimitedPage } from "./core/throttle.js";
 import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
@@ -348,6 +348,11 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
       // The unauthenticated sign-in and invite pages get a per-client
       // request budget (#89); everything else public is static.
       if (isBudgetedPublicPath(url.pathname) && await publicOverBudget(env, request)) {
+        if (wantsRateLimitedPage(request)) {
+          const page = rateLimitedPage();
+          page.headers.set("x-request-id", requestId);
+          return page;
+        }
         return tooManyRequests(requestId);
       }
       if (preauth) return authFailure(request, new HttpError(403, "forbidden", "not available to this credential"), requestId);
