@@ -19,6 +19,13 @@ export const SETUP_PROMPT =
   "app, step by step. When I am connected, verify it works by listing " +
   "my enabled modules.";
 
+// Muse has no prefilled-prompt deep link, so instead of a fourth
+// button both surfaces carry this one plain instruction line next to
+// the three links (issue #156).
+export const SETUP_MUSE_LINE =
+  "On Muse? Just tell it: Connect me to Toolbox at toolbox.txe.app/mcp " +
+  "— it will set the connection up and ask you to sign in.";
+
 const ENCODED_PROMPT = encodeURIComponent(SETUP_PROMPT);
 
 // Ordered as presented to users: [{ key, name, url }]. `name` is the

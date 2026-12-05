@@ -8,7 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SETUP_LINKS, SETUP_PROMPT } from "../src/core/setup-links.js";
+import { SETUP_LINKS, SETUP_MUSE_LINE, SETUP_PROMPT } from "../src/core/setup-links.js";
 
 const EXPECTED_PROMPT =
   "Help me connect to Toolbox, a personal tools service for AI assistants. " +
@@ -19,6 +19,14 @@ const EXPECTED_PROMPT =
 
 test("setup prompt: exact text from the issue", () => {
   assert.equal(SETUP_PROMPT, EXPECTED_PROMPT);
+});
+
+test("setup Muse line: exact text from the issue", () => {
+  assert.equal(
+    SETUP_MUSE_LINE,
+    "On Muse? Just tell it: Connect me to Toolbox at toolbox.txe.app/mcp " +
+      "— it will set the connection up and ask you to sign in.",
+  );
 });
 
 test("setup links: one per assistant, on the right origins", () => {
