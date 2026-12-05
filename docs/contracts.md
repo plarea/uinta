@@ -42,10 +42,12 @@ contracts; the only changes are the Toolbox tenancy rules — see
   (400 validation, 401 unauthenticated, 404 not found, 409 idempotency
   conflict, 502 upstream failure where specified):
   ```json
-  { "error": { "code": "validation_error", "message": "kcal must be >= 0" } }
+  { "error": { "code": "validation_error", "message": "kcal must be >= 0", "request_id": "1d6b0c0e-6c0e-4f6e-9b3a-2f3c8a1e5d77" } }
   ```
   `code` is a stable snake_case string; `message` is human-readable and
-  not parsed by clients. Over MCP, handler errors surface as a tool
+  not parsed by clients. Every error body also carries a `request_id`
+  (the same value as the `x-request-id` response header): quote it when
+  reporting a failure. Over MCP, handler errors surface as a tool
   result with `isError: true` and the same object as its content.
 - Size limits (#50): request bodies are capped at 64 KB (65,536
   bytes). A larger body is rejected with 413 `payload_too_large`

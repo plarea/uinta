@@ -121,6 +121,31 @@ test("the guard catches a wrong or missing documented status", () => {
   assert.throws(() => checkStatus("tasks/create_list.response", null, 201), /must carry the HTTP status/);
 });
 
+test("each documented REST method and path matches the one the scenario really called", async () => {
+  const real = await scenario();
+  // `### name — \`METHOD /api/v1/path/{id}?query\`` -> name -> { method, path regex }
+  const headings = new Map();
+  for (const m of DOC.matchAll(/^### (\w+) — `([A-Z]+) (\/api\/v1[^`?\s]*)[^`]*`/gm)) {
+    const pattern = m[3].split("/").map((seg) => (/^\{\w+\}$/.test(seg) ? "[^/]+" : seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join("/");
+    headings.set(m[1], { method: m[2], path: new RegExp(`^${pattern}$`), text: `${m[2]} ${m[3]}` });
+  }
+  let checked = 0;
+  for (const [name, step] of Object.entries(real)) {
+    const [mod, op] = name.split("/");
+    if (mod === "core" || op.startsWith("_") || op.startsWith("error_") || op === "replay") continue;
+    const heading = headings.get(op);
+    assert.ok(heading, `${name}: no "### ${op} — \`METHOD /api/v1/...\`" heading`);
+    assert.equal(step.method, heading.method, `${name}: documented ${heading.text}, real ${step.method} ${step.path}`);
+    assert.match(step.path.split("?")[0], heading.path, `${name}: documented ${heading.text}, real ${step.method} ${step.path}`);
+    checked++;
+  }
+  assert.ok(checked >= 20, `checked ${checked} documented routes`);
+  // The check bites: a renamed path or a changed verb is caught.
+  const h = headings.get("record_maintenance");
+  assert.doesNotMatch("/api/v1/maintenance/services", h.path);
+  assert.notEqual("PUT", headings.get("rename_list").method);
+});
+
 test("every tasks and maintenance tool, and REST-only route, has a section in docs/contracts.md", () => {
   const names = [...tasksModule.mcpTools, ...maintenanceModule.mcpTools].map((t) => t.def.name);
   assert.equal(names.length, 7 + 13);
