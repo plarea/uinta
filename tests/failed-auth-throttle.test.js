@@ -109,6 +109,14 @@ test("a failed token on a path outside the API surface is counted and throttled,
     assert.equal((await guess()).status, 429, path);
   }
   assert.equal((await logRows(db)).length, 0, "nothing is logged for non-API paths");
+  // A throttle that tripped on a non-API path must not use up the one
+  // `auth_throttled` summary slot: a later flood on the API surface from
+  // the same client still gets its row.
+  resetThrottleState();
+  for (let i = 0; i < FAILED_AUTH_LIMIT + 1; i++) await bad(app, ip, "/nope");
+  assert.equal((await bad(app, ip)).status, 429);
+  const rows = await logRows(db);
+  assert.deepEqual(rows.map((r) => r.error_code), ["auth_throttled"]);
   // The count is shared with the API surface.
   resetThrottleState();
   for (let i = 0; i < FAILED_AUTH_LIMIT; i++) await bad(app, ip, "/nope");

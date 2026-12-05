@@ -22,11 +22,11 @@
 //      only after a credential has already failed.
 //   3. The counters live in isolate memory, so they are a backstop, not
 //      a global limit: Workers run many isolates. The cross-isolate
-//      mechanism is the Workers Rate Limiting binding. When
-//      `env.AUTH_RATE_LIMIT` is bound the throttle decision comes from
-//      it (keyed `fail:<client>` / `pub:<client>`) in addition to the
-//      in-memory counters, which still apply. The binding is declared in
-//      wrangler config (owner review), see docs/infrastructure.md.
+//      mechanism is the Workers Rate Limiting binding. It is NOT
+//      declared yet (an owner decision, see docs/infrastructure.md). When
+//      `env.AUTH_RATE_LIMIT` is bound it adds a cross-isolate check
+//      (keyed `fail:<client>` / `pub:<client>`) on top of the in-memory
+//      counters, which still apply, so it can only tighten the limits.
 //
 // "Client" is the Cloudflare-supplied connecting IP (IPv6 reduced to its
 // /64 so one subscriber cannot rotate addresses), held in memory only:
@@ -159,7 +159,9 @@ export async function noteFailedAuth(env, request, { credential = true, logged =
   if (over) {
     // One summary row per client per window, whichever of the in-isolate
     // count or the bound limiter tripped first.
-    const first = throttledSummaries.hit(client, clock()) === 1;
+    // (Only when a row can be written: a throttle that trips on a path
+    // with no logging must not use up the slot for the API surface.)
+    const first = logged && throttledSummaries.hit(client, clock()) === 1;
     return { throttled: true, log: first ? admit("throttled") : null };
   }
   return { throttled: false, log: admit(null) };
