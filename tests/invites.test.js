@@ -406,24 +406,31 @@ test("token URLs (#66): the app's own logs never contain an invite or magic-link
   const lines = [];
   const orig = { log: console.log, info: console.info, warn: console.warn, error: console.error };
   for (const k of Object.keys(orig)) console[k] = (...a) => lines.push(a.map(String).join(" "));
-  let landing;
+  const statuses = [];
   let magicToken;
   try {
-    landing = await raw(app, "GET", `/invite/${inviteToken}`);
-    await raw(app, "POST", `/invite/${inviteToken}/accept`);
-    await raw(app, "GET", `/invite/${inviteToken}`); // now dead: error path
-    await raw(app, "POST", "/auth/magic-link", { body: { email: "logs@example.com" } });
+    statuses.push(["landing", (await raw(app, "GET", `/invite/${inviteToken}`)).status, 200]);
+    statuses.push(["accept", (await raw(app, "POST", `/invite/${inviteToken}/accept`)).status, 302]);
+    statuses.push(["landing after accept", (await raw(app, "GET", `/invite/${inviteToken}`)).status, 400]);
+    statuses.push(["magic-link request",
+      (await raw(app, "POST", "/auth/magic-link", { body: { email: "logs@example.com" } })).status, 200]);
     magicToken = /token=(ml_[0-9a-f]+)/.exec(magicLinkEmails(stub).at(-1).text)[1];
-    await raw(app, "GET", `/auth/verify?token=${magicToken}`);
-    await raw(app, "POST", "/auth/verify", { body: { token: magicToken }, headers: { accept: "application/json" } });
-    await raw(app, "POST", "/auth/verify", { body: { token: magicToken }, headers: { accept: "application/json" } });
+    statuses.push(["verify GET", (await raw(app, "GET", `/auth/verify?token=${magicToken}`)).status, 200]);
+    const json = { body: { token: magicToken }, headers: { accept: "application/json" } };
+    statuses.push(["verify POST", (await raw(app, "POST", "/auth/verify", json)).status, 200]);
+    statuses.push(["verify POST again", (await raw(app, "POST", "/auth/verify", json)).status, 400]);
   } finally {
     Object.assign(console, orig);
   }
 
-  assert.equal(landing.status, 200, "the landing page rendered for a live token");
+  // Every step must have run its success or refusal path, or the
+  // absence checks below would pass vacuously.
+  for (const [step, got, want] of statuses) assert.equal(got, want, step);
+
   for (const token of [inviteToken, magicToken]) {
     assert.ok(!lines.some((l) => l.includes(token)), "no console output carries the token");
+    // Page routes are not request-logged today; this only trips if that
+    // is widened to log URLs.
     const rows = await all(db, "SELECT * FROM core_request_log");
     assert.ok(!JSON.stringify(rows).includes(token), "core_request_log carries no token");
   }
