@@ -543,10 +543,11 @@ this file, this section is the correction.
   the account (calories enabled for a new one), claims the invite
   atomically, starts a session and lands on `/account`. Unknown,
   expired, revoked and accepted tokens all get the same generic error
-  page. The public invite endpoints are deliberately not rate-limited:
-  the 256-bit token is the control. (An in-memory per-IP limiter was
+  page. The 256-bit token is the control; the public invite endpoints
+  also share the per-client request budget of "Failed-auth logging and
+  throttling" above (#89). (An in-memory per-IP invite limiter was
   removed in #65: per isolate it bounded nothing, and it never evicted
-  entries. A cross-isolate throttle is tracked in #89.)
+  entries.)
 - **Admin.** `core_users.is_admin` is set when the signing-in email
   matches `ADMIN_EMAIL` (a Worker secret, never committed; at magic-link verify, and on invite
   acceptance). Non-admin users get `404` on every admin surface,
