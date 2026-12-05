@@ -7,42 +7,19 @@
 import { all, batch, first, run } from "../../core/db.js";
 import { badRequest, notFound, HttpError } from "../../core/errors.js";
 import { sha256Hex } from "../../core/auth.js";
-import { addDays, denverDate, isValidDateStr } from "../../core/time.js";
+import { addDays, denverDate } from "../../core/time.js";
+import { validateArgs } from "../../core/validate.js";
 
 const PRIORITIES = ["low", "normal", "high"];
 const STATUSES = ["open", "done"];
 const DEFAULT_LIST_NAME = "Inbox";
 
-// ---------- validation helpers ----------
-
-function requireName(v, field) {
-  if (typeof v !== "string" || v.trim() === "") throw badRequest(`${field} must be non-empty`);
-  return v;
-}
-
-function optionalNotes(v) {
-  if (v === undefined) return undefined;
-  if (v !== null && typeof v !== "string") throw badRequest("notes must be a string or null");
-  return v;
-}
-
-function optionalDueDate(v) {
-  if (v === undefined) return undefined;
-  if (v !== null && !isValidDateStr(v)) throw badRequest("due_date must be a YYYY-MM-DD date or null");
-  return v;
-}
-
-function optionalPriority(v) {
-  if (v === undefined) return undefined;
-  if (!PRIORITIES.includes(v)) throw badRequest(`priority must be one of ${PRIORITIES.join("|")}`);
-  return v;
-}
-
-function optionalStatus(v) {
-  if (v === undefined) return undefined;
-  if (!STATUSES.includes(v)) throw badRequest(`status must be one of ${STATUSES.join("|")}`);
-  return v;
-}
+// Argument validation lives in the shared kernel (core/validate.js,
+// #82): MCP calls are checked against the schemas below in app.js,
+// and the REST wrappers at the bottom run the same schemas over the
+// arguments they build. Handlers therefore receive arguments that are
+// already type/length/enum/date checked and only apply defaults and
+// semantic rules.
 
 const has = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
@@ -176,7 +153,7 @@ async function createList(ctx, args = {}) {
   const idem = await idemLookup(db, user.id, "create_list", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
-  const name = requireName(args.name, "name");
+  const name = args.name;
   const now = new Date().toISOString();
   const list = { id: crypto.randomUUID(), name, created_at: now, updated_at: now, deleted_at: null };
   const body = { list, idempotent_replay: false };
@@ -204,7 +181,7 @@ async function listLists(ctx) {
 async function renameList(ctx, args = {}) {
   const { db, user } = ctx;
   const row = await getListRow(db, user.id, args.list_id);
-  const name = requireName(args.name, "name");
+  const name = args.name;
   const now = new Date().toISOString();
   await run(db, "UPDATE task_lists SET name = ?, updated_at = ? WHERE id = ? AND user_id = ?",
     name, now, row.id, user.id);
@@ -246,10 +223,10 @@ async function createTask(ctx, args = {}) {
   const idem = await idemLookup(db, user.id, "create_task", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
-  const title = requireName(args.title, "title");
-  const notes = optionalNotes(args.notes) ?? null;
-  const dueDate = optionalDueDate(args.due_date) ?? null;
-  const priority = optionalPriority(args.priority) ?? "normal";
+  const title = args.title;
+  const notes = args.notes ?? null;
+  const dueDate = args.due_date ?? null;
+  const priority = args.priority ?? "normal";
 
   let list;
   if (args.list_id !== undefined && args.list_id !== null) {
@@ -299,9 +276,8 @@ async function getTaskRow(db, userId, taskId) {
 
 async function listTasks(ctx, args = {}) {
   const { db, user } = ctx;
-  const status = optionalStatus(args.status);
-  const dueBefore = optionalDueDate(args.due_before);
-  if (dueBefore === null) throw badRequest("due_before must be a YYYY-MM-DD date");
+  const status = args.status;
+  const dueBefore = args.due_before;
   const overdueOnly = args.overdue === true;
 
   const clauses = ["user_id = ?", "deleted_at IS NULL"];
@@ -345,12 +321,12 @@ async function updateTask(ctx, args = {}) {
     list_id: row.list_id,
     position: row.position,
   };
-  if (has(args, "title")) next.title = requireName(args.title, "title");
-  if (has(args, "notes")) next.notes = optionalNotes(args.notes);
-  if (has(args, "due_date")) next.due_date = optionalDueDate(args.due_date);
-  if (has(args, "priority")) next.priority = optionalPriority(args.priority);
+  if (has(args, "title")) next.title = args.title;
+  if (has(args, "notes")) next.notes = args.notes;
+  if (has(args, "due_date")) next.due_date = args.due_date;
+  if (has(args, "priority")) next.priority = args.priority;
   if (has(args, "status")) {
-    next.status = optionalStatus(args.status);
+    next.status = args.status;
     if (next.status === "done" && row.status !== "done") {
       next.completed_at = new Date().toISOString();
     } else if (next.status === "open") {
@@ -418,7 +394,7 @@ const TOOLS = [
       description: "Create a task list.",
       inputSchema: {
         type: "object",
-        properties: { idempotency_key: { type: "string" }, name: { type: "string" } },
+        properties: { idempotency_key: { type: "string", maxLength: 128 }, name: { type: "string", minLength: 1, maxLength: 200 } },
         required: ["name"],
       },
     },
@@ -435,11 +411,11 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          idempotency_key: { type: "string" },
-          title: { type: "string" },
-          list_id: { type: "string" },
-          notes: { type: "string" },
-          due_date: { type: "string" },
+          idempotency_key: { type: "string", maxLength: 128 },
+          title: { type: "string", minLength: 1, maxLength: 200 },
+          list_id: { type: ["string", "null"], maxLength: 128 },
+          notes: { type: ["string", "null"], maxLength: 5000 },
+          due_date: { type: ["string", "null"], format: "date" },
           priority: { type: "string", enum: PRIORITIES },
         },
         required: ["title"],
@@ -454,9 +430,9 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          list_id: { type: "string" },
+          list_id: { type: "string", maxLength: 128 },
           status: { type: "string", enum: STATUSES },
-          due_before: { type: "string" },
+          due_before: { type: "string", format: "date" },
           overdue: { type: "boolean" },
         },
       },
@@ -470,13 +446,13 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          id: { type: "string" },
-          title: { type: "string" },
-          notes: { type: ["string", "null"] },
-          due_date: { type: ["string", "null"] },
+          id: { type: "string", maxLength: 128 },
+          title: { type: "string", minLength: 1, maxLength: 200 },
+          notes: { type: ["string", "null"], maxLength: 5000 },
+          due_date: { type: ["string", "null"], format: "date" },
           priority: { type: "string", enum: PRIORITIES },
           status: { type: "string", enum: STATUSES },
-          list_id: { type: "string" },
+          list_id: { type: "string", maxLength: 128 },
         },
         required: ["id"],
       },
@@ -484,7 +460,7 @@ const TOOLS = [
     handler: updateTask,
   },
   {
-    def: { name: "delete_task", description: "Soft-delete a task by id.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+    def: { name: "delete_task", description: "Soft-delete a task by id.", inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] } },
     handler: deleteTask,
   },
   {
@@ -495,24 +471,40 @@ const TOOLS = [
 
 // ---------- REST routes (same operations, same shapes) ----------
 
+// Every wrapper validates the arguments it builds against the same
+// schema the MCP surface enforces (#82), so REST and MCP reject
+// identically. rename_list / delete_list are REST-only operations and
+// carry their own schemas here.
+const S = (name) => TOOLS.find((t) => t.def.name === name).def.inputSchema;
+const RENAME_LIST_SCHEMA = {
+  type: "object",
+  properties: { list_id: { type: "string", maxLength: 128 }, name: { type: "string", minLength: 1, maxLength: 200 } },
+  required: ["list_id", "name"],
+};
+const DELETE_LIST_SCHEMA = {
+  type: "object",
+  properties: { list_id: { type: "string", maxLength: 128 } },
+  required: ["list_id"],
+};
+
 const ROUTES = [
   { method: "GET", pattern: /^\/api\/v1\/tasks\/lists$/, run: (ctx) => listLists(ctx) },
-  { method: "POST", pattern: /^\/api\/v1\/tasks\/lists$/, run: (ctx, m, body) => createList(ctx, body ?? {}) },
-  { method: "PATCH", pattern: /^\/api\/v1\/tasks\/lists\/([^/]+)$/, run: (ctx, m, body) => renameList(ctx, { ...(body ?? {}), list_id: decodeURIComponent(m[1]) }) },
-  { method: "DELETE", pattern: /^\/api\/v1\/tasks\/lists\/([^/]+)$/, run: (ctx, m) => deleteList(ctx, { list_id: decodeURIComponent(m[1]) }) },
+  { method: "POST", pattern: /^\/api\/v1\/tasks\/lists$/, run: (ctx, m, body) => createList(ctx, validateArgs(S("create_list"), body ?? {})) },
+  { method: "PATCH", pattern: /^\/api\/v1\/tasks\/lists\/([^/]+)$/, run: (ctx, m, body) => renameList(ctx, validateArgs(RENAME_LIST_SCHEMA, { ...(body ?? {}), list_id: decodeURIComponent(m[1]) })) },
+  { method: "DELETE", pattern: /^\/api\/v1\/tasks\/lists\/([^/]+)$/, run: (ctx, m) => deleteList(ctx, validateArgs(DELETE_LIST_SCHEMA, { list_id: decodeURIComponent(m[1]) })) },
   { method: "GET", pattern: /^\/api\/v1\/tasks\/due$/, run: (ctx) => getDue(ctx) },
   {
     method: "GET", pattern: /^\/api\/v1\/tasks$/,
-    run: (ctx, m, body, url) => listTasks(ctx, {
+    run: (ctx, m, body, url) => listTasks(ctx, validateArgs(S("list_tasks"), {
       list_id: url.searchParams.get("list_id") ?? undefined,
       status: url.searchParams.get("status") ?? undefined,
       due_before: url.searchParams.get("due_before") ?? undefined,
       overdue: url.searchParams.get("overdue") === "true" ? true : undefined,
-    }),
+    })),
   },
-  { method: "POST", pattern: /^\/api\/v1\/tasks$/, run: (ctx, m, body) => createTask(ctx, body ?? {}) },
-  { method: "PATCH", pattern: /^\/api\/v1\/tasks\/([^/]+)$/, run: (ctx, m, body) => updateTask(ctx, { ...(body ?? {}), id: decodeURIComponent(m[1]) }) },
-  { method: "DELETE", pattern: /^\/api\/v1\/tasks\/([^/]+)$/, run: (ctx, m) => deleteTask(ctx, { id: decodeURIComponent(m[1]) }) },
+  { method: "POST", pattern: /^\/api\/v1\/tasks$/, run: (ctx, m, body) => createTask(ctx, validateArgs(S("create_task"), body ?? {})) },
+  { method: "PATCH", pattern: /^\/api\/v1\/tasks\/([^/]+)$/, run: (ctx, m, body) => updateTask(ctx, validateArgs(S("update_task"), { ...(body ?? {}), id: decodeURIComponent(m[1]) })) },
+  { method: "DELETE", pattern: /^\/api\/v1\/tasks\/([^/]+)$/, run: (ctx, m) => deleteTask(ctx, validateArgs(S("delete_task"), { id: decodeURIComponent(m[1]) })) },
 ];
 
 export const tasksModule = {
