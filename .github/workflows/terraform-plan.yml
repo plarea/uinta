@@ -13,12 +13,11 @@ on:
     paths:
       - "infra/**"
       - ".github/workflows/terraform-plan.yml"
-  # Merge queue: same checks on merge-group commits (same path filter),
-  # so an infra PR can actually leave the queue.
+  # Merge queue: run on merge-group commits too. merge_group supports
+  # no paths filter, so this runs on every group; the checks are
+  # credential-free and fast, and this workflow stays advisory (it is
+  # NOT a required status check, so it never blocks the queue).
   merge_group:
-    paths:
-      - "infra/**"
-      - ".github/workflows/terraform-plan.yml"
 
 permissions:
   contents: read

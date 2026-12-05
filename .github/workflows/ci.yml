@@ -1,7 +1,11 @@
 name: CI
 
 on:
+  # Push is main-only: PR branches are covered by pull_request, and a
+  # bare push trigger would also fire on the merge queue's temporary
+  # gh-readonly-queue/main/* branches, duplicating every queue check.
   push:
+    branches: [main]
   pull_request:
   # Merge queue: the required checks must also run on the queue's
   # temporary merge-group commits, or queued PRs wait forever for a
