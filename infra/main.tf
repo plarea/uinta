@@ -5,12 +5,14 @@
 # wrangler.toml from this config's outputs (see wrangler.toml.template)
 # so the Worker always binds to the ids Terraform reports.
 #
-# Production status (verified in the Cloudflare dashboard 2026-12-04,
-# account 361062ddedd5f7e00c273012223fbb91): the D1 database already
-# exists (id f5643ead-b0e4-4af2-a78f-1f63daaae2fa, created 2026-12-03)
-# and is brought under Terraform by one-time import — it must never be
-# recreated. The KV namespace does NOT exist yet (the Dec 4 Setup run
-# died before creating it), so the first apply creates it; the import
+# Production status (verified in the Cloudflare dashboard 2026-12-04):
+# the D1 database already exists (created 2026-12-03) and is brought
+# under Terraform by one-time import — it must never be recreated.
+# (The account and database ids are deliberately not recorded here:
+# the account id is never committed — see var.account_id below — and
+# the import script resolves the database by name.) The KV namespace
+# does NOT exist yet (the Dec 4 Setup run died before creating it), so
+# the first apply creates it; the import
 # script skips KV when it is absent and imports it if it is ever found
 # outside state. scripts/terraform-import.sh runs in the deploy
 # workflow before every apply and is a no-op once state is settled.

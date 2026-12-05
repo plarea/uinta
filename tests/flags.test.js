@@ -12,7 +12,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { setup } from "./helpers.js";
+import { sessionCookie, setup } from "./helpers.js";
 import { createUser, issueToken } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { all, first, run } from "../src/core/db.js";
@@ -22,7 +22,9 @@ async function makeAdmin(db, email = "admin@example.com") {
   const user = await createUser(db, { name: "Admin", email });
   await run(db, "UPDATE core_users SET is_admin = 1 WHERE id = ?", user.id);
   const token = await issueToken(db, user.id, "test");
-  return { user, token };
+  // Admin endpoints are session-only (issue #39): the token is kept to
+  // prove it is refused there.
+  return { user, token, session: await sessionCookie(db, user.id) };
 }
 
 const NOW = "2026-12-04T00:00:00.000Z";
@@ -201,21 +203,26 @@ const ADMIN_ROUTES = [
 ];
 
 test("admin flags/groups API: anonymous gets 401, non-admin gets 404, on every route", async () => {
-  const { client, tokens } = await setup();
+  const { client, db, users } = await setup();
+  const admin = await makeAdmin(db);
+  const aSession = await sessionCookie(db, users.a.id);
   for (const [method, path] of ADMIN_ROUTES) {
     const opts = method === "GET" || method === "DELETE" ? {} : { body: {} };
     const anon = await client.req(method, path, opts);
     assert.equal(anon.status, 401, `${method} ${path} anonymous`);
-    const nonAdmin = await client.req(method, path, { token: tokens.a, ...opts });
+    const nonAdmin = await client.req(method, path, { session: aSession, ...opts });
     assert.equal(nonAdmin.status, 404, `${method} ${path} non-admin`);
     assert.equal(nonAdmin.json.error.code, "not_found");
+    // Even the admin's own tb_ token is not an admin credential.
+    const adminToken = await client.req(method, path, { token: admin.token, ...opts });
+    assert.equal(adminToken.status, 401, `${method} ${path} admin's bearer token`);
   }
 });
 
 test("flags are not administrable over MCP", async () => {
   const { client, tokens, db } = await setup();
   const admin = await makeAdmin(db);
-  await client.req("POST", "/api/v1/admin/flags", { token: admin.token, body: { key: "mcp-check" } });
+  await client.req("POST", "/api/v1/admin/flags", { session: admin.session, body: { key: "mcp-check" } });
   // No flag-shaped tool exists in any user's tool list.
   const tools = await client.mcpList(admin.token);
   assert.ok(tools.every((t) => !/flag/i.test(t.name)), "no MCP tool mentions flags");
@@ -232,7 +239,7 @@ test("flag CRUD: create, duplicate 409, key validation, patch, delete removes ta
   const admin = await makeAdmin(db);
 
   const created = await client.req("POST", "/api/v1/admin/flags", {
-    token: admin.token,
+    session: admin.session,
     body: { key: "new-ui", description: "New UI rollout", default_enabled: true },
   });
   assert.equal(created.status, 201);
@@ -242,47 +249,47 @@ test("flag CRUD: create, duplicate 409, key validation, patch, delete removes ta
   const flagId = created.json.flag.id;
 
   const dup = await client.req("POST", "/api/v1/admin/flags", {
-    token: admin.token, body: { key: "new-ui" },
+    session: admin.session, body: { key: "new-ui" },
   });
   assert.equal(dup.status, 409);
   assert.equal(dup.json.error.code, "flag_already_exists");
 
   for (const bad of ["", "Upper", "has space", "bang!", "slash/key", 42, null]) {
     const r = await client.req("POST", "/api/v1/admin/flags", {
-      token: admin.token, body: { key: bad },
+      session: admin.session, body: { key: bad },
     });
     assert.equal(r.status, 400, `key ${JSON.stringify(bad)}`);
   }
   // The full allowed alphabet, including the module: convention.
   for (const good of ["module:tasks", "a.b-c_d:e", "x"]) {
     const r = await client.req("POST", "/api/v1/admin/flags", {
-      token: admin.token, body: { key: good },
+      session: admin.session, body: { key: good },
     });
     assert.equal(r.status, 201, `key ${good}`);
   }
 
   const patched = await client.req("PATCH", `/api/v1/admin/flags/${flagId}`, {
-    token: admin.token, body: { description: "Updated", default_enabled: false },
+    session: admin.session, body: { description: "Updated", default_enabled: false },
   });
   assert.equal(patched.status, 200);
   assert.equal(patched.json.flag.description, "Updated");
   assert.equal(patched.json.flag.default_enabled, false);
 
   const patchMissing = await client.req("PATCH", "/api/v1/admin/flags/99999", {
-    token: admin.token, body: { default_enabled: true },
+    session: admin.session, body: { default_enabled: true },
   });
   assert.equal(patchMissing.status, 404);
   assert.equal(patchMissing.json.error.code, "flag_not_found");
 
   // Delete removes the flag and its targets.
   await client.req("POST", `/api/v1/admin/flags/${flagId}/targets`, {
-    token: admin.token, body: { target_type: "percent", percent: 25 },
+    session: admin.session, body: { target_type: "percent", percent: 25 },
   });
-  const del = await client.req("DELETE", `/api/v1/admin/flags/${flagId}`, { token: admin.token });
+  const del = await client.req("DELETE", `/api/v1/admin/flags/${flagId}`, { session: admin.session });
   assert.equal(del.status, 200);
   assert.equal(await first(db, "SELECT id FROM core_flags WHERE id = ?", flagId), null);
   assert.deepEqual(await all(db, "SELECT id FROM core_flag_targets WHERE flag_id = ?", flagId), []);
-  const delAgain = await client.req("DELETE", `/api/v1/admin/flags/${flagId}`, { token: admin.token });
+  const delAgain = await client.req("DELETE", `/api/v1/admin/flags/${flagId}`, { session: admin.session });
   assert.equal(delAgain.status, 404);
 });
 
@@ -290,7 +297,7 @@ test("flag targets: upsert semantics, resolution by email, validation, removal",
   const { client, db, users } = await setup();
   const admin = await makeAdmin(db);
   const flag = (await client.req("POST", "/api/v1/admin/flags", {
-    token: admin.token, body: { key: "targeted" },
+    session: admin.session, body: { key: "targeted" },
   })).json.flag;
 
   // Create a user WITH an email for the by-email paths.
@@ -298,7 +305,7 @@ test("flag targets: upsert semantics, resolution by email, validation, removal",
 
   // User target by email.
   let r = await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "user", email: "Dana@Example.com", enabled: true },
+    session: admin.session, body: { target_type: "user", email: "Dana@Example.com", enabled: true },
   });
   assert.equal(r.status, 200);
   assert.equal(r.json.flag.targets.length, 1);
@@ -309,7 +316,7 @@ test("flag targets: upsert semantics, resolution by email, validation, removal",
 
   // Upsert: same (flag, user) flips in place, no second row.
   r = await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "user", user_id: dana.id, enabled: false },
+    session: admin.session, body: { target_type: "user", user_id: dana.id, enabled: false },
   });
   assert.equal(r.status, 200);
   assert.equal(r.json.flag.targets.length, 1);
@@ -318,27 +325,27 @@ test("flag targets: upsert semantics, resolution by email, validation, removal",
 
   // Unknown users -> 400 unknown_user, by email and by id.
   r = await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "user", email: "ghost@example.com", enabled: true },
+    session: admin.session, body: { target_type: "user", email: "ghost@example.com", enabled: true },
   });
   assert.equal(r.status, 400);
   assert.equal(r.json.error.code, "unknown_user");
   r = await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "user", user_id: 99999, enabled: true },
+    session: admin.session, body: { target_type: "user", user_id: 99999, enabled: true },
   });
   assert.equal(r.status, 400);
   assert.equal(r.json.error.code, "unknown_user");
 
   // Group target: unknown group -> 400 unknown_group; known group works.
   r = await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "group", group_id: 99999, enabled: true },
+    session: admin.session, body: { target_type: "group", group_id: 99999, enabled: true },
   });
   assert.equal(r.status, 400);
   assert.equal(r.json.error.code, "unknown_group");
   const group = (await client.req("POST", "/api/v1/admin/groups", {
-    token: admin.token, body: { name: "beta" },
+    session: admin.session, body: { name: "beta" },
   })).json.group;
   r = await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "group", group_id: group.id, enabled: true },
+    session: admin.session, body: { target_type: "group", group_id: group.id, enabled: true },
   });
   assert.equal(r.status, 200);
   const groupTarget = r.json.flag.targets.find((t) => t.target_type === "group");
@@ -347,15 +354,15 @@ test("flag targets: upsert semantics, resolution by email, validation, removal",
   // Percent: range validation + upsert keeps exactly one percent row.
   for (const bad of [-1, 101, 50.5, "50", null]) {
     r = await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-      token: admin.token, body: { target_type: "percent", percent: bad },
+      session: admin.session, body: { target_type: "percent", percent: bad },
     });
     assert.equal(r.status, 400, `percent ${JSON.stringify(bad)}`);
   }
   await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "percent", percent: 10 },
+    session: admin.session, body: { target_type: "percent", percent: 10 },
   });
   r = await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "percent", percent: 90 },
+    session: admin.session, body: { target_type: "percent", percent: 90 },
   });
   const percentTargets = r.json.flag.targets.filter((t) => t.target_type === "percent");
   assert.equal(percentTargets.length, 1);
@@ -364,18 +371,18 @@ test("flag targets: upsert semantics, resolution by email, validation, removal",
   // Remove a target; removing it again is a 404.
   const userTarget = r.json.flag.targets.find((t) => t.target_type === "user");
   const del = await client.req("DELETE", `/api/v1/admin/flags/${flag.id}/targets/${userTarget.id}`, {
-    token: admin.token,
+    session: admin.session,
   });
   assert.equal(del.status, 200);
   const delAgain = await client.req("DELETE", `/api/v1/admin/flags/${flag.id}/targets/${userTarget.id}`, {
-    token: admin.token,
+    session: admin.session,
   });
   assert.equal(delAgain.status, 404);
   assert.equal(delAgain.json.error.code, "target_not_found");
 
   // Targets on a missing flag -> 404 flag_not_found.
   r = await client.req("POST", "/api/v1/admin/flags/99999/targets", {
-    token: admin.token, body: { target_type: "percent", percent: 10 },
+    session: admin.session, body: { target_type: "percent", percent: 10 },
   });
   assert.equal(r.status, 404);
   assert.equal(r.json.error.code, "flag_not_found");
@@ -390,65 +397,65 @@ test("groups: create, duplicate 409, membership add/remove, delete removes flag 
   const dana = await createUser(db, { name: "Dana", email: "dana@example.com" });
 
   const created = await client.req("POST", "/api/v1/admin/groups", {
-    token: admin.token, body: { name: "beta", description: "Beta testers" },
+    session: admin.session, body: { name: "beta", description: "Beta testers" },
   });
   assert.equal(created.status, 201);
   const group = created.json.group;
   assert.deepEqual(group.members, []);
 
   const dup = await client.req("POST", "/api/v1/admin/groups", {
-    token: admin.token, body: { name: "beta" },
+    session: admin.session, body: { name: "beta" },
   });
   assert.equal(dup.status, 409);
   assert.equal(dup.json.error.code, "group_already_exists");
 
   // Add by email; adding again is idempotent (still one member).
   let r = await client.req("POST", `/api/v1/admin/groups/${group.id}/members`, {
-    token: admin.token, body: { email: "dana@example.com" },
+    session: admin.session, body: { email: "dana@example.com" },
   });
   assert.equal(r.status, 200);
   assert.equal(r.json.group.members.length, 1);
   assert.equal(r.json.group.members[0].user_id, dana.id);
   r = await client.req("POST", `/api/v1/admin/groups/${group.id}/members`, {
-    token: admin.token, body: { user_id: dana.id },
+    session: admin.session, body: { user_id: dana.id },
   });
   assert.equal(r.json.group.members.length, 1);
 
   // Unknown member -> 400 unknown_user.
   r = await client.req("POST", `/api/v1/admin/groups/${group.id}/members`, {
-    token: admin.token, body: { email: "ghost@example.com" },
+    session: admin.session, body: { email: "ghost@example.com" },
   });
   assert.equal(r.status, 400);
   assert.equal(r.json.error.code, "unknown_user");
 
   // GET lists the group with its members.
-  r = await client.req("GET", "/api/v1/admin/groups", { token: admin.token });
+  r = await client.req("GET", "/api/v1/admin/groups", { session: admin.session });
   assert.equal(r.json.groups.length, 1);
   assert.equal(r.json.groups[0].members[0].email, "dana@example.com");
 
   // Remove the member; removing again is a 404.
   r = await client.req("DELETE", `/api/v1/admin/groups/${group.id}/members/${dana.id}`, {
-    token: admin.token,
+    session: admin.session,
   });
   assert.equal(r.status, 200);
   r = await client.req("DELETE", `/api/v1/admin/groups/${group.id}/members/${dana.id}`, {
-    token: admin.token,
+    session: admin.session,
   });
   assert.equal(r.status, 404);
   assert.equal(r.json.error.code, "member_not_found");
 
   // Deleting the group removes memberships AND flag targets on it.
   await client.req("POST", `/api/v1/admin/groups/${group.id}/members`, {
-    token: admin.token, body: { user_id: dana.id },
+    session: admin.session, body: { user_id: dana.id },
   });
   const flag = (await client.req("POST", "/api/v1/admin/flags", {
-    token: admin.token, body: { key: "grouped" },
+    session: admin.session, body: { key: "grouped" },
   })).json.flag;
   await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "group", group_id: group.id, enabled: true },
+    session: admin.session, body: { target_type: "group", group_id: group.id, enabled: true },
   });
   assert.equal(await isEnabled(db, "grouped", dana.id), true);
-  r = await client.req("DELETE", `/api/v1/admin/groups/${group.id}`, { token: admin.token });
+  r = await client.req("DELETE", `/api/v1/admin/groups/${group.id}`, { session: admin.session });
   assert.equal(r.status, 200);
   assert.equal(await first(db, "SELECT id FROM core_groups WHERE id = ?", group.id), null);
   assert.deepEqual(await all(db, "SELECT group_id FROM core_group_members WHERE group_id = ?", group.id), []);
@@ -470,13 +477,13 @@ test("GET /api/v1/flags returns the caller's own effective flags", async () => {
 
   const admin = await makeAdmin(db);
   await client.req("POST", "/api/v1/admin/flags", {
-    token: admin.token, body: { key: "everyone", default_enabled: true },
+    session: admin.session, body: { key: "everyone", default_enabled: true },
   });
   const targeted = (await client.req("POST", "/api/v1/admin/flags", {
-    token: admin.token, body: { key: "just-a", default_enabled: false },
+    session: admin.session, body: { key: "just-a", default_enabled: false },
   })).json.flag;
   await client.req("POST", `/api/v1/admin/flags/${targeted.id}/targets`, {
-    token: admin.token, body: { target_type: "user", user_id: users.a.id, enabled: true },
+    session: admin.session, body: { target_type: "user", user_id: users.a.id, enabled: true },
   });
 
   r = await client.req("GET", "/api/v1/flags", { token: tokens.a });
@@ -494,7 +501,7 @@ test("module gating: module:tasks flag ANDs with enablement across MCP and REST"
 
   // A enables tasks; with NO flag, behavior is exactly as before.
   await client.req("PATCH", "/api/v1/modules", {
-    token: tokens.a, body: { key: "tasks", enabled: true },
+    session: await sessionCookie(db, users.a.id), body: { key: "tasks", enabled: true },
   });
   let tools = await client.mcpList(tokens.a);
   assert.ok(tools.some((t) => t.name === "list_lists"), "tasks tools visible without a flag");
@@ -504,7 +511,7 @@ test("module gating: module:tasks flag ANDs with enablement across MCP and REST"
   // Create module:tasks, default OFF: A loses tasks everywhere, even
   // though the enablement toggle is still on.
   const flag = (await client.req("POST", "/api/v1/admin/flags", {
-    token: admin.token, body: { key: "module:tasks", default_enabled: false },
+    session: admin.session, body: { key: "module:tasks", default_enabled: false },
   })).json.flag;
   tools = await client.mcpList(tokens.a);
   assert.ok(!tools.some((t) => t.name === "list_lists"), "tasks tools gated off");
@@ -521,7 +528,7 @@ test("module gating: module:tasks flag ANDs with enablement across MCP and REST"
 
   // A user target ON for A restores tasks for A only.
   await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "user", user_id: users.a.id, enabled: true },
+    session: admin.session, body: { target_type: "user", user_id: users.a.id, enabled: true },
   });
   tools = await client.mcpList(tokens.a);
   assert.ok(tools.some((t) => t.name === "list_lists"), "tasks tools restored by user target");
@@ -531,11 +538,11 @@ test("module gating: module:tasks flag ANDs with enablement across MCP and REST"
   // Flipping the target OFF gates A again; deleting the flag restores
   // plain enablement behavior.
   await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "user", user_id: users.a.id, enabled: false },
+    session: admin.session, body: { target_type: "user", user_id: users.a.id, enabled: false },
   });
   tools = await client.mcpList(tokens.a);
   assert.ok(!tools.some((t) => t.name === "list_lists"), "tasks tools gated off again");
-  await client.req("DELETE", `/api/v1/admin/flags/${flag.id}`, { token: admin.token });
+  await client.req("DELETE", `/api/v1/admin/flags/${flag.id}`, { session: admin.session });
   tools = await client.mcpList(tokens.a);
   assert.ok(tools.some((t) => t.name === "list_lists"), "flag removal restores enablement behavior");
 });
@@ -546,26 +553,26 @@ test("account deletion removes group memberships and user flag targets", async (
   const { client, db } = await setup();
   const admin = await makeAdmin(db);
   const dana = await createUser(db, { name: "Dana", email: "dana@example.com" });
-  const danaToken = await issueToken(db, dana.id, "test");
+  const danaSession = await sessionCookie(db, dana.id);
 
   const group = (await client.req("POST", "/api/v1/admin/groups", {
-    token: admin.token, body: { name: "beta" },
+    session: admin.session, body: { name: "beta" },
   })).json.group;
   await client.req("POST", `/api/v1/admin/groups/${group.id}/members`, {
-    token: admin.token, body: { user_id: dana.id },
+    session: admin.session, body: { user_id: dana.id },
   });
   const flag = (await client.req("POST", "/api/v1/admin/flags", {
-    token: admin.token, body: { key: "doomed" },
+    session: admin.session, body: { key: "doomed" },
   })).json.flag;
   await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "user", user_id: dana.id, enabled: true },
+    session: admin.session, body: { target_type: "user", user_id: dana.id, enabled: true },
   });
   await client.req("POST", `/api/v1/admin/flags/${flag.id}/targets`, {
-    token: admin.token, body: { target_type: "group", group_id: group.id, enabled: true },
+    session: admin.session, body: { target_type: "group", group_id: group.id, enabled: true },
   });
   assert.equal(await isEnabled(db, "doomed", dana.id), true);
 
-  const del = await client.req("DELETE", "/api/v1/account", { token: danaToken });
+  const del = await client.req("DELETE", "/api/v1/account", { session: danaSession });
   assert.equal(del.status, 200);
   assert.deepEqual(await all(db, "SELECT group_id FROM core_group_members WHERE user_id = ?", dana.id), []);
   assert.deepEqual(await all(db, "SELECT id FROM core_flag_targets WHERE user_id = ?", dana.id), []);
@@ -580,17 +587,17 @@ test("account deletion removes group memberships and user flag targets", async (
 test("/admin page renders the Flags section for an admin session", async () => {
   const { app, client, db } = await setup();
   const admin = await makeAdmin(db);
-  // Create content through the API with the admin's bearer token.
+  // Create content through the API with the admin's session.
   await client.req("POST", "/api/v1/admin/flags", {
-    token: admin.token, body: { key: "page-flag", description: "Shown on /admin" },
+    session: admin.session, body: { key: "page-flag", description: "Shown on /admin" },
   });
   await client.req("POST", "/api/v1/admin/groups", {
-    token: admin.token, body: { name: "page-group" },
+    session: admin.session, body: { name: "page-group" },
   });
 
   const session = await createSession(db, admin.user.id);
   const res = await app.handle(new Request("http://test/admin", {
-    headers: { cookie: `tb_session=${session.token}` },
+    headers: { cookie: `__Host-tb_session=${session.token}` },
   }));
   assert.equal(res.status, 200);
   const html = await res.text();

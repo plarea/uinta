@@ -2,19 +2,24 @@
 // through authenticate()).
 //
 // Per-user bearer tokens. Only SHA-256 hashes are stored in
-// core_api_tokens. Tokens are issued by the seed script (local dev) and
-// by magic-link sign-in (core/magic-links.js, label "magic-link"), the
-// product's auth UX.
+// core_api_tokens. Tokens are issued by the seed script (local dev), by
+// magic-link sign-in when the token is displayed (core/magic-links.js,
+// label "magic-link"), and by POST /api/v1/tokens (the account pages).
+// A token may carry an optional expires_at (NULL = never expires);
+// authenticate() refuses expired tokens.
 //
-// Future (directory-listed MCP clients only): an OAuth 2.1 wrapper in
-// front of the same middleware, with the magic link as its login step.
-// The OAuth flow will mint access tokens into core_api_tokens (label =
-// grant type) and authenticate() will not need to change: it already
-// resolves token -> user and nothing downstream cares how the token
-// was issued. See docs/tenancy-and-auth.md.
+// OAuth 2.1 (src/oauth.js) sits in front of the same app, with the
+// magic link as its login step. OAuth access and refresh tokens are
+// NOT stored in core_api_tokens: the OAuth provider library keeps
+// them (and the grants) in its own KV namespace. oauth.js's
+// resolveExternalToken only lets tb_ tokens from this table through
+// the provider, with the same revoked/expiry checks as authenticate().
+// Either way the result is token -> user; nothing downstream cares how
+// the token was issued. See docs/tenancy-and-auth.md.
 
 import { all, first, run } from "./db.js";
-import { unauthorized } from "./errors.js";
+import { badRequest, unauthorized } from "./errors.js";
+import { pageParams } from "./pagination.js";
 
 export async function sha256Hex(text) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -31,39 +36,78 @@ export async function createUser(db, { id = null, name, email = null }) {
   return { id: res.meta.last_row_id, name, email };
 }
 
-export async function issueToken(db, userId, label = "dev") {
-  const { token } = await mintToken(db, userId, label);
+export async function issueToken(db, userId, label = "dev", options = {}) {
+  const { token } = await mintToken(db, userId, label, options);
   return token;
+}
+
+// Longest expiry a caller may ask for when minting a token.
+export const MAX_TOKEN_TTL_DAYS = 3650;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Parse the optional expiry of POST /api/v1/tokens into an ISO
+// timestamp, or null for "never expires". Two mutually exclusive
+// forms: `expires_in_days` (a positive integer) or `expires_at` (a
+// future ISO-8601 timestamp). Throws a 400 on anything else.
+export function parseTokenExpiry(body, now = new Date()) {
+  const inDays = body?.expires_in_days;
+  const at = body?.expires_at;
+  const hasDays = inDays !== undefined && inDays !== null;
+  const hasAt = at !== undefined && at !== null;
+  if (!hasDays && !hasAt) return null;
+  if (hasDays && hasAt) throw badRequest("give either expires_in_days or expires_at, not both");
+  let expires;
+  if (hasDays) {
+    if (!Number.isInteger(inDays) || inDays < 1 || inDays > MAX_TOKEN_TTL_DAYS) {
+      throw badRequest(`expires_in_days must be an integer from 1 to ${MAX_TOKEN_TTL_DAYS}`);
+    }
+    expires = new Date(now.getTime() + inDays * DAY_MS);
+  } else {
+    expires = typeof at === "string" ? new Date(at) : new Date(Number.NaN);
+    if (Number.isNaN(expires.getTime())) throw badRequest("expires_at must be an ISO-8601 timestamp");
+    if (expires.getTime() <= now.getTime()) throw badRequest("expires_at must be in the future");
+    if (expires.getTime() > now.getTime() + MAX_TOKEN_TTL_DAYS * DAY_MS) {
+      throw badRequest(`expires_at must be within ${MAX_TOKEN_TTL_DAYS} days`);
+    }
+  }
+  return expires.toISOString();
 }
 
 // Mint a token and return its record alongside the plaintext. The
 // plaintext is available exactly here, at issuance; only the hash is
-// stored, so nothing can ever display it again.
-export async function mintToken(db, userId, label = "dev") {
+// stored, so nothing can ever display it again. Mint only a token that
+// will be shown to someone: an unshown token is a live credential
+// nobody holds. options.expiresAt is an ISO timestamp or null (never).
+export async function mintToken(db, userId, label = "dev", { expiresAt = null } = {}) {
   const token = `tb_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
   const tokenHash = await sha256Hex(token);
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   await run(
     db,
-    "INSERT INTO core_api_tokens (id, user_id, token_hash, label, created_at) VALUES (?, ?, ?, ?, ?)",
-    id, userId, tokenHash, label, createdAt,
+    "INSERT INTO core_api_tokens (id, user_id, token_hash, label, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+    id, userId, tokenHash, label, createdAt, expiresAt,
   );
-  return { id, token, label, createdAt };
+  return { id, token, label, createdAt, expiresAt };
 }
 
 // A user's tokens, newest first, WITHOUT any token material: id, label,
 // timestamps only. This is all the account pages/API may ever show.
-export async function listUserTokens(db, userId) {
+// Bounded like every list (A8, #78): pageParams applies the shared
+// default 50 / max 200 window.
+export async function listUserTokens(db, userId, page = {}) {
+  const { limit, offset } = pageParams(page);
   const rows = await all(
     db,
-    `SELECT id, label, created_at, last_used_at, revoked_at FROM core_api_tokens
-      WHERE user_id = ? ORDER BY created_at DESC, id DESC`,
-    userId,
+    `SELECT id, label, created_at, last_used_at, revoked_at, expires_at FROM core_api_tokens
+      WHERE user_id = ? ORDER BY created_at DESC, id DESC
+      LIMIT ? OFFSET ?`,
+    userId, limit, offset,
   );
   return rows.map((r) => ({
     id: r.id, label: r.label, created_at: r.created_at,
     last_used_at: r.last_used_at, revoked_at: r.revoked_at,
+    expires_at: r.expires_at,
   }));
 }
 
@@ -99,16 +143,17 @@ export async function authenticate(db, request) {
   const match = /^Bearer\s+(.+)$/i.exec(header);
   if (!match) throw unauthorized();
   const tokenHash = await sha256Hex(match[1].trim());
+  const now = new Date();
   const row = await first(
     db,
     `SELECT u.id AS id, u.name AS name, u.email AS email, u.is_admin AS is_admin,
             t.id AS token_id, t.last_used_at AS last_used_at
        FROM core_api_tokens t JOIN core_users u ON u.id = t.user_id
-      WHERE t.token_hash = ? AND t.revoked_at IS NULL`,
-    tokenHash,
+      WHERE t.token_hash = ? AND t.revoked_at IS NULL
+        AND (t.expires_at IS NULL OR t.expires_at > ?)`,
+    tokenHash, now.toISOString(),
   );
   if (!row) throw unauthorized("invalid token");
-  const now = new Date();
   if (row.last_used_at === null
     || Date.parse(row.last_used_at) < now.getTime() - LAST_USED_REFRESH_MS) {
     await run(

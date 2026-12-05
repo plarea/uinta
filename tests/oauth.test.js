@@ -62,7 +62,7 @@ async function makeUser(h, { email = "tyler@example.com", calories = true } = {}
   const user = await createUser(h.db, { name: "Tyler", email });
   if (calories) await registry.setEnabled(h.db, user.id, "calories", true);
   const { token } = await createSession(h.db, user.id);
-  return { user, cookie: `tb_session=${token}` };
+  return { user, cookie: `__Host-tb_session=${token}` };
 }
 
 async function registerClient(h, origin = BASE) {
@@ -311,11 +311,15 @@ test("magic-link round trip lands back on /oauth/authorize (full continuation)",
   const mail = h.sent[h.sent.length - 1];
   const mlToken = /token=(ml_[0-9a-f]+)/.exec(mail.text ?? mail.html)[1];
 
-  const verify = await h.call(new Request(`${BASE}/auth/verify?token=${mlToken}`));
+  const verify = await h.call(new Request(`${BASE}/auth/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ token: mlToken }).toString(),
+  }));
   assert.equal(verify.status, 302);
   assert.equal(verify.headers.get("location"), next, "verify redirects to the authorize URL, query intact");
   const cookie = cookieHeaderFrom(verify);
-  assert.ok(cookie.startsWith("tb_session="), "session cookie set by verify");
+  assert.ok(cookie.startsWith("__Host-tb_session="), "session cookie set by verify");
 
   const consent = await h.call(new Request(url, { headers: { cookie } }));
   assert.equal(consent.status, 200);
@@ -428,4 +432,180 @@ test("audience stays bound: production-configured provider rejects tokens at ano
   const res = await mcpWith(h, tb, "tools/list", undefined, STAGING);
   assert.equal(res.res.status, 401,
     "a valid tb_ token at a foreign origin is still rejected — the fix binds audiences per deployment, it does not loosen them");
+});
+
+// ---------------------------------------------------------------------------
+// Issue #39 (H1): OAuth access tokens are DATA-PLANE ONLY. Dynamic client
+// registration and CIMD are open, so any client the user approves once
+// holds a token; that token must never mint tb_ tokens, delete the
+// account, change module enablement, or reach the admin API, and a grant
+// approved WITHOUT the `toolbox` scope must open nothing at all.
+
+async function oauthAccessToken(h, cookie, { scopes, origin = BASE } = {}) {
+  const client = await registerClient(h, origin);
+  const { verifier, challenge } = pkce();
+  const { handle, consentCookie } = await getConsent(h, client.client_id, challenge, cookie, origin);
+  const decision = await postDecision(h, {
+    handle, consentCookie, sessionCookie: cookie, decision: "approve", scopes, origin,
+  });
+  assert.equal(decision.status, 302);
+  const code = new URL(decision.headers.get("location")).searchParams.get("code");
+  assert.ok(code, "an authorization code came back");
+  return exchangeCode(h, client.client_id, code, verifier, origin);
+}
+
+async function rest(h, method, path, token, { body, origin = BASE, headers = {} } = {}) {
+  const res = await h.call(new Request(`${origin}${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${token}`,
+      // The page header proves it is the bearer, not CSRF, that is refused.
+      "x-toolbox-page": "1",
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      ...headers,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }));
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not JSON */ }
+  return { res, status: res.status, json };
+}
+
+async function makeAdminUser(h, email = "owner@example.com") {
+  const made = await makeUser(h, { email });
+  const { run } = await import("../src/core/db.js");
+  await run(h.db, "UPDATE core_users SET is_admin = 1 WHERE id = ?", made.user.id);
+  return made;
+}
+
+async function mcpWithRaw(h, token) {
+  return h.call(new Request(`${BASE}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  }));
+}
+
+test("H1: an OAuth token cannot mint tokens, delete the account, toggle modules, or use the admin API", async () => {
+  const h = await harness();
+  const { user, cookie } = await makeAdminUser(h);
+  const tokens = await oauthAccessToken(h, cookie, { scopes: ["toolbox", "offline_access"] });
+  assert.ok(tokens.scope.split(" ").includes("toolbox"), "the grant HAS the toolbox scope: the refusal below is about the credential kind");
+  const { all } = await import("../src/core/db.js");
+  const tbBefore = (await all(h.db, "SELECT id FROM core_api_tokens WHERE user_id = ?", user.id)).length;
+
+  const attempts = [
+    ["POST", "/api/v1/tokens", { label: "forever" }],
+    ["GET", "/api/v1/tokens", undefined],
+    ["DELETE", "/api/v1/tokens/some-id", undefined],
+    ["DELETE", "/api/v1/account", undefined],
+    ["GET", "/api/v1/account", undefined],
+    ["GET", "/api/v1/account/sessions", undefined],
+    ["DELETE", "/api/v1/account/sessions/some-id", undefined],
+    ["POST", "/api/v1/account/sessions/revoke-all", {}],
+    ["PATCH", "/api/v1/modules", { key: "tasks", enabled: true }],
+    ["GET", "/api/v1/admin/users", undefined],
+    ["GET", "/api/v1/admin/overview", undefined],
+    ["PATCH", "/api/v1/admin/settings", { signups_enabled: false }],
+    ["POST", "/api/v1/admin/invites", { emails: ["x@example.com"] }],
+    ["GET", "/api/v1/admin/flags", undefined],
+  ];
+  for (const [method, path, body] of attempts) {
+    const r = await rest(h, method, path, tokens.access_token, { body });
+    assert.ok(r.status === 401 || r.status === 403, `${method} ${path} with an OAuth token: got ${r.status}`);
+  }
+
+  // Nothing happened: no tb_ token minted, the account still exists,
+  // module enablement unchanged.
+  assert.equal((await all(h.db, "SELECT id FROM core_api_tokens WHERE user_id = ?", user.id)).length, tbBefore,
+    "no permanent tb_ token was minted");
+  assert.equal((await all(h.db, "SELECT id FROM core_users WHERE id = ?", user.id)).length, 1, "the account survives");
+  assert.deepEqual(await registry.enabledKeys(h.db, user.id), ["calories"], "module enablement untouched");
+
+  // The data plane still works with the same token.
+  assert.equal((await rest(h, "GET", "/api/v1/today", tokens.access_token)).status, 200);
+  assert.equal((await mcpWith(h, tokens.access_token)).res.status, 200);
+});
+
+test("H1: a grant approved with only offline_access is rejected on /mcp and on every data route", async () => {
+  const h = await harness();
+  const { cookie } = await makeAdminUser(h);
+  const tokens = await oauthAccessToken(h, cookie, { scopes: ["offline_access"] });
+  assert.ok(!tokens.scope.split(" ").includes("toolbox"), "the grant lacks the toolbox scope");
+
+  // /mcp: 403 insufficient_scope with a re-authorize challenge.
+  const mcp = await mcpWithRaw(h, tokens.access_token);
+  assert.equal(mcp.status, 403);
+  assert.equal((await mcp.json()).error.code, "insufficient_scope");
+  const challenge = mcp.headers.get("www-authenticate") ?? "";
+  assert.ok(challenge.includes('error="insufficient_scope"') && challenge.includes('scope="toolbox"'), challenge);
+
+  // Module REST routes and the other data routes: same 403.
+  for (const [method, path] of [
+    ["GET", "/api/v1/today"],
+    ["GET", "/api/v1/tools"],
+    ["GET", "/api/v1/modules"],
+    ["GET", "/api/v1/flags"],
+    ["GET", "/api/v1/tasks/lists"],
+  ]) {
+    const r = await rest(h, method, path, tokens.access_token);
+    assert.equal(r.status, 403, `${method} ${path}`);
+    assert.equal(r.json.error.code, "insufficient_scope", `${method} ${path}`);
+    assert.ok((r.res.headers.get("www-authenticate") ?? "").includes("insufficient_scope"));
+  }
+
+  // And still nothing on the account plane.
+  const mint = await rest(h, "POST", "/api/v1/tokens", tokens.access_token, { body: {} });
+  assert.ok(mint.status === 401 || mint.status === 403);
+});
+
+test("H1: an OAuth token bound to another deployment's audience is rejected on REST", async () => {
+  const STAGING_BASE = "https://staging.toolbox.txe.app";
+  const h = await harness();
+  const { cookie } = await makeUser(h);
+  const tokens = await oauthAccessToken(h, cookie, { scopes: ["toolbox"] });
+  assert.equal((await rest(h, "GET", "/api/v1/today", tokens.access_token)).status, 200, "valid at its own origin");
+
+  // A second deployment sharing the same KV and DB: the token's
+  // audience is the production origin, so staging must refuse it.
+  const env2 = { ...h.env, APP_BASE_URL: STAGING_BASE };
+  delete env2.OAUTH_PROVIDER;
+  const provider2 = createOAuthProvider(env2);
+  const ctx = { waitUntil() {}, passThroughOnException() {} };
+  const res = await provider2.fetch(new Request(`${STAGING_BASE}/api/v1/today`, {
+    headers: { authorization: `Bearer ${tokens.access_token}` },
+  }), env2, ctx);
+  assert.equal(res.status, 401, "audience mismatch is refused on the REST path");
+});
+
+test("H1: the consent page states exactly what each scope grants", async () => {
+  const h = await harness();
+  const { cookie } = await makeUser(h);
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const { html } = await getConsent(h, client.client_id, challenge, cookie);
+  assert.match(html, /cannot create API tokens/i);
+  assert.match(html, /change your account/i);
+  assert.match(html, /admin/i);
+  assert.match(html, /refresh token/i);
+  assert.ok(!html.includes("use your enabled Toolbox modules"), "the old vague copy is gone");
+});
+
+test("H1: tb_ tokens keep the data plane and lose the account plane", async () => {
+  const h = await harness();
+  const { user } = await makeAdminUser(h, "tbadmin@example.com");
+  const tb = await issueToken(h.db, user.id, "test");
+  // Data plane: works on /mcp and module REST.
+  assert.equal((await mcpWith(h, tb)).res.status, 200);
+  assert.equal((await rest(h, "GET", "/api/v1/today", tb)).status, 200);
+  // Account/admin plane: refused even for an admin's own tb_ token.
+  for (const [method, path, body] of [
+    ["POST", "/api/v1/tokens", { label: "x" }],
+    ["DELETE", "/api/v1/account", undefined],
+    ["PATCH", "/api/v1/modules", { key: "tasks", enabled: true }],
+    ["GET", "/api/v1/admin/users", undefined],
+  ]) {
+    assert.equal((await rest(h, method, path, tb, { body })).status, 401, `${method} ${path}`);
+  }
 });

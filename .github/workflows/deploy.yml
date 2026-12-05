@@ -91,8 +91,18 @@ jobs:
 
       - run: npm ci --ignore-scripts
 
-      - name: Run tests before deploying
-        run: npm test
+      # Verify runs the identical gate as CI (issues #63, #64, #57):
+      # `npm run check` (lint + typecheck + test) plus the wrangler
+      # bundle build of the real entry point. Until #64 this job ran
+      # only `npm test`, so a lint/type/bundle failure could merge
+      # green in CI's terms yet was never re-checked here — and,
+      # worse, CI failures in those dimensions never blocked a deploy
+      # that started from a manual dispatch.
+      - name: Lint, typecheck, test before deploying
+        run: npm run check
+
+      - name: Bundle src/worker.js (dry run, both templates)
+        run: bash scripts/bundle-check.sh
 
   # Detect whether any Terraform input changed in this push. On manual
   # dispatch there is no base to diff against, so infra always runs.

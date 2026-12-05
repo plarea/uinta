@@ -98,14 +98,20 @@ test("full login flow through the outbox: request, read, verify, session works",
 
   // Redeem exactly like scripts/smoke.mjs does: JSON accept for the
   // token + session cookie, then the account API with the cookie.
-  const verify = await raw(app, "GET", link.replace("http://localhost:8791", ""), {
+  // The emailed link is a GET confirmation page (it must not consume
+  // the link); the smoke script then POSTs the token to redeem it.
+  const linkUrl = new URL(link);
+  const peek = await raw(app, "GET", linkUrl.pathname + linkUrl.search, { headers: { accept: "application/json" } });
+  assert.equal(peek.status, 200);
+  const verify = await raw(app, "POST", "/auth/verify", {
+    body: { token: linkUrl.searchParams.get("token") },
     headers: { accept: "application/json" },
   });
   assert.equal(verify.status, 200);
   assert.equal(verify.json.ok, true);
   assert.equal(verify.json.email, email);
   const cookie = (verify.headers.get("set-cookie") ?? "").split(";")[0];
-  assert.ok(cookie.startsWith("tb_session="), "verify sets the session cookie");
+  assert.ok(cookie.startsWith("__Host-tb_session="), "verify sets the session cookie");
 
   const account = await raw(app, "GET", "/api/v1/account", { headers: { cookie } });
   assert.equal(account.status, 200);
@@ -199,4 +205,33 @@ test("rendering production with the guard passes; the guard trips on the staging
 
 test("render fails on unresolved placeholders", () => {
   assert.throws(() => renderTemplate(prodTemplate, { D1_DATABASE_ID: "x" }), /unresolved placeholder/);
+});
+
+// ---------- workers.dev entry points (issue #54) ----------
+// The staging template has always set workers_dev = false; production
+// must too, or the Worker also serves at toolbox.<account>.workers.dev
+// — a second entry point where APP_BASE_URL and the OAuth resource
+// point at toolbox.txe.app. preview_urls = false closes the per-version
+// URLs the same way. These guards keep the settings from silently
+// disappearing from the templates again.
+
+const committedConfig = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+
+test("production template and committed wrangler.toml disable workers.dev and preview URLs", () => {
+  for (const [label, text] of [["wrangler.toml.template", prodTemplate], ["wrangler.toml", committedConfig]]) {
+    assert.ok(text.includes("workers_dev = false"), `${label} must set workers_dev = false`);
+    assert.ok(text.includes("preview_urls = false"), `${label} must set preview_urls = false`);
+  }
+  assert.ok(stagingTemplate.includes("workers_dev = false"),
+    "staging template must keep workers_dev = false");
+});
+
+test("rendered production and staging configs keep the workers.dev settings", () => {
+  const prod = renderTemplate(prodTemplate,
+    { D1_DATABASE_ID: "d1-id", KV_NAMESPACE_ID: "kv-id" }, { forbid: "TEST_OUTBOX" });
+  assert.ok(prod.includes("workers_dev = false"), "production render must keep workers_dev = false");
+  assert.ok(prod.includes("preview_urls = false"), "production render must keep preview_urls = false");
+  const staging = renderTemplate(stagingTemplate,
+    { STAGING_D1_DATABASE_ID: "d1-id", STAGING_KV_NAMESPACE_ID: "kv-id" });
+  assert.ok(staging.includes("workers_dev = false"), "staging render must keep workers_dev = false");
 });

@@ -102,14 +102,18 @@ enabled, so tenant isolation is easy to try by hand.
 Sign-in is by **magic link** — no passwords. `POST /auth/magic-link`
 with an email always returns the same generic `200` (no account
 enumeration), emails a single-use link that expires in 15 minutes, and
-opening it (`GET /auth/verify`) find-or-creates your user and shows a
-bearer token exactly once. Only SHA-256 hashes of the link token, the
+opening it (`GET /auth/verify`) only shows a "Continue signing in" page
+and does **not** use the link, so mail scanners that pre-fetch links
+cannot burn it. Confirming (`POST /auth/verify`) claims the link,
+find-or-creates your user, and shows a bearer token exactly once. Only SHA-256 hashes of the link token, the
 API token, and the session token are ever stored (`core_magic_links`,
 `core_api_tokens`, `core_sessions`).
 
 Verify also starts a **browser session** (30-day `HttpOnly` cookie),
 which powers the account page at `/connect`: module toggles, and
-listing / minting / revoking API tokens (`/api/v1/tokens`). API and
+listing / minting / revoking API tokens (`/api/v1/tokens`); those
+account, token, module-toggle and admin endpoints take the browser
+session only. Data-plane API and
 MCP requests authenticate with `Authorization: Bearer <token>` —
 either a per-user `tb_` token (per-user, revocable) or an **OAuth 2.1
 access token**: OAuth is provided by Cloudflare's

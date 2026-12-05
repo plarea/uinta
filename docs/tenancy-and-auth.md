@@ -46,12 +46,13 @@ user has turned on. Enablement gates everything:
 
 ### Managing enablement
 
-- `GET /api/v1/modules` (authenticated) returns the full module
-  catalogue for the caller:
+- `GET /api/v1/modules` (a data credential or the session) returns the
+  full module catalogue for the caller:
   `{ "modules": [{ "key", "name", "description", "implemented", "enabled" }] }`.
   `name`/`description` come from the module definitions; `enabled` is
   this user's state.
-- `PATCH /api/v1/modules` (authenticated) with
+- `PATCH /api/v1/modules` (**browser session only**, with the
+  `X-Toolbox-Page` header) with
   `{ "key": "<module key>", "enabled": true|false }` toggles one module
   for the caller and returns the updated entry as `{ "module": {...} }`.
   It is idempotent. An unknown key is a `404 module_not_found`; a
@@ -60,12 +61,13 @@ user has turned on. Enablement gates everything:
 - `GET /tools` is a public page (it serves only a static shell; all
   data flows through the authenticated endpoints above). When the
   browser is signed in, the page loads through the session cookie (see
-  "Browser sessions"); otherwise the user pastes their bearer token,
-  or arrives with it in the URL fragment (`/tools#token=...`, which
-  the magic-link verify page links to; the fragment is never sent to
-  the server). The page lists one checkbox per module and PATCHes on
+  "Browser sessions"); otherwise the user pastes their bearer token. No token is ever read
+  from (or placed in) a URL or fragment: history and sync would keep
+  it. The page lists one checkbox per module and PATCHes on
   toggle. A pasted token lives only in page memory — no web storage,
-  and the page never reads or writes cookies itself.
+  and the page never reads or writes cookies itself. A pasted token is
+  **read-only** (it can list modules, nothing more): toggling and
+  token management need the session, and verify always starts one.
 
 ### New-user default
 
@@ -76,21 +78,75 @@ later never resets or re-enables anything the user has since changed.
 
 ## Authentication
 
-There are three credential kinds, all resolving to the same user, and
-module enablement (above) is the only permission layer for all of
-them:
+There are three credential kinds, all resolving to the same user, but
+they are NOT interchangeable (issue #39, #56):
 
 1. **Bearer tokens** (`tb_…`) — the original API credential, resolved
-   by `authenticate()` in `src/core/auth.js`.
+   by `authenticate()` in `src/core/auth.js`. Data plane only.
 2. **OAuth 2.1 access tokens** — issued by the OAuth provider
-   (below); accepted everywhere a bearer token is.
-3. **Browser sessions** — a cookie for the account pages, accepted
-   only by the account endpoints (`/api/v1/modules`, `/api/v1/tokens`).
+   (below). Data plane only, and only with the `toolbox` scope and
+   this deployment's audience.
+3. **Browser sessions** — a cookie for the pages. The ONLY credential
+   for the account, token-management, module-toggle and admin
+   endpoints.
 
-The public routes are `GET /health`, `POST /auth/magic-link`,
-`GET /auth/verify`, `POST /auth/logout`, `GET /tools`, and
-`GET /connect` (page shells that hold no user data themselves; all
-data flows through the authenticated endpoints).
+Dynamic client registration and client ID metadata documents are
+open, so any client a user approves once holds a token. That is why
+OAuth (and `tb_`) credentials are confined to the **data plane**: a
+connected assistant cannot persist itself by minting a never-expiring
+token, delete the account, change module enablement, or take over the
+owner's admin plane.
+
+### The route table and auth classes
+
+`src/app.js` builds one route table (`src/core/routes.js`). Every
+entry is `{ method, path | pattern, auth, handler }` and `auth`
+DECLARES the class; nothing depends on where a branch sits. A request
+is matched to exactly one route (a test asserts no two routes claim
+the same request), and the declared class alone decides which
+credentials may reach it:
+
+| Class | Accepts | Routes |
+| --- | --- | --- |
+| `public` | no credential | `GET /health`, `POST /auth/magic-link`, `GET` + `POST /auth/verify`, `POST /auth/logout`, `POST /invite/:token/accept`, `GET /invite/:token`, the page shells `GET /`, `/account`, `/tools`, `/connect`, `/admin`, `/docs`, `/llms.txt`, and `GET /__test__/outbox` only when `TEST_OUTBOX=1` |
+| `session` | the browser session cookie only; non-GET also needs `X-Toolbox-Page: 1` | `GET\|POST /api/v1/tokens`, `DELETE /api/v1/tokens/:id`, `PATCH /api/v1/modules`, `/api/v1/account` and `/api/v1/account/*` |
+| `session`\|`data` | either | `GET /api/v1/modules`, `GET /api/v1/flags` (the pages read them with the cookie, assistants with a token) |
+| `data` | a `tb_` token, or an OAuth token with the `toolbox` scope and this deployment's audience; never the cookie | `/mcp`, `GET /api/v1/tools`, every module REST route (plus the module-enablement gate) |
+| `admin` | session + `is_admin`; never any bearer | `/api/v1/admin/*` |
+
+The public page shells hold no user data: each renders per the
+caller's session or gates inside its own handler (`/admin` is 404 for
+non-admins). The exact public set is pinned by a test
+(`tests/routes.test.js`); adding a public route is a deliberate edit
+there. (The provider's own public endpoints, `/oauth/*` and
+`/.well-known/*`, are served before the app and are outside this
+table; `/oauth/authorize` is session-gated by `src/oauth.js`.) Unknown paths answer `401` without a credential and a `404
+route_not_found` with a data credential, so they never confirm which
+paths exist.
+
+**Decision: `tb_` tokens do not keep account or admin powers.** A
+`tb_` token is what gets pasted into an assistant's connector config;
+if it could mint tokens, delete the account or call the admin API, one
+leaked config would be a full account (and, for the owner, service)
+takeover. So tokens are data-plane credentials like OAuth tokens, and
+the account, token, module-toggle and admin endpoints are
+session-only. A bearer on those routes is `401 unauthorized` (even the
+owner's own, valid `tb_` token), and an OAuth token likewise. A
+programmatic admin workflow (e.g. debugging the service over REST) no
+longer works with a plain token; the intended replacement is a
+separate, explicitly admin-scoped credential type that is never handed
+to an assistant. That needs a schema change (a scope column on
+`core_api_tokens`) and is tracked as a follow-up.
+
+The OAuth `toolbox` scope is enforced by the app, not the provider:
+`requiredScopes` on the provider does not block `/mcp` for a grant
+approved without it (reproduced against `@cloudflare/workers-oauth-provider`
+1.4.0). `apiHandler` in `src/oauth.js` (the `/mcp` path) and
+`userFromOAuthToken` in `src/app.js` (the REST path) both require
+`toolbox` and answer `403 insufficient_scope` with a
+`WWW-Authenticate: Bearer error="insufficient_scope"` challenge so
+clients can re-authorize. The REST path also checks the token's
+audience against the deployment's own origin (`resourceFromEnv`).
 
 ### Bearer tokens
 
@@ -101,6 +157,13 @@ data flows through the authenticated endpoints).
   tokens return `401` with the standard error shape
   (`{ "error": { "code": "unauthorized", "message": "..." } }`).
 - Tokens can be revoked by setting `revoked_at`.
+- Tokens may expire: `core_api_tokens.expires_at` (migration
+  `0016_token_expiry.sql`) is nullable, `NULL` meaning never (every
+  token minted before the migration). `authenticate()` refuses a token
+  whose `expires_at` is at or before now, with the same `401
+  invalid token` as an unknown or revoked one. The OAuth provider's
+  `resolveExternalToken` (`src/oauth.js`) applies the same predicate,
+  so an expired `tb_` token is refused on `/mcp` and REST alike.
 - `authenticate()` only resolves token → user. It does not care how the
   token was issued, and nothing downstream changes when a new issuance
   path is added.
@@ -125,25 +188,44 @@ There are no passwords. Email is the identity proof
 3. Rate limits: at most 5 links per email per hour and 20 per request
    IP per hour. Over the limit the response is still the generic 200,
    but nothing is created or sent.
-4. `GET /auth/verify?token=...` hashes and looks up the token. Unknown,
-   expired, and already-used tokens all get the same error page
-   ("invalid or expired", no oracle detail). On success the link is
-   marked used (single use, claimed atomically), the user is found by
-   email in `core_users` or created (name = email local part), and a
-   normal API token is issued via `issueToken()` with label
-   `magic-link`, shown exactly once: an HTML page with copy-paste
-   instructions for the assistant's config, or JSON
-   (`{ ok, email, token }`) when the request asks for JSON
-   (`Accept: application/json`). JSON errors use the standard error
-   shape (`invalid_magic_link`). (With
-   `Accept: application/json` the verify response is JSON instead —
-   `{ ok, email, token }` — for programmatic clients; the error cases
-   return the standard error shape with code `invalid_magic_link`.)
+4. `GET /auth/verify?token=...` hashes and looks up the token but does
+   **not** claim it, create a session, or issue anything: mail
+   security scanners (Outlook Safe Links, Mimecast, ...) pre-fetch GET
+   links, and a GET that consumed the link would burn it or hand the
+   scanner the session. It renders a "Continue signing in as <email>"
+   page whose form `POST`s the token to `/auth/verify` (the same
+   GET-page / POST-accept pattern as invites). Unknown, expired, and
+   already-used tokens all get the same error page ("invalid or
+   expired", no oracle detail). Any number of GETs leave the link
+   redeemable. With `Accept: application/json` the GET returns
+   `{ ok, email, redeem: { method, path } }` (still without claiming).
+   `POST /auth/verify` redeems: the token is read from a form field
+   (`application/x-www-form-urlencoded`, what the page posts) or a JSON
+   body (`{ "token": "ml_..." }`). On success the link is marked used
+   (single use, claimed atomically), the user is found by email in
+   `core_users` or created (name = email local part), and a normal API
+   token is issued via `issueToken()` with label `magic-link`, shown
+   exactly once: an HTML page with copy-paste instructions for the
+   assistant's config, or JSON (`{ ok, email, token }`) when the
+   request asks for JSON (`Accept: application/json`). **Programmatic
+   clients** therefore `GET` the emailed link only if they want to
+   validate it, and `POST /auth/verify` with `Content-Type:
+   application/json`, `Accept: application/json` and `{ "token": ... }`
+   to sign in. JSON errors use the standard error shape
+   (`invalid_magic_link`). Both responses are `Cache-Control: no-store`.
    If the verify created the user, the `calories` module is enabled
    for them by default (see "New-user default" above), and the HTML
-   page links to `/tools#token=<the issued token>` ("Choose your
-   tools") so they can adjust module enablement right away.
-5. Verify **also starts a browser session** (below) and sets its
+   page links to plain `/tools` ("Choose your tools"; the session
+   cookie signs that page in) so they can adjust module enablement
+   right away.
+   **A token is minted only when it is displayed**: the JSON response
+   and the no-`next` token page. A redemption with a `next`
+   continuation creates the session and redirects, and mints no
+   `tb_` token at all (an unshown token would be a live credential
+   nobody holds). Magic-link tokens expire after 90 days
+   (`MAGIC_LINK_TOKEN_TTL_DAYS`); the page and the JSON response
+   (`expires_at`) say when.
+5. Redeeming **also starts a browser session** (below) and sets its
    cookie on the response — the token page is otherwise unchanged.
 6. `POST /auth/magic-link` accepts an optional `next`: a same-origin
    continuation path, stored on the link row. When present and valid,
@@ -161,38 +243,47 @@ Tokens are also still issued out-of-band for local dev
 
 ### Browser sessions
 
-For the browser pages (`/connect`, `/tools`), a session replaces the
-pasted token (`src/core/sessions.js`, migration `0004_sessions.sql`):
+For the browser pages (`/connect`, `/tools`, `/account`, `/admin`), a
+session replaces the pasted token (`src/core/sessions.js`, migration
+`0004_sessions.sql`):
 
 - A session is a random token (`ts_` + 256 bits); only its SHA-256
-  hash is stored in `core_sessions`, with a 30-day expiry and a
-  `revoked_at` for logout. Sessions are created only by magic-link
-  verify.
-- The cookie is `tb_session`: `HttpOnly; Secure; SameSite=Lax;
-  Path=/`, 30-day `Max-Age`.
-- `POST /auth/logout` revokes the current session and clears the
-  cookie. It is idempotent and needs no auth (a stale cookie must
-  always be clearable).
-- The account endpoints accept the session cookie in place of a
-  bearer token. As a CSRF guard, non-GET requests authenticated by
+  hash is stored in `core_sessions`, with a 30-day absolute expiry, a
+  14-day idle timeout (`last_seen_at`, refreshed at most every 5
+  minutes on use) and a `revoked_at` for logout. Sessions are created
+  only by magic-link verify.
+- The cookie is `__Host-tb_session`: `HttpOnly; Secure; SameSite=Lax;
+  Path=/` with no `Domain` (the `__Host-` prefix makes browsers
+  refuse it otherwise, so a sibling subdomain cannot plant it),
+  30-day `Max-Age`. The legacy name `tb_session` is still accepted
+  when reading, during the transition; it is never issued.
+- `POST /auth/logout` revokes the current session and clears both
+  cookie names. It is idempotent and needs no auth (a stale cookie
+  must always be clearable).
+- The `session` and `admin` classes accept the session cookie, and
+  nothing else. As a CSRF guard, non-GET requests authenticated by
   cookie must carry the header `X-Toolbox-Page: 1` (the pages set it;
-  `SameSite=Lax` is the second layer). Bearer-authenticated requests
-  are unaffected. Sessions are **not** accepted on module routes or
-  `/mcp` — those are API surfaces, not browser ones.
+  `SameSite=Lax` is the second layer). Sessions are **not** accepted
+  on module routes or `/mcp` — those are API surfaces, not browser
+  ones (and `GET /api/v1/modules` / `/api/v1/flags` take either).
 
 ### Account endpoints: API token management
 
 `GET /api/v1/tokens` lists the caller's tokens as
-`{ "tokens": [{ "id", "label", "created_at", "revoked_at" }] }` —
+`{ "tokens": [{ "id", "label", "created_at", "last_used_at", "revoked_at", "expires_at" }] }` —
 metadata only, never any token material (only hashes exist server-side
 anyway). `POST /api/v1/tokens` with `{ "label": "..." }` (optional,
 default `"api"`, max 80 chars) mints a `tb_` token and returns the
-plaintext exactly once, in that `201` response.
+plaintext exactly once, in that `201` response, together with
+`expires_at`. The body may also carry an optional expiry, either
+`"expires_in_days": <integer 1–3650>` or `"expires_at": "<future
+ISO-8601 timestamp, within 3650 days>"` (not both); omitted means the
+token never expires. Anything else is a `400 validation_error`.
 `DELETE /api/v1/tokens/<id>` revokes one of the caller's tokens; it is
 idempotent, and another user's id returns `404 token_not_found`, like
-any nonexistent id. These endpoints accept either a bearer token or
-the session cookie (with the CSRF header rule above). The tenant is
-always the credential's user.
+any nonexistent id. These endpoints accept the **session cookie only**
+(with the CSRF header rule above); no bearer or OAuth token can mint,
+list or revoke tokens. The tenant is always the session's user.
 
 `GET /connect` is the account page: signed out, it renders the email
 form (which requests a magic link with `next=/connect`, or with the
@@ -222,29 +313,35 @@ namespace (hashed tokens, encrypted props, managed by the library).
   unauthenticated MCP request gets the provider's `401` with a
   `WWW-Authenticate` challenge naming the resource metadata — where
   MCP clients start sign-in. REST accepts OAuth tokens at the app
-  layer (`env.OAUTH_PROVIDER.unwrapToken` in `src/app.js`), so an
-  OAuth token works identically on `/api/v1/*` and `/mcp` without the
-  provider's challenge shadowing the cookie-authenticated account
-  endpoints.
+  layer (`env.OAUTH_PROVIDER.unwrapToken` in `src/app.js`) on the
+  data-plane routes only (scope and audience checked, above), so an
+  OAuth token works identically on the module routes and `/mcp`
+  without the provider's challenge shadowing the cookie-authenticated
+  account endpoints, and is refused on the account, token,
+  module-toggle and admin routes.
 - **Sign-in inside OAuth is the magic link**: with no browser session,
   `/oauth/authorize` redirects to `/connect` with the full authorize
   URL as the continuation; it travels through the magic link's `next`
   (above) and verify lands the browser back on `/oauth/authorize`
   with a session. With a session, the authorize endpoint renders a
   consent page (client name from its registration/CIMD metadata, the
-  requested scopes, the account email, and the currently enabled
-  modules). Approve completes the authorization; deny redirects to
-  the client with `error=access_denied`.
+  requested scopes with what each one grants, the account email, and
+  the currently enabled modules). Approve completes the authorization;
+  deny redirects to the client with `error=access_denied`.
 - **Grant props** are `{ "userId", "email" }`. The API handler
   resolves the user from `userId` and runs the app's post-auth
   surface; module enablement remains the permission layer.
-- **Scopes**: `toolbox` (required — the suite is one resource) and
-  `offline_access` (refresh tokens; the library also issues refresh
-  tokens on code exchange by default). Per-module scopes were
+- **Scopes**: `toolbox` (required — it is the scope that opens the
+  data plane; without it every data route and `/mcp` answer `403
+  insufficient_scope`) and `offline_access` (refresh tokens; the
+  library also issues refresh tokens on code exchange by default; it
+  grants no access on its own). Per-module scopes were
   considered and rejected: enablement already gates modules per user,
   for every credential kind.
 - **`tb_` coexistence (hard rule)**: existing bearer tokens keep
-  working on `/mcp` and `/api/v1/*` exactly as before. They are not
+  working on `/mcp` and the data-plane REST routes exactly as before
+  (they lost the account and admin powers they briefly had, issue
+  #39). They are not
   in the provider's token format, so the provider passes them to
   `resolveExternalToken`, which validates them against
   `core_api_tokens` (same hash check as `authenticate()`) and returns

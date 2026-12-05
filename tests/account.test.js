@@ -39,33 +39,36 @@ async function raw(app, method, path, { headers = {}, body } = {}) {
   return { status: res.status, headers: res.headers, text, json };
 }
 
-const cookieOf = (token) => ({ cookie: `tb_session=${token}` });
-const pageOf = (token) => ({ cookie: `tb_session=${token}`, "x-toolbox-page": "1" });
+const cookieOf = (token) => ({ cookie: `__Host-tb_session=${token}` });
+const pageOf = (token) => ({ cookie: `__Host-tb_session=${token}`, "x-toolbox-page": "1" });
 const bearerOf = (token) => ({ authorization: `Bearer ${token}` });
 
-test("GET /api/v1/account: bearer and session both work, anonymous is 401, shape is exact", async () => {
+test("GET /api/v1/account: session works, bearer and anonymous are 401, shape is exact", async () => {
   const { db, app, users, tokens } = await setup();
   // Give A an email + known created_at by updating the seeded row.
   await run(db, "UPDATE core_users SET email = ? WHERE id = ?", "a@example.com", users.a.id);
 
+  // The account API is session-only (issue #39): a VALID tb_ token is
+  // refused, with the standard error shape.
   const viaBearer = await raw(app, "GET", "/api/v1/account", { headers: bearerOf(tokens.a) });
-  assert.equal(viaBearer.status, 200);
-  assert.deepEqual(Object.keys(viaBearer.json).sort(), ["created_at", "email", "id", "is_admin"]);
-  assert.equal(viaBearer.json.id, users.a.id);
-  assert.equal(viaBearer.json.email, "a@example.com");
-  assert.equal(viaBearer.json.is_admin, false);
-  assert.match(viaBearer.json.created_at, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(viaBearer.status, 401);
+  assert.equal(viaBearer.json.error.code, "unauthorized");
 
   const session = await createSession(db, users.a.id);
   const viaCookie = await raw(app, "GET", "/api/v1/account", { headers: cookieOf(session.token) });
   assert.equal(viaCookie.status, 200);
+  assert.deepEqual(Object.keys(viaCookie.json).sort(), ["created_at", "email", "id", "is_admin"]);
   assert.equal(viaCookie.json.id, users.a.id);
+  assert.equal(viaCookie.json.email, "a@example.com");
+  assert.equal(viaCookie.json.is_admin, false);
+  assert.match(viaCookie.json.created_at, /^\d{4}-\d{2}-\d{2}T/);
 
   assert.equal((await raw(app, "GET", "/api/v1/account")).status, 401);
   assert.equal((await raw(app, "GET", "/api/v1/account", { headers: bearerOf("tb_nope") })).status, 401);
 
   // B sees only B's account.
-  const bView = await raw(app, "GET", "/api/v1/account", { headers: bearerOf(tokens.b) });
+  const bSess = await createSession(db, users.b.id);
+  const bView = await raw(app, "GET", "/api/v1/account", { headers: cookieOf(bSess.token) });
   assert.equal(bView.json.id, users.b.id);
 });
 
@@ -89,10 +92,9 @@ test("sessions API: list marks the current session and exposes no token material
     assert.deepEqual(Object.keys(s).sort(), ["created_at", "current", "expires_at", "id"]);
   }
 
-  // Bearer auth has no current session.
+  // Bearer auth is not accepted here at all (session-only, issue #39).
   const viaBearer = await raw(app, "GET", "/api/v1/account/sessions", { headers: bearerOf(tokens.a) });
-  assert.equal(viaBearer.status, 200);
-  assert.ok(viaBearer.json.sessions.every((s) => s.current === false));
+  assert.equal(viaBearer.status, 401);
 
   // Another user's sessions are not listed.
   const bSession = await createSession(db, users.b.id);
@@ -172,7 +174,7 @@ test("DELETE /api/v1/account: cascade removes everything of A's and nothing of B
   await run(db, `INSERT INTO core_magic_links (id, email, token_hash, created_at, expires_at, request_ip)
     VALUES (?, 'b@example.com', ?, ?, ?, NULL)`, crypto.randomUUID(), "hash-b", now, now);
   const aSession = await createSession(db, A);
-  await createSession(db, B);
+  const bSession = await createSession(db, B);
   // OAuth KV: grants + tokens for both users, plus an unrelated client key.
   await kv.put(`grant:${A}:g1`, "{}");
   await kv.put(`token:${A}:g1:t1`, "{}");
@@ -214,7 +216,7 @@ test("DELETE /api/v1/account: cascade removes everything of A's and nothing of B
   assert.equal(await countFor("cal_entries", B), 1);
   assert.equal(await countFor("task_lists", B), 1);
   assert.equal(await countFor("maint_assets", B), 1);
-  assert.equal((await raw(app, "GET", "/api/v1/account", { headers: bearerOf(tokens.b) })).status, 200);
+  assert.equal((await raw(app, "GET", "/api/v1/account", { headers: cookieOf(bSession.token) })).status, 200);
   assert.equal((await raw(app, "GET", "/api/v1/today", { headers: bearerOf(tokens.b) })).status, 200);
 });
 
@@ -296,9 +298,12 @@ test("token last_used_at: stamped on use, null before", async () => {
   // A fresh token that has never authenticated.
   const { mintToken } = await import("../src/core/auth.js");
   const fresh = await mintToken(db, users.a.id, "fresh");
-  const before = await raw(app, "GET", "/api/v1/tokens", { headers: bearerOf(tokens.a) });
+  // Prime the calling token (used on a data route), then list via session.
+  assert.equal((await raw(app, "GET", "/api/v1/modules", { headers: bearerOf(tokens.a) })).status, 200);
+  const sess = await createSession(db, users.a.id);
+  const before = await raw(app, "GET", "/api/v1/tokens", { headers: cookieOf(sess.token) });
   const freshRow = before.json.tokens.find((t) => t.id === fresh.id);
-  // tokens.a itself was used for this very call, so it is stamped;
+  // tokens.a itself was used just above, so it is stamped;
   // the fresh one has never been used.
   assert.equal(freshRow.last_used_at, null);
   const usedRow = before.json.tokens.find((t) => t.label === "test");
@@ -306,7 +311,7 @@ test("token last_used_at: stamped on use, null before", async () => {
 
   const after = await raw(app, "GET", "/api/v1/modules", { headers: bearerOf(fresh.token) });
   assert.equal(after.status, 200);
-  const list = await raw(app, "GET", "/api/v1/tokens", { headers: bearerOf(tokens.a) });
+  const list = await raw(app, "GET", "/api/v1/tokens", { headers: cookieOf(sess.token) });
   assert.ok(list.json.tokens.find((t) => t.id === fresh.id).last_used_at, "fresh token stamped after use");
 });
 
@@ -353,6 +358,8 @@ async function seedEveryUserTable(db, userId, tag) {
     VALUES (?, ?, ?, 'rest', 'GET /seed', 200, 1)`, uuid(), now, userId);
   await run(db, `INSERT INTO core_usage_daily (date, user_id, surface, name, calls, errors)
     VALUES ('2026-12-01', ?, 'rest', 'GET /seed', 1, 0)`, userId);
+  await run(db, `INSERT INTO core_usage_counter (user_id, date, calls)
+    VALUES (?, '2026-12-01', 1)`, userId);
   // Shared flag + group; per-user membership and user target.
   await run(db, "INSERT OR IGNORE INTO core_flags (id, key, description, default_enabled, created_at, updated_at) VALUES (9001, 'seed-flag', NULL, 0, ?, ?)", now, now);
   await run(db, "INSERT OR IGNORE INTO core_groups (id, name, created_at) VALUES (9001, 'seed-group', ?)", now);

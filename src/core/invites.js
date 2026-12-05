@@ -37,6 +37,7 @@ import { createUser, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader } from "./sessions.js";
 import { promoteAdminIfMatches } from "./observability.js";
 import { badRequest, HttpError, jsonResponse, notFound } from "./errors.js";
+import { pageParams, nextCursor } from "./pagination.js";
 import { baseUrl, EMAIL_RE, escapeHtml, FROM_EMAIL } from "./magic-links.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { htmlPage, pageShell } from "./page-style.js";
@@ -69,10 +70,14 @@ function inviteShape(row) {
   };
 }
 
-export async function listInvites(db) {
+// Bounded like every list (A8, #78): pageParams applies the shared
+// default 50 / max 200 window.
+export async function listInvites(db, page = {}) {
+  const { limit, offset } = pageParams(page);
   const rows = await all(
     db,
-    "SELECT * FROM core_invites ORDER BY created_at DESC, id DESC",
+    "SELECT * FROM core_invites ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+    limit, offset,
   );
   return rows.map(inviteShape);
 }
@@ -251,7 +256,12 @@ export async function handleAdminInvitesApi(db, env, request, url, user, readJso
   }
 
   if (url.pathname === "/api/v1/admin/invites" && request.method === "GET") {
-    return jsonResponse(200, { invites: await listInvites(db) });
+    const page = pageParams({
+      limit: url.searchParams.get("limit") ?? undefined,
+      cursor: url.searchParams.get("cursor") ?? undefined,
+    });
+    const invites = await listInvites(db, page);
+    return jsonResponse(200, { invites, next_cursor: nextCursor(invites.length, page) });
   }
 
   const resendMatch = INVITE_RESEND_PATH.exec(url.pathname);

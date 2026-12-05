@@ -116,7 +116,13 @@ async function cleanup() {
   if (created.listId) await del(`/api/v1/tasks/lists/${created.listId}`);
   if (created.maintTaskId) await del(`/api/v1/maintenance/tasks/${created.maintTaskId}`);
   if (created.assetId) await del(`/api/v1/maintenance/assets/${created.assetId}`);
-  if (created.tokenId) await del(`/api/v1/tokens/${created.tokenId}`);
+  if (created.tokenId) {
+    try {
+      await request("DELETE", `/api/v1/tokens/${created.tokenId}`, {
+        cookie: sessionCookie, headers: { "X-Toolbox-Page": "1" },
+      });
+    } catch { /* best effort */ }
+  }
 }
 
 const steps = [];
@@ -156,19 +162,34 @@ step("magic-link login via test outbox (real flow)", async () => {
 
   const link = (message.body.match(/https?:\/\/\S+/) ?? [])[0];
   assert(link && link.includes("/auth/verify?token="), "outbox message contains no verify link");
-  // The link is absolute (APP_BASE_URL of the target); fetch it as-is,
-  // with the Access headers in case it is the staging host.
-  const verify = await fetch(link, {
+  // The link is absolute (APP_BASE_URL of the target). GET it as-is
+  // first, with the Access headers in case it is the staging host: the
+  // GET must only VALIDATE (mail scanners pre-fetch links; issue #44),
+  // so it must not set a session. Then redeem with POST /auth/verify.
+  const peek = await fetch(link, {
     headers: { ...accessHeaders, accept: "application/json" },
+    redirect: "manual",
+    signal: AbortSignal.timeout(20000),
+  });
+  const pjson = await peek.json().catch(() => null);
+  assert(peek.status === 200 && pjson?.ok === true && pjson?.email === SMOKE_EMAIL,
+    `verify GET: got ${peek.status} ${JSON.stringify(pjson)}`);
+  const peekCookies = typeof peek.headers.getSetCookie === "function" ? peek.headers.getSetCookie() : [];
+  assert(!peekCookies.some((c) => c.startsWith("tb_session=") || c.startsWith("__Host-tb_session=")), "verify GET must not set a session cookie");
+  const linkToken = new URL(link).searchParams.get("token");
+  const verify = await fetch(new URL("/auth/verify", link), {
+    method: "POST",
+    headers: { ...accessHeaders, accept: "application/json", "content-type": "application/json" },
+    body: JSON.stringify({ token: linkToken }),
     redirect: "manual",
     signal: AbortSignal.timeout(20000),
   });
   const vjson = await verify.json().catch(() => null);
   assert(verify.status === 200 && vjson?.ok === true && vjson?.email === SMOKE_EMAIL,
-    `verify: got ${verify.status} ${JSON.stringify(vjson)}`);
+    `verify POST: got ${verify.status} ${JSON.stringify(vjson)}`);
   const cookies = typeof verify.headers.getSetCookie === "function" ? verify.headers.getSetCookie() : [];
-  const session = cookies.find((c) => c.startsWith("tb_session="));
-  assert(session, "verify set no tb_session cookie");
+  const session = cookies.find((c) => c.startsWith("__Host-tb_session=") || c.startsWith("tb_session="));
+  assert(session, "verify set no session cookie (__Host-tb_session)");
   sessionCookie = session.split(";")[0];
 
   const account = await request("GET", "/api/v1/account", { cookie: sessionCookie });
@@ -192,7 +213,9 @@ step("modules: list, enable tasks + maintenance", async () => {
   const r = await request("GET", "/api/v1/modules", { token: apiToken });
   assert(r.status === 200 && Array.isArray(r.json?.modules), `modules list: got ${r.status}`);
   for (const key of ["tasks", "maintenance"]) {
-    const p = await request("PATCH", "/api/v1/modules", { token: apiToken, body: { key, enabled: true } });
+    const p = await request("PATCH", "/api/v1/modules", {
+      cookie: sessionCookie, headers: { "X-Toolbox-Page": "1" }, body: { key, enabled: true },
+    });
     assert(p.status === 200 && p.json?.module?.enabled === true, `enable ${key}: got ${p.status}`);
   }
 });
@@ -283,11 +306,13 @@ step("MCP: initialize carries instructions; tools/list + list_lists", async () =
   assert(lists.some((l) => l.id === created.listId), "list_lists does not include the smoke list");
 });
 
-step("negative: no-auth API call is 401; admin endpoint is 404 for the smoke token", async () => {
+step("negative: no-auth API call is 401; admin endpoint refuses the token (401) and a non-admin session (404)", async () => {
   const noAuth = await request("GET", "/api/v1/modules");
   assert(noAuth.status === 401, `no-auth modules: got ${noAuth.status}`);
   const admin = await request("GET", "/api/v1/admin/overview", { token: apiToken });
-  assert(admin.status === 404, `admin overview with non-admin token: got ${admin.status}`);
+  assert(admin.status === 401, `admin overview with a bearer token: got ${admin.status}`);
+  const adminSession = await request("GET", "/api/v1/admin/overview", { cookie: sessionCookie });
+  assert(adminSession.status === 404, `admin overview with non-admin session: got ${adminSession.status}`);
 });
 
 console.log(`smoke account for this run: ${SMOKE_EMAIL}`);
