@@ -10,3 +10,13 @@ infra/*.tfstate
 infra/*.tfstate.*
 infra/backend.hcl
 backend.hcl
+
+# Secrets, coverage output, logs, OS and build artifacts. Agents run
+# `git add -A`; none of these may ever ride along (issue #91).
+.env
+.env.*
+!.env.example
+coverage/
+*.log
+.DS_Store
+dist/

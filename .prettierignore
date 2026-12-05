@@ -1,0 +1,7 @@
+# Generated files (built by scripts/build-docs.mjs and
+# scripts/build-page-assets.mjs) are never hand-formatted.
+src/core/agents-guide-content.js
+src/core/page-assets-content.js
+
+# The lockfile is npm-managed, in npm's own format.
+package-lock.json
