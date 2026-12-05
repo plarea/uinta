@@ -115,6 +115,13 @@ Tool names below are the exact MCP names from the registry. REST and
 MCP run the same handlers, so names, arguments, and return shapes
 match across both surfaces.
 
+List tools (`list_lists`, `list_tasks`, `list_assets`,
+`get_asset_maintenance`) are paginated: they accept `limit`
+(default 50, max 200) and `cursor`, and return `next_cursor`. When
+`next_cursor` is non-null there may be more results: call again
+with `cursor` set to it to fetch the next page. Do not assume one
+call returns everything.
+
 #### calories — Calories
 
 Log meals, search foods, and track calories and weight against daily

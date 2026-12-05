@@ -37,6 +37,35 @@ contracts; the only changes are the Toolbox tenancy rules — see
   `code` is a stable snake_case string; `message` is human-readable and
   not parsed by clients. Over MCP, handler errors surface as a tool
   result with `isError: true` and the same object as its content.
+- Size limits (#50): request bodies are capped at 64 KB (65,536
+  bytes). A larger body is rejected with 413 `payload_too_large`
+  before it is parsed, on every surface (REST, MCP, admin). Free-text
+  fields have per-field maxima, declared as `maxLength` in each tool's
+  input schema and enforced identically on REST and MCP: names and
+  titles 200 characters; calorie `description` 500; `serving_label`
+  200; notes/details fields 5,000; `note` 1,000; IDs and
+  `idempotency_key` 128. Violations return 400 `validation_error`
+  (over MCP, a JSON-RPC `-32602` invalid-params error with the same
+  message).
+- Argument validation (#82): arguments are validated server-side
+  against each tool's declared `inputSchema` before the operation
+  runs, on both surfaces: required fields, types, string lengths,
+  enums, numeric ranges, and `YYYY-MM-DD` date formats. Unknown
+  arguments are rejected. The same violation produces the same
+  message on REST and MCP.
+- Pagination (#78): every list operation is bounded. List operations
+  accept `limit` (default 50, maximum 200) and `cursor` (an opaque
+  string; pass back the previous response's `next_cursor` verbatim,
+  never construct one) and return `next_cursor` alongside the list:
+  non-null when the returned page is full (a full page may be
+  followed by one empty final page), null when the list is
+  exhausted. This applies to `list_lists`, `list_tasks`,
+  `list_assets`, and `get_asset_maintenance` (whose two lists share
+  one pagination window) on both surfaces, and to the core lists
+  (API tokens, account sessions, admin invites, admin flags) with
+  the same bounds. A `limit` outside 1–200 is rejected with 400
+  `validation_error` (MCP: `-32602`); an undecodable `cursor` is a
+  400 on both surfaces.
 - Soft delete: deletes are soft. Deleted entries never appear in totals,
   lists, or `undo_last` eligibility.
 - Enablement: a module's routes and tools exist only for users who have

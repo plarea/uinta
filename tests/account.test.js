@@ -358,6 +358,8 @@ async function seedEveryUserTable(db, userId, tag) {
     VALUES (?, ?, ?, 'rest', 'GET /seed', 200, 1)`, uuid(), now, userId);
   await run(db, `INSERT INTO core_usage_daily (date, user_id, surface, name, calls, errors)
     VALUES ('2026-12-01', ?, 'rest', 'GET /seed', 1, 0)`, userId);
+  await run(db, `INSERT INTO core_usage_counter (user_id, date, calls)
+    VALUES (?, '2026-12-01', 1)`, userId);
   // Shared flag + group; per-user membership and user target.
   await run(db, "INSERT OR IGNORE INTO core_flags (id, key, description, default_enabled, created_at, updated_at) VALUES (9001, 'seed-flag', NULL, 0, ?, ?)", now, now);
   await run(db, "INSERT OR IGNORE INTO core_groups (id, name, created_at) VALUES (9001, 'seed-group', ?)", now);
