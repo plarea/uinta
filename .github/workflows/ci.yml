@@ -40,3 +40,26 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      # Coverage (K7, #81): the same suite under Node's built-in
+      # coverage reporter — no new dependency. The threshold flags in
+      # the `coverage` script (package.json) set the floor at the
+      # numbers measured when this landed (lines 96.57, branches
+      # 83.99, functions 95.50 before the #81 tests; the script's
+      # floors are those numbers rounded down, and floors only ever
+      # ratchet up). The full per-file report is published in the job
+      # summary, and the step fails the job if the run fails —
+      # including when coverage drops below the floor. Local
+      # equivalent: npm run coverage.
+      - name: Coverage
+        run: |
+          status=0
+          npm run coverage > coverage.txt 2>&1 || status=$?
+          {
+            echo '## Test coverage'
+            echo
+            echo '```text'
+            cat coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $status

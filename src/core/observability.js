@@ -30,14 +30,40 @@ const ERROR_PREDICATE = "(error_code IS NOT NULL OR status >= 400)";
 
 // ---------- settings ----------
 
+// Settings are read on every authenticated request (kill switches +
+// daily cap), so they are cached per isolate with a short TTL
+// (issue #51 / M8). The cache is keyed by the db handle itself (a
+// WeakMap): one isolate serves one database, and tests — which build
+// many databases in one process — can never leak settings across
+// databases. What is cached is the GLOBAL settings row set only;
+// nothing per-user is ever cached here.
+//
+// Trade-off, stated plainly: a settings change made OUTSIDE this
+// isolate's write paths (another isolate, a direct SQL write) can
+// take up to the TTL to become visible — the kill switches
+// (service_paused, signups_enabled) and the cap value may lag by at
+// most SETTINGS_CACHE_TTL_MS. Writes through setSetting /
+// updateSettings invalidate the entry immediately, so the owner's own
+// admin actions take effect at once in the isolate that served them.
+export const SETTINGS_CACHE_TTL_MS = 30_000;
+const settingsCache = new WeakMap(); // db -> { value, expiresAt }
+
+export function invalidateSettingsCache(db) {
+  settingsCache.delete(db);
+}
+
 // All known settings as raw strings, with defaults for missing rows.
 export async function getSettings(db) {
+  const now = Date.now();
+  const hit = settingsCache.get(db);
+  if (hit && hit.expiresAt > now) return { ...hit.value };
   const rows = await all(db, "SELECT key, value FROM core_settings");
   const out = { ...SETTING_DEFAULTS };
   for (const r of rows) {
     if (Object.hasOwn(SETTING_DEFAULTS, r.key)) out[r.key] = r.value;
   }
-  return out;
+  settingsCache.set(db, { value: out, expiresAt: now + SETTINGS_CACHE_TTL_MS });
+  return { ...out };
 }
 
 // Settings in API shape: booleans as booleans, the cap as a number.
@@ -56,6 +82,7 @@ export async function setSetting(db, key, value) {
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     key, value, new Date().toISOString(),
   );
+  invalidateSettingsCache(db);
 }
 
 // Validate and apply a settings patch (API shape in, API shape out).
@@ -91,6 +118,7 @@ export async function updateSettings(db, patch, badRequest) {
     `INSERT INTO core_settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
   ).bind(key, value, now)));
+  invalidateSettingsCache(db);
   return parseSettings(await getSettings(db));
 }
 
@@ -115,13 +143,20 @@ export async function promoteAdminIfMatches(db, user, env) {
 
 // Insert one log row. Never throws: a broken log must not break the
 // service it observes.
+//
+// For an authenticated row, the per-day call counter
+// (core_usage_counter, migration 0014) is incremented in the SAME
+// atomic batch as the log insert, so the counter can never drift
+// from the log for app-written rows: either both land or neither
+// does. Unauthenticated rows (user_id null) never counted toward the
+// cap and still do not.
 export async function logRequest(db, entry) {
   try {
-    await run(
-      db,
+    const insert = db.prepare(
       `INSERT INTO core_request_log
          (request_id, ts, user_id, surface, name, module, status, duration_ms, error_code, error_message)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
       entry.request_id,
       entry.ts,
       entry.user_id ?? null,
@@ -133,21 +168,61 @@ export async function logRequest(db, entry) {
       entry.error_code ?? null,
       entry.error_message ? String(entry.error_message).slice(0, 500) : null,
     );
+    if (entry.user_id === null || entry.user_id === undefined) {
+      await insert.run();
+      return;
+    }
+    const counter = db.prepare(
+      `INSERT INTO core_usage_counter (user_id, date, calls) VALUES (?, ?, 1)
+       ON CONFLICT(user_id, date) DO UPDATE SET calls = calls + 1`,
+    ).bind(entry.user_id, denverDate(new Date(entry.ts)));
+    await batch(db, [insert, counter]);
   } catch (err) {
     console.error(`[observability] failed to write request log: ${err?.message ?? err}`);
   }
 }
 
 // How many logged requests this user has made in the current Denver
-// day — the daily-cap counter (a COUNT over the indexed user_id+ts).
+// day — the daily-cap count. Reads the maintained counter
+// (core_usage_counter) as a primary-key lookup instead of a COUNT(*)
+// over the day's log rows, whose cost grows with volume (issue #51).
+//
+// Exactness: a missing counter row means "not yet initialized" (the
+// day's first checked call, or rows logged before the counter
+// existed). In that case the count is taken exactly from the log and
+// the counter is seeded with it, so pre-counter rows — e.g. same-day
+// rows from before this deploy — count in full. Once seeded, the
+// counter is maintained atomically with every log insert (above),
+// so the PK read is the exact count of logged rows. The seeded value
+// is re-read after the INSERT OR IGNORE so a concurrent increment
+// that won the race is the value returned, not a stale local count.
 export async function countUserCallsToday(db, userId, now = new Date()) {
-  const { start, end } = denverDayRangeUtc(denverDate(now));
+  const today = denverDate(now);
   const row = await first(
+    db,
+    "SELECT calls FROM core_usage_counter WHERE user_id = ? AND date = ?",
+    userId, today,
+  );
+  if (row) return row.calls;
+  const { start, end } = denverDayRangeUtc(today);
+  const counted = await first(
     db,
     "SELECT COUNT(*) AS n FROM core_request_log WHERE user_id = ? AND ts >= ? AND ts < ?",
     userId, start, end,
   );
-  return row?.n ?? 0;
+  const n = counted?.n ?? 0;
+  if (n === 0) return 0;
+  await run(
+    db,
+    "INSERT OR IGNORE INTO core_usage_counter (user_id, date, calls) VALUES (?, ?, ?)",
+    userId, today, n,
+  );
+  const seeded = await first(
+    db,
+    "SELECT calls FROM core_usage_counter WHERE user_id = ? AND date = ?",
+    userId, today,
+  );
+  return seeded?.calls ?? n;
 }
 
 // ---------- aggregations (admin endpoints + /admin page) ----------
@@ -203,6 +278,7 @@ export async function getRecentErrors(db, { sinceHours = 24, name = null, userId
   const since = new Date(Date.now() - sinceHours * 60 * 60 * 1000).toISOString();
   let sql = `SELECT id, request_id, ts, user_id, surface, name, module, status, duration_ms, error_code, error_message
                FROM core_request_log WHERE ts >= ? AND ${ERROR_PREDICATE}`;
+  /** @type {Array<string | number>} */
   const args = [since];
   if (name) { sql += " AND name = ?"; args.push(name); }
   if (userId !== null && userId !== undefined) { sql += " AND user_id = ?"; args.push(userId); }
@@ -312,10 +388,36 @@ export async function getAdminUsers(db, now = new Date()) {
 
 // ---------- scheduled maintenance ----------
 
+// Retention windows for the daily prune (issue #52). A row is deleted
+// only once it is dead AND past its window, so nothing the app can
+// still act on ever disappears:
+//   core_request_log  90 days (the original rule, below)
+//   core_sessions     30 days after expiry or revocation. Sessions live
+//                     30 days; the grace keeps a month of post-mortem
+//                     history for debugging sign-in problems.
+//   core_magic_links  7 days after creation. Links live 15 minutes and
+//                     the rate-limit window is 1 hour, so a week is
+//                     generous; the table holds emails and request IPs,
+//                     which should not be kept indefinitely.
+//   core_test_outbox  1 day after creation (staging smoke-test copies).
+//   core_invites      90 days after revocation, or 90 days after expiry
+//                     when never accepted. Accepted invites are kept:
+//                     they are the account's provenance.
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RETENTION_DAYS = {
+  sessions: 30,
+  magic_links: 7,
+  test_outbox: 1,
+  invites: 90,
+};
+
 // The daily Cron job: roll the previous Denver day from
 // core_request_log into core_usage_daily (idempotent: a re-run
-// replaces that day's rows), then prune log rows older than 90 days.
-// Unauthenticated rows (user_id NULL) are not rolled up.
+// replaces that day's rows), prune log rows older than 90 days,
+// prune the dead rows in the retention table above (also idempotent:
+// a second run finds nothing left to delete), and prune cap-counter
+// rows older than a week. Unauthenticated rows
+// (user_id NULL) are not rolled up.
 export async function runDailyMaintenance(db, now = new Date()) {
   const today = denverDate(now);
   const yesterday = addDays(today, -1);
@@ -339,7 +441,37 @@ export async function runDailyMaintenance(db, now = new Date()) {
       yesterday, g.user_id, g.surface, g.name, g.module, g.calls, g.errors,
     );
   }
-  const cutoff = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000).toISOString();
+  const cutoff = new Date(now.getTime() - 90 * DAY_MS).toISOString();
   await run(db, "DELETE FROM core_request_log WHERE ts < ?", cutoff);
-  return { rolled_up_date: yesterday, groups: groups.length, pruned_before: cutoff };
+
+  const daysAgo = (days) => new Date(now.getTime() - days * DAY_MS).toISOString();
+  const sessionCutoff = daysAgo(RETENTION_DAYS.sessions);
+  const inviteCutoff = daysAgo(RETENTION_DAYS.invites);
+  const pruned = await batch(db, [
+    db.prepare(
+      "DELETE FROM core_sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
+    ).bind(sessionCutoff, sessionCutoff),
+    db.prepare("DELETE FROM core_magic_links WHERE created_at < ?")
+      .bind(daysAgo(RETENTION_DAYS.magic_links)),
+    db.prepare("DELETE FROM core_test_outbox WHERE created_at < ?")
+      .bind(daysAgo(RETENTION_DAYS.test_outbox)),
+    db.prepare(
+      `DELETE FROM core_invites
+        WHERE (revoked_at IS NOT NULL AND revoked_at < ?)
+           OR (accepted_at IS NULL AND revoked_at IS NULL AND expires_at < ?)`,
+    ).bind(inviteCutoff, inviteCutoff),
+  ]);
+  const [sessions, magicLinks, testOutbox, invites] = pruned.map((r) => r.meta?.changes ?? 0);
+  // The daily-cap counter only ever reads today's row; keep a week
+  // of history for debugging and prune the rest (issue #51).
+  await run(db, "DELETE FROM core_usage_counter WHERE date < ?", addDays(today, -7));
+  return {
+    rolled_up_date: yesterday,
+    groups: groups.length,
+    pruned_before: cutoff,
+    pruned_sessions: sessions,
+    pruned_magic_links: magicLinks,
+    pruned_test_outbox: testOutbox,
+    pruned_invites: invites,
+  };
 }

@@ -15,6 +15,7 @@
 
 import { all, first, run } from "./db.js";
 import { unauthorized } from "./errors.js";
+import { pageParams } from "./pagination.js";
 
 export async function sha256Hex(text) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -54,12 +55,16 @@ export async function mintToken(db, userId, label = "dev") {
 
 // A user's tokens, newest first, WITHOUT any token material: id, label,
 // timestamps only. This is all the account pages/API may ever show.
-export async function listUserTokens(db, userId) {
+// Bounded like every list (A8, #78): pageParams applies the shared
+// default 50 / max 200 window.
+export async function listUserTokens(db, userId, page = {}) {
+  const { limit, offset } = pageParams(page);
   const rows = await all(
     db,
     `SELECT id, label, created_at, last_used_at, revoked_at FROM core_api_tokens
-      WHERE user_id = ? ORDER BY created_at DESC, id DESC`,
-    userId,
+      WHERE user_id = ? ORDER BY created_at DESC, id DESC
+      LIMIT ? OFFSET ?`,
+    userId, limit, offset,
   );
   return rows.map((r) => ({
     id: r.id, label: r.label, created_at: r.created_at,
