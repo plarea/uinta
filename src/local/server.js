@@ -13,6 +13,9 @@ const db = createLocalDb(dbPath);
 await applyMigrations(db, new URL("../../migrations", import.meta.url).pathname);
 
 const port = Number(process.env.PORT ?? 8787);
+// Loopback only by default: the seeded dev tokens must not be reachable
+// from the LAN. Set HOST=0.0.0.0 to opt in (issue #69).
+const host = process.env.HOST ?? "127.0.0.1";
 // Default APP_BASE_URL to this server's own origin (like server-full.js)
 // so sign-in links point here, and are printed to the console when no
 // EMAIL binding exists (only local origins may log links; issue #79).
@@ -31,4 +34,4 @@ createServer(async (req, res) => {
   const response = await app.handle(request);
   res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
   res.end(await response.text());
-}).listen(port, () => console.log(`toolbox dev server on http://localhost:${port} (db: ${dbPath})`));
+}).listen(port, host, () => console.log(`toolbox dev server on http://localhost:${port} (bound to ${host}, db: ${dbPath})`));

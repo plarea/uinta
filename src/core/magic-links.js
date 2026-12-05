@@ -39,7 +39,7 @@ import { findOrCreateUserByEmail, findUserByEmail, mintToken, sha256Hex } from "
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
-import { DEFAULT_AUTH_SENDER_EMAIL, readAppBaseUrl, readAuthSenderEmail, readEmailConfigured, readMayLogSignInLinks } from "./config.js";
+import { DEFAULT_AUTH_SENDER_EMAIL, readAppBaseUrl, readAuthSenderEmail, readClientIp, readEmailConfigured, readMayLogSignInLinks } from "./config.js";
 import { badRequest, jsonResponse } from "./errors.js";
 import { pageShell } from "./page-style.js";
 
@@ -176,9 +176,7 @@ export async function handleMagicLinkRequest(db, env, request) {
   // silently dropped — it must never change the generic response.
   const next = validateNextPath(typeof body?.next === "string" ? body.next : null);
 
-  const ip = request.headers.get("cf-connecting-ip")
-    ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
-    ?? null;
+  const ip = readClientIp(request, env);
   const now = new Date();
   const hourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
 

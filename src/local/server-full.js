@@ -37,6 +37,8 @@ const { createMemoryKv } = await import("./kv-stub.js");
 const worker = (await import("../worker.js")).default;
 
 const port = Number(process.env.PORT ?? 8788);
+// Loopback only by default; HOST=0.0.0.0 opts in (issue #69).
+const host = process.env.HOST ?? "127.0.0.1";
 const dbPath = process.env.TOOLBOX_DB ?? "./toolbox-full-dev.db";
 const db = createLocalDb(dbPath);
 // Pending migrations apply on every start (tracked in _migrations),
@@ -70,6 +72,6 @@ createServer(async (req, res) => {
     res.writeHead(500, { "content-type": "text/plain" });
     res.end("internal error");
   }
-}).listen(port, () => console.log(
-  `toolbox FULL-ENTRY dev server on http://localhost:${port} (db: ${dbPath}, APP_BASE_URL: ${env.APP_BASE_URL})`,
+}).listen(port, host, () => console.log(
+  `toolbox FULL-ENTRY dev server on http://localhost:${port} (bound to ${host}, db: ${dbPath}, APP_BASE_URL: ${env.APP_BASE_URL})`,
 ));

@@ -171,6 +171,23 @@ export function readMayLogSignInLinks(env) {
   return env?.ALLOW_LOG_SIGNIN_LINKS === "1" || isLocalOrigin(env?.APP_BASE_URL);
 }
 
+// The caller's IP for per-IP accounting (issue #69). On Cloudflare
+// `cf-connecting-ip` is always present and set by the edge, so it is
+// the only source in a deployed Worker: `x-forwarded-for` is a client
+// header there and trivially spoofable, which would let a caller dodge
+// a per-IP limit by rotating the value. The header is read only when
+// TRUST_X_FORWARDED_FOR=1 AND APP_BASE_URL is a local origin, for
+// running behind a local reverse proxy. Otherwise a request with no
+// `cf-connecting-ip` has no IP (null): per-IP limits skip it.
+export function readClientIp(request, env) {
+  const cf = request.headers.get("cf-connecting-ip");
+  if (cf) return cf;
+  if (env?.TRUST_X_FORWARDED_FOR === "1" && isLocalOrigin(env?.APP_BASE_URL)) {
+    return request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || null;
+  }
+  return null;
+}
+
 // Whether the EMAIL send_email binding is present (the same test the
 // senders use before calling it).
 export function readEmailConfigured(env) {
