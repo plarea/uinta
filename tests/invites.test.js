@@ -409,7 +409,7 @@ test("token URLs (#66): the app's own logs never contain an invite or magic-link
   // Capture starts before invite issuance: the send path is the only
   // code that prints links, so it must be inside the window.
   const lines = [];
-  const orig = { log: console.log, info: console.info, warn: console.warn, error: console.error };
+  const orig = Object.fromEntries(["log", "info", "warn", "error", "debug", "trace"].map((k) => [k, console[k]]));
   for (const k of Object.keys(orig)) console[k] = (...a) => lines.push(a.map(String).join(" "));
   const statuses = [];
   let inviteToken;

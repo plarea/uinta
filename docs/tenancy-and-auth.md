@@ -542,8 +542,7 @@ so a token can sit in Cloudflare's log store. Decision:
 - **Follow-up (platform config, not app code):** have Workers Logs
   redact query strings (the observability redact-query-string
   option) and shorten invite lifetime if the owner wants less
-  exposure; both are Cloudflare or product settings, tracked outside
-  this change.
+  exposure; both are Cloudflare or product settings, tracked in #146.
 
 ### Account deletion
 
