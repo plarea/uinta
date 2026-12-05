@@ -531,14 +531,18 @@ so a token can sit in Cloudflare's log store. Decision:
   15 minutes (or until the real user redeems it) a reader of Workers
   Logs could redeem it. Accepted: the readers are the account owner and
   Cloudflare, and the window is short.
-- **Invites are the residual risk, accepted.** An invite is valid for
-  30 days and, until accepted, a logged URL could be used by whoever
-  can read Workers Logs (the account owner and Cloudflare). No
-  exchange step is added: a landing `GET` that swapped or burned the
-  token would break mail-scanner prefetch (the reason `GET` never
-  claims anything) and would break a user clicking the email twice,
-  and it would not remove the first logged `GET` anyway. The token is
-  also personal to one email address and is shown only to its owner.
+- **Invites are the residual risk.** An invite is valid for 30 days,
+  and the invite token is, in effect, a 30-day sign-in credential for
+  its email address: `POST /invite/<token>/accept` creates the account
+  or, if the email already has one, signs the holder into it. Today the
+  invite also stays pending after the person signs up by magic link, so
+  a logged invite URL can reach a real, populated account until it
+  expires. A log reader is the account owner or Cloudflare, so this is
+  accepted for now, and closing it (spend the invite when the email
+  signs up) is tracked in #147. No exchange step is added: a landing
+  `GET` that swapped or burned the token would break mail-scanner
+  prefetch (the reason `GET` never claims anything) and a user clicking
+  the email twice, and it would not remove the first logged `GET`.
 - **Leakage beyond the logs is closed.** Every response carries
   `Referrer-Policy: no-referrer`, and the verify and invite flows are
   `Cache-Control: no-store` (`src/core/security-headers.js`, #46).
