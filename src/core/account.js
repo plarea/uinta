@@ -32,7 +32,7 @@ const SESSION_PATH = /^\/api\/v1\/account\/sessions\/([^/]+)$/;
 // they are this user's data and the deletion promise is "all of it".
 export const CORE_USER_DATA_TABLES = [
   "core_api_tokens", "core_sessions", "core_user_tools",
-  "core_request_log", "core_usage_daily",
+  "core_request_log", "core_usage_daily", "core_usage_counter",
   // feature flags (issue #22): the user's group memberships and the
   // flag targets that name the user. Group/percent targets name no
   // user (user_id NULL) and are not this user's data.

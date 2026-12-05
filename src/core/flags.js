@@ -18,6 +18,34 @@
 import { all, batch, first, run } from "./db.js";
 import { badRequest, HttpError, jsonResponse, notFound } from "./errors.js";
 
+// ---------- flag definitions (cached) ----------
+
+// Flag DEFINITIONS (the core_flags rows) are read on every
+// authenticated request through effectiveFlags(), so they are cached
+// per isolate with a short TTL (issue #51 / M8), keyed by the db
+// handle like the settings cache in observability.js. Only the
+// definitions are cached — never the per-user targets or group
+// memberships, which are read fresh on every evaluation, so a
+// targeting change for a user is never served stale. A definition
+// change made outside this isolate's admin paths can lag by at most
+// FLAG_DEFS_CACHE_TTL_MS; the admin write paths below invalidate the
+// entry immediately on flag create / update / delete.
+export const FLAG_DEFS_CACHE_TTL_MS = 30_000;
+const flagDefsCache = new WeakMap(); // db -> { value, expiresAt }
+
+export function invalidateFlagDefinitions(db) {
+  flagDefsCache.delete(db);
+}
+
+async function getFlagDefinitions(db) {
+  const now = Date.now();
+  const hit = flagDefsCache.get(db);
+  if (hit && hit.expiresAt > now) return hit.value;
+  const rows = await all(db, "SELECT * FROM core_flags ORDER BY key");
+  flagDefsCache.set(db, { value: rows, expiresAt: now + FLAG_DEFS_CACHE_TTL_MS });
+  return rows;
+}
+
 // ---------- evaluation ----------
 
 // Deterministic percentage bucketing: FNV-1a (32-bit) over the string
@@ -70,6 +98,10 @@ const RELEVANT_WHERE = `
           (SELECT group_id FROM core_group_members WHERE user_id = ?))`;
 
 export async function isEnabled(db, flagKey, userId) {
+  // Deliberately NOT served from the definitions cache: isEnabled is
+  // a precise single-flag read used outside the request pipeline
+  // (tests, one-off checks), so it always reflects the database.
+  // The pipeline path is effectiveFlags() below.
   const flag = await first(db, "SELECT * FROM core_flags WHERE key = ?", flagKey);
   if (!flag) return false;
   const targets = await all(
@@ -83,7 +115,7 @@ export async function isEnabled(db, flagKey, userId) {
 
 // Every defined flag resolved for one user: { <key>: true|false }.
 export async function effectiveFlags(db, userId) {
-  const flags = await all(db, "SELECT * FROM core_flags ORDER BY key");
+  const flags = await getFlagDefinitions(db);
   if (flags.length === 0) return {};
   const targets = await all(
     db,
@@ -276,6 +308,7 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
       "INSERT INTO core_flags (key, description, default_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
       body.key, description, defaultEnabled ? 1 : 0, now, now,
     );
+    invalidateFlagDefinitions(db);
     const flag = await first(db, "SELECT * FROM core_flags WHERE id = ?", res.meta.last_row_id);
     return jsonResponse(201, { flag: { ...flagShape(flag), targets: [] } });
   }
@@ -392,6 +425,7 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
       "UPDATE core_flags SET description = ?, default_enabled = ?, updated_at = ? WHERE id = ?",
       description, defaultEnabled ? 1 : 0, new Date().toISOString(), flag.id,
     );
+    invalidateFlagDefinitions(db);
     const flags = await listFlagsWithTargets(db);
     return jsonResponse(200, { flag: flags.find((f) => f.id === flag.id) });
   }
@@ -403,6 +437,7 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
       db.prepare("DELETE FROM core_flag_targets WHERE flag_id = ?").bind(flag.id),
       db.prepare("DELETE FROM core_flags WHERE id = ?").bind(flag.id),
     ]);
+    invalidateFlagDefinitions(db);
     return jsonResponse(200, { ok: true });
   }
 
