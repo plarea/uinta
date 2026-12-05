@@ -193,10 +193,12 @@ test("the guard catches drift: the stale /api/v1/tools example and a missing fie
   delete withoutAssetName.next_30_days[0].asset_name;
   assert.throws(() => matches(withoutAssetName, due), /keys/);
   // A field missing on the SECOND real item is caught too, not just the first.
-  const second = structuredClone(due);
-  second.overdue.push({ ...second.overdue[0] });
+  // Same length on both sides, so only the missing key can make it throw.
+  const doc2 = structuredClone(due);
+  doc2.overdue.push({ ...doc2.overdue[0] });
+  const second = structuredClone(doc2);
   delete second.overdue[1].asset_name;
-  assert.throws(() => matches(due, second));
+  assert.throws(() => matches(doc2, second), /\[real 1\].*keys/s);
   // A trimmed example (one list where the real response has two) is caught.
   const lists = real["tasks/list_lists"].response;
   assert.ok(lists.lists.length >= 2, "the scenario lists the Inbox and the list it created");
