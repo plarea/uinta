@@ -1,3 +1,15 @@
+# wrangler.toml / wrangler.toml.template
+#
+# CI renders the real staging and production configs from
+# wrangler.toml.template (scripts/render-wrangler.mjs; the production
+# render additionally forbids the staging-only test-outbox variable)
+# using the ids from
+# Terraform state. The committed wrangler.toml is a LOCAL placeholder
+# only and is never deployed: it must stay identical to the template
+# except for the two id lines (D1 database_id, KV namespace id),
+# which hold REPLACE_WITH_* values there. `npm run render:wrangler`
+# regenerates the committed file from the template.
+
 name = "toolbox"
 main = "src/worker.js"
 compatibility_date = "2025-11-01"
@@ -32,7 +44,7 @@ routes = [
 [[d1_databases]]
 binding = "DB"
 database_name = "toolbox"
-database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID" # placeholder; local dev only
+database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID"
 migrations_dir = "migrations"
 
 # OAuth grant/token storage for @cloudflare/workers-oauth-provider
