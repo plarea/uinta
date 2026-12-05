@@ -1,4 +1,4 @@
-# API Contracts — Core + Calories
+# API Contracts — Core, Calories, Tasks, Maintenance
 
 Toolbox exposes every operation twice with identical names, arguments,
 and return shapes: as REST endpoints and as MCP tools. This document is
@@ -16,6 +16,14 @@ contracts; the only changes are the Toolbox tenancy rules — see
   token without the `toolbox` scope returns 403 `insufficient_scope`.
   Account, token, module-toggle and admin endpoints take the browser
   session only (docs/tenancy-and-auth.md).
+- Examples: in the Tasks, Maintenance and Core sections, the JSON
+  examples are checked against real responses by
+  `tests/contracts-docs.test.js`. What is contractual, and enforced, is the
+  **shape** (the exact set of keys, value types, null-ness, array
+  emptiness, for every array element) and the **HTTP status** of each
+  response. The concrete values (ids, timestamps, names, dates, amounts)
+  are illustrative, except in the `/tools` and `/modules` catalogue
+  responses, which are compared exactly.
 - Timezone: `America/Denver` for all day boundaries.
 - Dates: `date` is `YYYY-MM-DD` (local). Timestamps are RFC 3339 UTC.
 - Numbers: kcal is an integer >= 0. Macros are numbers >= 0 in grams,
@@ -23,8 +31,10 @@ contracts; the only changes are the Toolbox tenancy rules — see
   place. Quantities are numbers > 0.
 - IDs: server-generated opaque strings (UUIDs). Clients never invent IDs
   except `idempotency_key`.
-- Idempotency: `log_entry` and `log_weight` accept a client-generated
-  `idempotency_key` (unique per logical operation, per user). Replaying
+- Idempotency: `log_entry`, `log_weight`, `create_list`, `create_task`,
+  `create_asset`, `create_maintenance_task`, `record_maintenance` and
+  `record_mileage` accept a client-generated `idempotency_key` (unique
+  per logical operation, per user). Replaying
   the same key with the same payload returns the original result with
   HTTP 200 and `idempotent_replay: true` and creates no duplicate.
   Same key + different payload returns 409 `idempotency_conflict`.
@@ -32,10 +42,17 @@ contracts; the only changes are the Toolbox tenancy rules — see
   (400 validation, 401 unauthenticated, 404 not found, 409 idempotency
   conflict, 502 upstream failure where specified):
   ```json
-  { "error": { "code": "validation_error", "message": "kcal must be >= 0" } }
+  { "error": { "code": "validation_error", "message": "kcal must be >= 0", "request_id": "1d6b0c0e-6c0e-4f6e-9b3a-2f3c8a1e5d77" } }
   ```
   `code` is a stable snake_case string; `message` is human-readable and
-  not parsed by clients. Over MCP, handler errors surface as a tool
+  not parsed by clients. Every error body the service produces for a
+  REST route or an MCP tool call also carries a `request_id` (the id of
+  that request in the service's request log): quote it when reporting a
+  failure. The OAuth layer in front of `/mcp` answers its own failures
+  without one: the provider's `401` challenge for a missing or invalid
+  bearer, the `403 insufficient_scope` for a grant approved without the
+  `toolbox` scope, and a plain `401 unauthorized` (no challenge) when an
+  accepted grant no longer resolves to a user. Over MCP, handler errors surface as a tool
   result with `isError: true` and the same object as its content.
 - Size limits (#50): request bodies are capped at 64 KB (65,536
   bytes). A larger body is rejected with 413 `payload_too_large`
@@ -53,9 +70,11 @@ contracts; the only changes are the Toolbox tenancy rules — see
   enums, numeric ranges, and `YYYY-MM-DD` date formats. Unknown
   arguments are rejected. The same violation produces the same
   message on REST and MCP.
-- Pagination (#78): every list operation is bounded. List operations
-  accept `limit` (default 50, maximum 200) and `cursor` (an opaque
-  string; pass back the previous response's `next_cursor` verbatim,
+- Pagination (#78): list operations are bounded, with three exceptions
+  that return their whole result (tracked in #162): `get_mileage`
+  (the full reading history), `get_due` and `get_due_maintenance`.
+  The paginated list operations accept `limit` (default 50, maximum
+  200) and `cursor` (an opaque string; pass back the previous response's `next_cursor` verbatim,
   never construct one) and return `next_cursor` alongside the list:
   non-null when the returned page is full (a full page may be
   followed by one empty final page), null when the list is
@@ -76,12 +95,17 @@ contracts; the only changes are the Toolbox tenancy rules — see
 
 ### GET /api/v1/tools
 
-Lists all modules with the caller's state:
+Lists all modules with the caller's state (`implemented: false` is a
+placeholder module with no tools yet; the `enabled` flags below are what
+a user who has switched on calories, tasks and maintenance sees):
 
+<!-- example: core/tools.response 200 -->
 ```json
 { "tools": [
   { "key": "calories", "name": "Calories", "implemented": true, "enabled": true },
-  { "key": "tasks", "name": "Tasks", "implemented": false, "enabled": false }
+  { "key": "tasks", "name": "Tasks", "implemented": true, "enabled": true },
+  { "key": "expenses", "name": "Expenses", "implemented": false, "enabled": false },
+  { "key": "maintenance", "name": "Maintenance", "implemented": true, "enabled": true }
 ] }
 ```
 
@@ -89,10 +113,13 @@ Lists all modules with the caller's state:
 
 Lists all modules with catalogue metadata and the caller's state:
 
+<!-- example: core/modules.response 200 -->
 ```json
 { "modules": [
   { "key": "calories", "name": "Calories", "description": "Log meals, search foods, and track calories and weight against daily targets.", "implemented": true, "enabled": true },
-  { "key": "tasks", "name": "Tasks", "description": "To-do lists and task tracking.", "implemented": false, "enabled": false }
+  { "key": "tasks", "name": "Tasks", "description": "To-do lists and task tracking.", "implemented": true, "enabled": true },
+  { "key": "expenses", "name": "Expenses", "description": "Manual expense logging and spending review.", "implemented": false, "enabled": false },
+  { "key": "maintenance", "name": "Maintenance", "description": "Maintenance reminders for your home, vehicles, and equipment.", "implemented": true, "enabled": true }
 ] }
 ```
 
@@ -114,7 +141,7 @@ modules' tools. Each MCP tool below has exactly the name, arguments, and
 return value of its REST counterpart; arguments are the request fields
 as a JSON object and returns are the response body as a JSON object.
 
-## Shared types
+## Shared types (calories)
 
 ```ts
 type Meal = "breakfast" | "lunch" | "dinner" | "snack";
@@ -261,6 +288,899 @@ field may be set to `null` to clear it. Response `200` with the full
 updated settings. Validation: target_kcal integer > 0 if non-null;
 target_protein_g >= 0 if non-null; goal in enum if non-null. Else 400.
 
+## Tasks operations
+
+Module key `tasks`. Lists and tasks. Seven MCP tools, plus two REST-only
+list operations (`rename_list`, `delete_list`) that have no MCP tool.
+Everything else has the identical name, arguments and return shape on
+both surfaces. On REST the `{id}` / `{list_id}` below is the path
+segment; over MCP it is the `id` / `list_id` argument.
+
+```ts
+type Priority = "low" | "normal" | "high";
+type TaskStatus = "open" | "done";
+
+interface TaskList {
+  id: string;
+  name: string;               // 1-200 characters
+  created_at: string;         // RFC 3339 UTC
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+interface Task {
+  id: string;
+  list_id: string;
+  title: string;              // 1-200 characters
+  notes: string | null;       // <= 5,000 characters
+  due_date: string | null;    // YYYY-MM-DD
+  priority: Priority;         // default "normal"
+  status: TaskStatus;         // "open" on creation
+  completed_at: string | null; // set when status becomes "done", cleared on "open"
+  position: number;           // 1-based, per list; new tasks go to the end
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+```
+
+Unknown ids and ids that belong to another user are the same `404`
+(`list_not_found`, `task_not_found`). Deletes are soft.
+
+### create_list — `POST /api/v1/tasks/lists` · MCP `create_list`
+
+Request: `name` (required, 1-200), `idempotency_key` (optional).
+Response `201`: `{ "list": TaskList, "idempotent_replay": false }`.
+Replaying the same `idempotency_key` with the same payload returns the
+original result with `200` and `"idempotent_replay": true`; the same key
+with a different payload is `409 idempotency_conflict`.
+
+<!-- example: tasks/create_list.request -->
+```json
+{ "name": "Errands" }
+```
+<!-- example: tasks/create_list.response 201 -->
+```json
+{
+  "list": {
+    "id": "dd857f2b-e9fb-4b57-bfd9-c9abbfe5d05a",
+    "name": "Errands",
+    "created_at": "2026-12-05T19:39:02.622Z",
+    "updated_at": "2026-12-05T19:39:02.622Z",
+    "deleted_at": null
+  },
+  "idempotent_replay": false
+}
+```
+
+A replay (`200`):
+
+<!-- example: tasks/replay.response 200 -->
+```json
+{
+  "list": {
+    "id": "93694b05-f2e0-4019-957d-31e5a9aa920b",
+    "name": "Garage",
+    "created_at": "2026-12-05T19:39:26.326Z",
+    "updated_at": "2026-12-05T19:39:26.326Z",
+    "deleted_at": null
+  },
+  "idempotent_replay": true
+}
+```
+
+A reused key with a different payload (`409`):
+
+<!-- example: tasks/error_idempotency_conflict.response 409 -->
+```json
+{
+  "error": {
+    "code": "idempotency_conflict",
+    "message": "idempotency_key was already used with a different payload",
+    "request_id": "3ce418ad-cfe0-4636-9c05-0a30da95a816"
+  }
+}
+```
+
+### list_lists — `GET /api/v1/tasks/lists?limit=&cursor=` · MCP `list_lists`
+
+Paginated (see Conventions). Response `200`:
+`{ "lists": TaskList[], "next_cursor": string | null }`. The default list,
+named `Inbox`, comes first and is created on first use, so a new user
+always sees at least one list. (If the Inbox is renamed, a fresh Inbox
+appears on the next call; the renamed list keeps its tasks.) Other lists
+follow in creation order.
+
+<!-- example: tasks/list_lists.response 200 -->
+```json
+{
+  "lists": [
+    {
+      "id": "17885b72-09f6-4320-9860-bcbf29f6a2b0",
+      "name": "Inbox",
+      "created_at": "2026-12-05T19:39:02.623Z",
+      "updated_at": "2026-12-05T19:39:02.623Z",
+      "deleted_at": null
+    },
+    {
+      "id": "dd857f2b-e9fb-4b57-bfd9-c9abbfe5d05a",
+      "name": "Errands",
+      "created_at": "2026-12-05T19:39:02.622Z",
+      "updated_at": "2026-12-05T19:39:02.622Z",
+      "deleted_at": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+### rename_list — `PATCH /api/v1/tasks/lists/{list_id}` (REST only)
+
+Body: `{ "name": "..." }` (required, 1-200). Response `200`:
+`{ "list": TaskList }`. Unknown or foreign list: `404 list_not_found`.
+
+<!-- example: tasks/rename_list.request -->
+```json
+{ "name": "Errands and chores" }
+```
+<!-- example: tasks/rename_list.response 200 -->
+```json
+{
+  "list": {
+    "id": "dd857f2b-e9fb-4b57-bfd9-c9abbfe5d05a",
+    "name": "Errands and chores",
+    "created_at": "2026-12-05T19:39:02.622Z",
+    "updated_at": "2026-12-05T19:39:02.623Z",
+    "deleted_at": null
+  }
+}
+```
+
+### delete_list — `DELETE /api/v1/tasks/lists/{list_id}` (REST only)
+
+Soft-deletes the list and its **open** tasks together, atomically. Done
+tasks keep `deleted_at: null`: they stay readable and patchable by id as
+history. The Inbox cannot be deleted while it is the only remaining
+list (`400 validation_error`, "cannot delete the last remaining
+list"). Response `200`: `{ "deleted": TaskList }`. Unknown or foreign
+list: `404 list_not_found`.
+
+<!-- example: tasks/delete_list.response 200 -->
+```json
+{
+  "deleted": {
+    "id": "dd857f2b-e9fb-4b57-bfd9-c9abbfe5d05a",
+    "name": "Errands and chores",
+    "created_at": "2026-12-05T19:39:02.622Z",
+    "updated_at": "2026-12-05T19:39:02.627Z",
+    "deleted_at": "2026-12-05T19:39:02.627Z"
+  }
+}
+```
+
+### create_task — `POST /api/v1/tasks` · MCP `create_task`
+
+Request: `title` (required, 1-200); `list_id` (optional; absent or
+`null` means the Inbox); `notes` (optional, `null` allowed, <= 5,000);
+`due_date` (optional, `YYYY-MM-DD` or `null`); `priority` (optional,
+default `normal`); `idempotency_key` (optional). The task is appended to
+the end of its list. Response `201`:
+`{ "task": Task, "idempotent_replay": false }`. A `list_id` that is
+unknown or another user's: `404 list_not_found`.
+
+<!-- example: tasks/create_task.request -->
+```json
+{
+  "list_id": "dd857f2b-e9fb-4b57-bfd9-c9abbfe5d05a",
+  "title": "Renew registration",
+  "notes": "Bring proof of insurance",
+  "due_date": "2099-01-15",
+  "priority": "high"
+}
+```
+<!-- example: tasks/create_task.response 201 -->
+```json
+{
+  "task": {
+    "id": "d9708d3a-d67a-4138-a717-f9197df4f3dc",
+    "list_id": "dd857f2b-e9fb-4b57-bfd9-c9abbfe5d05a",
+    "title": "Renew registration",
+    "notes": "Bring proof of insurance",
+    "due_date": "2099-01-15",
+    "priority": "high",
+    "status": "open",
+    "completed_at": null,
+    "position": 1,
+    "created_at": "2026-12-05T19:39:02.624Z",
+    "updated_at": "2026-12-05T19:39:02.624Z",
+    "deleted_at": null
+  },
+  "idempotent_replay": false
+}
+```
+
+A validation failure (`400`):
+
+<!-- example: tasks/error_validation.response 400 -->
+```json
+{
+  "error": {
+    "code": "validation_error",
+    "message": "title must be non-empty",
+    "request_id": "0ec9b64d-3e88-4efa-bce9-5990e808c667"
+  }
+}
+```
+
+### list_tasks — `GET /api/v1/tasks?list_id=&status=&due_before=&overdue=&limit=&cursor=` · MCP `list_tasks`
+
+Paginated. All filters optional and combined with AND: `list_id`;
+`status` (`open` | `done`); `due_before` (`YYYY-MM-DD`, exclusive;
+tasks with no due date never match); `overdue` (`true` means open and
+due before today, America/Denver; over REST only the literal `true`
+turns it on). Sorted by due date ascending with undated tasks last,
+then `position`, then `created_at`. Without `status`, open and done
+tasks are both returned; soft-deleted tasks never are. Response `200`:
+`{ "tasks": Task[], "next_cursor": string | null }`.
+
+<!-- example: tasks/list_tasks.response 200 -->
+```json
+{
+  "tasks": [
+    {
+      "id": "d9708d3a-d67a-4138-a717-f9197df4f3dc",
+      "list_id": "dd857f2b-e9fb-4b57-bfd9-c9abbfe5d05a",
+      "title": "Renew registration",
+      "notes": "Bring proof of insurance",
+      "due_date": "2099-01-15",
+      "priority": "high",
+      "status": "open",
+      "completed_at": null,
+      "position": 1,
+      "created_at": "2026-12-05T19:39:02.624Z",
+      "updated_at": "2026-12-05T19:39:02.624Z",
+      "deleted_at": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+### update_task — `PATCH /api/v1/tasks/{id}` · MCP `update_task`
+
+Partial update: `id` (MCP; the path on REST) plus any of `title`,
+`notes` (`null` clears), `due_date` (`null` clears), `priority`,
+`status`, `list_id`. Setting `status` to `done` stamps `completed_at`
+(unchanged if already done); `open` reopens it and clears
+`completed_at`. A `list_id` that differs from the current one moves the
+task to the end of that list; it must be the caller's own live list, else
+`404 list_not_found`. Response `200`: `{ "task": Task }`. Unknown,
+foreign or deleted task: `404 task_not_found`.
+
+<!-- example: tasks/update_task.request -->
+```json
+{ "status": "done" }
+```
+<!-- example: tasks/update_task.response 200 -->
+```json
+{
+  "task": {
+    "id": "d9708d3a-d67a-4138-a717-f9197df4f3dc",
+    "list_id": "dd857f2b-e9fb-4b57-bfd9-c9abbfe5d05a",
+    "title": "Renew registration",
+    "notes": "Bring proof of insurance",
+    "due_date": "2099-01-15",
+    "priority": "high",
+    "status": "done",
+    "completed_at": "2026-12-05T19:39:02.625Z",
+    "position": 1,
+    "created_at": "2026-12-05T19:39:02.624Z",
+    "updated_at": "2026-12-05T19:39:02.625Z",
+    "deleted_at": null
+  }
+}
+```
+
+### delete_task — `DELETE /api/v1/tasks/{id}` · MCP `delete_task { id }`
+
+Soft-deletes the task. Response `200`: `{ "deleted": Task }` with
+`deleted_at` set. A task that is unknown, foreign, or already deleted:
+`404 task_not_found`.
+
+<!-- example: tasks/delete_task.response 200 -->
+```json
+{
+  "deleted": {
+    "id": "d9708d3a-d67a-4138-a717-f9197df4f3dc",
+    "list_id": "dd857f2b-e9fb-4b57-bfd9-c9abbfe5d05a",
+    "title": "Renew registration",
+    "notes": "Bring proof of insurance",
+    "due_date": "2099-01-15",
+    "priority": "high",
+    "status": "done",
+    "completed_at": "2026-12-05T19:39:02.625Z",
+    "position": 1,
+    "created_at": "2026-12-05T19:39:02.624Z",
+    "updated_at": "2026-12-05T19:39:02.626Z",
+    "deleted_at": "2026-12-05T19:39:02.626Z"
+  }
+}
+```
+
+<!-- example: tasks/error_not_found.response 404 -->
+```json
+{
+  "error": {
+    "code": "task_not_found",
+    "message": "task not found",
+    "request_id": "9671a39a-621b-46fc-8a44-df11254afaf3"
+  }
+}
+```
+
+### get_due — `GET /api/v1/tasks/due` · MCP `get_due`
+
+No arguments, not paginated. Open, non-deleted tasks that have a due
+date, in three buckets by America/Denver day: `overdue` (before
+today), `today`, and `next_7_days` (after today, up to and including
+today + 7). Each bucket is sorted by due date, then `position`, then
+`created_at`. Response `200`:
+`{ "overdue": Task[], "today": Task[], "next_7_days": Task[] }`.
+
+<!-- example: tasks/get_due.response 200 -->
+```json
+{
+  "overdue": [
+    {
+      "id": "a4245194-b2a9-4c5a-8a68-b9207f36afdc",
+      "list_id": "9d0c5500-2234-4ce9-b139-2f630bbc2859",
+      "title": "File old form",
+      "notes": null,
+      "due_date": "2000-01-01",
+      "priority": "normal",
+      "status": "open",
+      "completed_at": null,
+      "position": 3,
+      "created_at": "2026-12-05T19:39:13.685Z",
+      "updated_at": "2026-12-05T19:39:13.685Z",
+      "deleted_at": null
+    }
+  ],
+  "today": [
+    {
+      "id": "9b3287be-026b-40e4-8903-58d802a39a4f",
+      "list_id": "9d0c5500-2234-4ce9-b139-2f630bbc2859",
+      "title": "Pay water bill",
+      "notes": null,
+      "due_date": "2026-12-05",
+      "priority": "normal",
+      "status": "open",
+      "completed_at": null,
+      "position": 1,
+      "created_at": "2026-12-05T19:39:13.684Z",
+      "updated_at": "2026-12-05T19:39:13.684Z",
+      "deleted_at": null
+    }
+  ],
+  "next_7_days": [
+    {
+      "id": "d43194b2-12a3-4659-a7df-f3490b08f3a2",
+      "list_id": "9d0c5500-2234-4ce9-b139-2f630bbc2859",
+      "title": "Mail package",
+      "notes": null,
+      "due_date": "2026-12-08",
+      "priority": "normal",
+      "status": "open",
+      "completed_at": null,
+      "position": 2,
+      "created_at": "2026-12-05T19:39:13.684Z",
+      "updated_at": "2026-12-05T19:39:13.684Z",
+      "deleted_at": null
+    }
+  ]
+}
+```
+
+## Maintenance operations
+
+Module key `maintenance`. Assets (a home, a vehicle, equipment),
+recurring maintenance schedules on an asset, records of completed work,
+and odometer readings. Thirteen tools; each has a REST route with the
+identical name, arguments and return shape. Over REST the `{id}` below is
+the path segment; over MCP it is the `id` argument.
+
+```ts
+type IntervalUnit = "day" | "week" | "month" | "year";
+
+interface Asset {
+  id: string;
+  name: string;                // 1-200 characters
+  type: string;                // free text, 1-100; default "other"
+  details: string | null;      // make/model/year/VIN notes, <= 5,000
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+interface MaintenanceTask {    // a recurring schedule
+  id: string;
+  asset_id: string;
+  title: string;               // 1-200 characters
+  interval_value: number;      // integer >= 1
+  interval_unit: IntervalUnit;
+  last_completed_date: string | null; // YYYY-MM-DD
+  next_due: string;                   // YYYY-MM-DD
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+  asset_name?: string;         // present only in get_due_maintenance
+}
+
+interface ServiceRecord {      // completed work
+  id: string;
+  asset_id: string;
+  task_id: string | null;      // the schedule it completed, if any
+  title: string;
+  performed_at: string;        // YYYY-MM-DD
+  cost_cents: number | null;   // integer >= 0
+  notes: string | null;        // <= 5,000
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+interface MileageReading {
+  id: string;
+  asset_id: string;
+  reading: number;             // integer >= 0
+  recorded_on: string;         // YYYY-MM-DD
+  created_at: string;
+  deleted_at: string | null;
+}
+```
+
+Unknown ids and ids that belong to another user are the same `404`
+(`asset_not_found`, `maintenance_task_not_found`). Deletes are soft.
+
+### create_asset — `POST /api/v1/maintenance/assets` · MCP `create_asset`
+
+Request: `name` (required), `type` (optional, default `other`),
+`details` (optional, `null` allowed), `idempotency_key` (optional).
+Response `201`: `{ "asset": Asset, "idempotent_replay": false }`
+(idempotent replay: see `create_list`).
+
+<!-- example: maintenance/create_asset.request -->
+```json
+{ "name": "Subaru Outback", "type": "vehicle", "details": "2019, VIN ending 4821" }
+```
+<!-- example: maintenance/create_asset.response 201 -->
+```json
+{
+  "asset": {
+    "id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "name": "Subaru Outback",
+    "type": "vehicle",
+    "details": "2019, VIN ending 4821",
+    "created_at": "2026-12-05T19:39:02.628Z",
+    "updated_at": "2026-12-05T19:39:02.628Z",
+    "deleted_at": null
+  },
+  "idempotent_replay": false
+}
+```
+
+### list_assets — `GET /api/v1/maintenance/assets?limit=&cursor=` · MCP `list_assets`
+
+Paginated; sorted by name, then creation. Response `200`:
+`{ "assets": Asset[], "next_cursor": string | null }`.
+
+<!-- example: maintenance/list_assets.response 200 -->
+```json
+{
+  "assets": [
+    {
+      "id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+      "name": "Subaru Outback",
+      "type": "vehicle",
+      "details": "2019, VIN ending 4821",
+      "created_at": "2026-12-05T19:39:02.628Z",
+      "updated_at": "2026-12-05T19:39:02.628Z",
+      "deleted_at": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+### get_asset — `GET /api/v1/maintenance/assets/{id}` · MCP `get_asset { id }`
+
+Response `200`: `{ "asset": Asset }`. Unknown or foreign: `404 asset_not_found`.
+
+<!-- example: maintenance/get_asset.response 200 -->
+```json
+{
+  "asset": {
+    "id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "name": "Subaru Outback",
+    "type": "vehicle",
+    "details": "2019, VIN ending 4821",
+    "created_at": "2026-12-05T19:39:02.628Z",
+    "updated_at": "2026-12-05T19:39:02.628Z",
+    "deleted_at": null
+  }
+}
+```
+
+### update_asset — `PATCH /api/v1/maintenance/assets/{id}` · MCP `update_asset`
+
+Partial update of `name`, `type`, `details` (`null` clears). Response
+`200`: `{ "asset": Asset }`. `404 asset_not_found`.
+
+<!-- example: maintenance/update_asset.request -->
+```json
+{ "details": "2019, 62k miles" }
+```
+<!-- example: maintenance/update_asset.response 200 -->
+```json
+{
+  "asset": {
+    "id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "name": "Subaru Outback",
+    "type": "vehicle",
+    "details": "2019, 62k miles",
+    "created_at": "2026-12-05T19:39:02.628Z",
+    "updated_at": "2026-12-05T19:39:02.629Z",
+    "deleted_at": null
+  }
+}
+```
+
+### delete_asset — `DELETE /api/v1/maintenance/assets/{id}` · MCP `delete_asset { id }`
+
+Soft-deletes the asset together with its maintenance schedules, service
+records and mileage readings, atomically. Response `200`:
+`{ "deleted": Asset }`. `404 asset_not_found` afterwards (and for an
+unknown or foreign id).
+
+<!-- example: maintenance/delete_asset.response 200 -->
+```json
+{
+  "deleted": {
+    "id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "name": "Subaru Outback",
+    "type": "vehicle",
+    "details": "2019, 62k miles",
+    "created_at": "2026-12-05T19:39:02.628Z",
+    "updated_at": "2026-12-05T19:39:02.640Z",
+    "deleted_at": "2026-12-05T19:39:02.640Z"
+  }
+}
+```
+
+<!-- example: maintenance/error_not_found.response 404 -->
+```json
+{
+  "error": {
+    "code": "asset_not_found",
+    "message": "asset not found",
+    "request_id": "7bc75bdd-3140-4d3c-bd09-6698889e26cc"
+  }
+}
+```
+
+### create_maintenance_task — `POST /api/v1/maintenance/tasks` · MCP `create_maintenance_task`
+
+Creates a recurring schedule. Request: `asset_id`, `title`,
+`interval_value` (integer >= 1) and `interval_unit` (all required);
+`first_due_date`, `last_completed_date` (optional, `YYYY-MM-DD` or
+`null`); `idempotency_key` (optional). `next_due` is `first_due_date` if
+given (today or a past date is allowed, for work already due); else
+`last_completed_date` plus the interval; else today (Denver) plus the
+interval. Response `201`: `{ "task": MaintenanceTask, "idempotent_replay": false }`.
+Unknown or foreign asset: `404 asset_not_found`.
+
+<!-- example: maintenance/create_maintenance_task.request -->
+```json
+{
+  "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+  "title": "Oil change",
+  "interval_value": 6,
+  "interval_unit": "month",
+  "last_completed_date": "2098-06-01"
+}
+```
+<!-- example: maintenance/create_maintenance_task.response 201 -->
+```json
+{
+  "task": {
+    "id": "0b7d683e-ea50-4aa2-ab0d-b0d2803f04d9",
+    "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "title": "Oil change",
+    "interval_value": 6,
+    "interval_unit": "month",
+    "last_completed_date": "2098-06-01",
+    "next_due": "2098-12-01",
+    "created_at": "2026-12-05T19:39:02.629Z",
+    "updated_at": "2026-12-05T19:39:02.629Z",
+    "deleted_at": null
+  },
+  "idempotent_replay": false
+}
+```
+
+### update_maintenance_task — `PATCH /api/v1/maintenance/tasks/{id}` · MCP `update_maintenance_task`
+
+Partial update of `title`, `interval_value`, `interval_unit`, `next_due`
+(`YYYY-MM-DD`). Setting `next_due` reschedules; changing the interval
+alone does **not** move an existing `next_due`. Response `200`:
+`{ "task": MaintenanceTask }`. `404 maintenance_task_not_found`.
+
+<!-- example: maintenance/update_maintenance_task.request -->
+```json
+{ "next_due": "2098-12-15" }
+```
+<!-- example: maintenance/update_maintenance_task.response 200 -->
+```json
+{
+  "task": {
+    "id": "0b7d683e-ea50-4aa2-ab0d-b0d2803f04d9",
+    "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "title": "Oil change",
+    "interval_value": 6,
+    "interval_unit": "month",
+    "last_completed_date": "2098-06-01",
+    "next_due": "2098-12-15",
+    "created_at": "2026-12-05T19:39:02.629Z",
+    "updated_at": "2026-12-05T19:39:02.629Z",
+    "deleted_at": null
+  }
+}
+```
+
+### delete_maintenance_task — `DELETE /api/v1/maintenance/tasks/{id}` · MCP `delete_maintenance_task { id }`
+
+Soft-deletes the schedule. Response `200`: `{ "deleted": MaintenanceTask }`.
+`404 maintenance_task_not_found`.
+
+<!-- example: maintenance/delete_maintenance_task.response 200 -->
+```json
+{
+  "deleted": {
+    "id": "0b7d683e-ea50-4aa2-ab0d-b0d2803f04d9",
+    "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "title": "Oil change",
+    "interval_value": 6,
+    "interval_unit": "month",
+    "last_completed_date": "2098-12-10",
+    "next_due": "2099-06-10",
+    "created_at": "2026-12-05T19:39:02.629Z",
+    "updated_at": "2026-12-05T19:39:02.639Z",
+    "deleted_at": "2026-12-05T19:39:02.639Z"
+  }
+}
+```
+
+### get_asset_maintenance — `GET /api/v1/maintenance/assets/{id}/maintenance?limit=&cursor=` · MCP `get_asset_maintenance`
+
+An asset's schedules (by `next_due` ascending) and service records
+(newest `performed_at` first). Both lists share **one** pagination
+window (`limit`/`cursor`): `next_cursor` is non-null when either list
+filled its page. Response `200`:
+`{ "tasks": MaintenanceTask[], "records": ServiceRecord[], "next_cursor": string | null }`.
+`404 asset_not_found`.
+
+<!-- example: maintenance/get_asset_maintenance.response 200 -->
+```json
+{
+  "tasks": [
+    {
+      "id": "0b7d683e-ea50-4aa2-ab0d-b0d2803f04d9",
+      "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+      "title": "Oil change",
+      "interval_value": 6,
+      "interval_unit": "month",
+      "last_completed_date": "2098-12-10",
+      "next_due": "2099-06-10",
+      "created_at": "2026-12-05T19:39:02.629Z",
+      "updated_at": "2026-12-05T19:39:02.630Z",
+      "deleted_at": null
+    }
+  ],
+  "records": [
+    {
+      "id": "d3278c58-5852-46d8-b64c-034b5685834a",
+      "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+      "task_id": "0b7d683e-ea50-4aa2-ab0d-b0d2803f04d9",
+      "title": "Oil change",
+      "performed_at": "2098-12-10",
+      "cost_cents": 8995,
+      "notes": "Synthetic 0W-20",
+      "created_at": "2026-12-05T19:39:02.630Z",
+      "updated_at": "2026-12-05T19:39:02.630Z",
+      "deleted_at": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+### record_maintenance — `POST /api/v1/maintenance/records` · MCP `record_maintenance`
+
+Records completed work. Request: `asset_id`, `title`, `performed_at`
+(`YYYY-MM-DD`) required; `task_id` (optional, `null` allowed),
+`cost_cents` (optional integer >= 0), `notes` (optional),
+`idempotency_key` (optional). With `task_id`, the schedule advances in
+the same atomic write: `last_completed_date` becomes `performed_at` and
+`next_due` becomes `performed_at` plus the interval. The schedule must
+belong to the same asset, else `404 maintenance_task_not_found`.
+Response `201`:
+`{ "record": ServiceRecord, "task": MaintenanceTask | null, "idempotent_replay": false }`
+where `task` is the advanced schedule, or `null` when no `task_id` was
+given.
+
+<!-- example: maintenance/record_maintenance.request -->
+```json
+{
+  "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+  "task_id": "0b7d683e-ea50-4aa2-ab0d-b0d2803f04d9",
+  "title": "Oil change",
+  "performed_at": "2098-12-10",
+  "cost_cents": 8995,
+  "notes": "Synthetic 0W-20"
+}
+```
+<!-- example: maintenance/record_maintenance.response 201 -->
+```json
+{
+  "record": {
+    "id": "d3278c58-5852-46d8-b64c-034b5685834a",
+    "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "task_id": "0b7d683e-ea50-4aa2-ab0d-b0d2803f04d9",
+    "title": "Oil change",
+    "performed_at": "2098-12-10",
+    "cost_cents": 8995,
+    "notes": "Synthetic 0W-20",
+    "created_at": "2026-12-05T19:39:02.630Z",
+    "updated_at": "2026-12-05T19:39:02.630Z",
+    "deleted_at": null
+  },
+  "task": {
+    "id": "0b7d683e-ea50-4aa2-ab0d-b0d2803f04d9",
+    "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "title": "Oil change",
+    "interval_value": 6,
+    "interval_unit": "month",
+    "last_completed_date": "2098-12-10",
+    "next_due": "2099-06-10",
+    "created_at": "2026-12-05T19:39:02.629Z",
+    "updated_at": "2026-12-05T19:39:02.630Z",
+    "deleted_at": null
+  },
+  "idempotent_replay": false
+}
+```
+
+### get_due_maintenance — `GET /api/v1/maintenance/due` · MCP `get_due_maintenance`
+
+No arguments, not paginated. Schedules across all of the caller's
+non-deleted assets, in two buckets by America/Denver day: `overdue`
+(`next_due` before today) and `next_30_days` (today up to and including
+today + 30). Each bucket is sorted by `next_due`, then creation. Every
+item also carries `asset_name`. Response `200`:
+`{ "overdue": MaintenanceTask[], "next_30_days": MaintenanceTask[] }`.
+
+<!-- example: maintenance/get_due_maintenance.response 200 -->
+```json
+{
+  "overdue": [
+    {
+      "id": "d7583d92-1ea7-425d-8a45-4e1e51fb131a",
+      "asset_id": "6da4de74-28da-49ac-a780-9c60e70073c0",
+      "title": "Rotate tires",
+      "interval_value": 1,
+      "interval_unit": "year",
+      "last_completed_date": null,
+      "next_due": "2000-01-01",
+      "created_at": "2026-12-05T19:39:13.689Z",
+      "updated_at": "2026-12-05T19:39:13.689Z",
+      "deleted_at": null,
+      "asset_name": "Subaru Outback"
+    }
+  ],
+  "next_30_days": [
+    {
+      "id": "627cd0ed-8789-4c31-af83-226d8399622d",
+      "asset_id": "6da4de74-28da-49ac-a780-9c60e70073c0",
+      "title": "Replace wipers",
+      "interval_value": 1,
+      "interval_unit": "year",
+      "last_completed_date": null,
+      "next_due": "2026-12-15",
+      "created_at": "2026-12-05T19:39:13.690Z",
+      "updated_at": "2026-12-05T19:39:13.690Z",
+      "deleted_at": null,
+      "asset_name": "Subaru Outback"
+    }
+  ]
+}
+```
+
+### record_mileage — `POST /api/v1/maintenance/mileage` · MCP `record_mileage`
+
+Request: `asset_id`, `reading` (integer >= 0) required; `recorded_on`
+(`YYYY-MM-DD`, default today in Denver); `idempotency_key` (optional).
+A `reading` lower than the asset's highest recorded reading is rejected
+with `400 validation_error`; `recorded_on` is not considered, so readings
+are not guaranteed to increase with `recorded_on` (a higher reading with
+an earlier date is accepted). Response `201`:
+`{ "reading": MileageReading, "idempotent_replay": false }`.
+`404 asset_not_found`.
+
+<!-- example: maintenance/record_mileage.request -->
+```json
+{ "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8", "reading": 62000, "recorded_on": "2098-12-10" }
+```
+<!-- example: maintenance/record_mileage.response 201 -->
+```json
+{
+  "reading": {
+    "id": "07b61967-ceeb-405e-8cb1-105f02170ba2",
+    "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "reading": 62000,
+    "recorded_on": "2098-12-10",
+    "created_at": "2026-12-05T19:39:02.631Z",
+    "deleted_at": null
+  },
+  "idempotent_replay": false
+}
+```
+
+A backwards reading (`400`):
+
+<!-- example: maintenance/error_mileage_backwards.response 400 -->
+```json
+{
+  "error": {
+    "code": "validation_error",
+    "message": "reading 100 is lower than the latest recorded reading 62000",
+    "request_id": "f7c6910e-a5ec-4e1d-81ef-102ff0b6dff9"
+  }
+}
+```
+
+### get_mileage — `GET /api/v1/maintenance/assets/{id}/mileage` · MCP `get_mileage { id }`
+
+Not paginated. `latest` is the reading with the highest value (`null`
+when there are none); `readings` is the full history, newest `recorded_on` first (then
+newest recorded). Response `200`:
+`{ "asset_id": string, "latest": MileageReading | null, "readings": MileageReading[] }`.
+`404 asset_not_found`.
+
+<!-- example: maintenance/get_mileage.response 200 -->
+```json
+{
+  "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+  "latest": {
+    "id": "07b61967-ceeb-405e-8cb1-105f02170ba2",
+    "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+    "reading": 62000,
+    "recorded_on": "2098-12-10",
+    "created_at": "2026-12-05T19:39:02.631Z",
+    "deleted_at": null
+  },
+  "readings": [
+    {
+      "id": "07b61967-ceeb-405e-8cb1-105f02170ba2",
+      "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",
+      "reading": 62000,
+      "recorded_on": "2098-12-10",
+      "created_at": "2026-12-05T19:39:02.631Z",
+      "deleted_at": null
+    }
+  ]
+}
+```
+
 ## Invariants
 
 1. DayTotals always equals the sum of that date's non-deleted entries.
@@ -276,3 +1196,20 @@ target_protein_g >= 0 if non-null; goal in enum if non-null. Else 400.
    timezone.
 7. Every query is scoped to the authenticated user; other users' data
    is indistinguishable from nonexistent data.
+
+### Tasks and maintenance
+
+8. Every tasks and maintenance query is scoped to the authenticated
+   user; another user's list, task, asset, schedule, record or reading
+   is the same `404` as a missing one.
+9. Deletes are soft. `delete_list` and `delete_asset` soft-delete their
+   children (open tasks; schedules, records and readings) in the same
+   atomic write.
+10. Completing a schedule (`record_maintenance` with `task_id`) records
+    the work and advances `last_completed_date` and `next_due` in one
+    atomic write, together with the idempotency record.
+11. A mileage `reading` lower than the asset's highest recorded reading
+    is a `400`. `recorded_on` is not considered, so readings do not
+    necessarily increase with `recorded_on`.
+12. Day boundaries (`get_due`, `get_due_maintenance`, defaults for
+    `recorded_on`) use America/Denver.

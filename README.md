@@ -55,10 +55,10 @@ after release. The spec is public too — see [`docs/`](docs/).
   token-minimal design, entry points and request flow (including the
   OAuth wrapper), platform services, storage, deployment shape.
 - [`docs/contracts.md`](docs/contracts.md) — the full MCP/REST contracts
-  for core + calories, including invariants. Tasks and maintenance do
-  not have contract documents yet; their tools and routes are listed in
-  the module catalog of [`docs/agents.md`](docs/agents.md), and the code
-  in `src/tools/` is the source of truth.
+  for core, calories, tasks and maintenance, including invariants. The
+  tasks, maintenance and core examples are checked against real
+  responses by `tests/contracts-docs.test.js`. The module catalog is in
+  [`docs/agents.md`](docs/agents.md).
 - [`docs/tenancy-and-auth.md`](docs/tenancy-and-auth.md) — tenancy rules,
   tool enablement, magic-link sign-in, browser sessions, and OAuth 2.1.
 - [`docs/infrastructure.md`](docs/infrastructure.md) — the Cloudflare
