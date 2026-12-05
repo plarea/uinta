@@ -23,8 +23,8 @@
 //      a global limit: Workers run many isolates. The cross-isolate
 //      mechanism is the Workers Rate Limiting binding. When
 //      `env.AUTH_RATE_LIMIT` is bound the throttle decision comes from
-//      it (keyed `fail:<client>` / `pub:<client>`) and the in-memory
-//      counters only bound the log. The binding is declared in
+//      it (keyed `fail:<client>` / `pub:<client>`) in addition to the
+//      in-memory counters, which still apply. The binding is declared in
 //      wrangler config (owner review), see docs/infrastructure.md.
 //
 // "Client" is the Cloudflare-supplied connecting IP (IPv6 reduced to its
@@ -79,11 +79,12 @@ const failedByClient = new WindowCounter();
 const logsByClient = new WindowCounter();
 const logsGlobal = new WindowCounter({ maxKeys: 1 });
 const publicByClient = new WindowCounter();
+const throttledSummaries = new WindowCounter();
 
 // Test hook: the counters are module state shared by every request in
 // the isolate, so tests that count rows reset them between cases.
 export function resetThrottleState() {
-  for (const c of [failedByClient, logsByClient, logsGlobal, publicByClient]) {
+  for (const c of [failedByClient, logsByClient, logsGlobal, publicByClient, throttledSummaries]) {
     c.bucket = -1;
     c.counts.clear();
   }
@@ -110,23 +111,25 @@ function ipv6Prefix64(ip) {
   return groups.slice(0, 4).map((g) => g.toLowerCase().replace(/^0+(?=.)/, "")).join(":") + "::/64";
 }
 
-// The throttle verdict for one key. With the Workers Rate Limiting
-// binding bound, it decides; otherwise the in-isolate count is
-// compared with `limit`. Fails open on any binding error and on a full
-// counter table: throttling must never take the service down.
+// The throttle verdict for one key: over budget when the in-isolate
+// count passes `limit`, or when the Workers Rate Limiting binding (if
+// bound) says no. The in-isolate count always applies, so binding a
+// limiter can only tighten the limit, never loosen it. Fails open on
+// any binding error and on a full counter table: throttling must never
+// take the service down.
 async function overBudget(env, counter, prefix, client, limit) {
   const count = counter.hit(`${prefix}:${client}`, clock());
+  let over = count !== null && count > limit;
   const binding = env?.AUTH_RATE_LIMIT;
-  if (binding && typeof binding.limit === "function") {
+  if (!over && binding && typeof binding.limit === "function") {
     try {
       const { success } = await binding.limit({ key: `${prefix}:${client}` });
-      return { over: success === false, count };
+      over = success === false;
     } catch (err) {
       console.error(`[throttle] rate limit binding failed: ${err?.message ?? err}`);
-      return { over: false, count };
     }
   }
-  return { over: count !== null && count > limit, count };
+  return { over, count };
 }
 
 // A failed API authentication from this request. Returns:
@@ -144,11 +147,11 @@ export async function noteFailedAuth(env, request, { logging = true } = {}) {
     // to count by, so nothing is throttled or sampled.
     return { throttled: false, log: "log" };
   }
-  const { over, count } = await overBudget(env, failedByClient, "fail", client, FAILED_AUTH_LIMIT);
+  const { over } = await overBudget(env, failedByClient, "fail", client, FAILED_AUTH_LIMIT);
   if (over) {
-    // One summary row when the in-isolate count first passes the limit
-    // (it can lag a bound rate limiter, which is only a missed summary).
-    const first = count === FAILED_AUTH_LIMIT + 1;
+    // One summary row per client per window, whichever of the in-isolate
+    // count or the bound limiter tripped first.
+    const first = throttledSummaries.hit(client, clock()) === 1;
     return { throttled: true, log: first && logging ? admitLog(client, "throttled") : null };
   }
   return { throttled: false, log: logging ? admitLog(client) : null };

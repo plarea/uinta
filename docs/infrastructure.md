@@ -413,8 +413,12 @@ namespace_id = "1001"
 ```
 
 The one limit applies to both keys the code uses (`fail:<client>` and
-`pub:<client>`), so choose it for the tighter of the two intents. This
-is a wrangler config change and needs owner review.
+`pub:<client>`). The in-code per-isolate limits (30 failed auths, 60
+public requests per minute) always apply as well, so the binding can
+only tighten them: with `limit = 60` it adds a cross-isolate cap at
+60 per minute for each key, and a lower limit would tighten the failed
+auth limit below 30. This is a wrangler config change and needs owner
+review.
 
 ## What Terraform does NOT do
 

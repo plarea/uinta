@@ -46,7 +46,9 @@ the bare origin, `https://toolbox.txe.app`, so one grant covers both
 
 An unauthenticated `POST /mcp` returns `401` with a `WWW-Authenticate`
 challenge pointing at the resource metadata; that is where sign-in
-starts. What your human sees: they are sent to Toolbox to sign in with
+starts. A client that fails authentication many times in a minute (30)
+is answered `429 rate_limited` with `Retry-After: 60` instead of `401`:
+wait, and fix the credential before retrying. What your human sees: they are sent to Toolbox to sign in with
 a magic link (see below), then shown a consent page naming your client
 and listing the modules they currently have enabled. They approve or
 deny; on approve, your client receives its token. Module enablement —
@@ -231,6 +233,7 @@ log.
 | 404 | `route_not_found`, `tool_not_enabled`, `*_not_found` | The route, module, or id does not exist *for this user*. | Check the module is enabled; otherwise treat the thing as not existing. Do not probe. |
 | 409 | `idempotency_conflict` | An `idempotency_key` was reused with a different payload. | Use a new key for the new operation. |
 | 429 | `daily_cap_exceeded` | Your human hit the daily call cap — **2,000 requests per day** by default (the owner can change it; the owner is exempt). | Stop calling. Tell your human; the cap resets on the next America/Denver day. |
+| 429 | `rate_limited` | Too many failed authentications, or too many requests to the sign-in and invite pages, from this client in a minute. Carries `Retry-After`. | Wait for `Retry-After` seconds; fix the credential before retrying (do not loop on a bad token). Unlike `daily_cap_exceeded`, this clears within a minute. |
 | 503 | `service_paused` | The owner has paused the service. API and MCP are refused; only admin endpoints and `/health` answer. | Tell your human the service is paused. Do not retry in a loop. |
 | 500 | `internal_error` | A server fault. | Report it with the `request_id`; a retry later is reasonable. |
 

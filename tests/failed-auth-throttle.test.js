@@ -109,7 +109,17 @@ test("the Workers Rate Limiting binding decides when bound", async () => {
   allow = true;
   assert.equal((await bad(app, "203.0.113.41")).status, 401, "binding says yes -> ordinary 401");
   const rows = await logRows(db);
-  assert.equal(rows.length, 1, "only the allowed failure was logged");
+  assert.deepEqual(rows.map((r) => r.error_code).sort(), ["auth_throttled", "unauthorized"],
+    "the allowed failure, plus one summary row recording that the first client was throttled");
+
+  // Whichever trips first (the bound limiter here, from its 10th call; the in-isolate
+  // count at 31 later), a client gets exactly one throttled summary row per window.
+  resetThrottleState();
+  let n = 0;
+  const early = await setup({ env: { AUTH_RATE_LIMIT: { async limit() { n += 1; return { success: n < 10 }; } } } });
+  for (let i = 0; i < 100; i++) await bad(early.app, "203.0.113.43");
+  const earlyRows = await logRows(early.db);
+  assert.equal(earlyRows.filter((r) => r.error_code === "auth_throttled").length, 1);
 
   // A binding that throws fails open.
   const broken = await setup({ env: { AUTH_RATE_LIMIT: { async limit() { throw new Error("down"); } } } });
