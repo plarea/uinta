@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setup } from "./helpers.js";
 import { runContractScenario } from "./contract-examples.js";
+import { denverDate } from "../src/core/time.js";
 import { tasksModule } from "../src/tools/tasks/index.js";
 import { maintenanceModule } from "../src/tools/maintenance/index.js";
 
@@ -24,15 +25,39 @@ function docExamples() {
   return out;
 }
 
-// The structure of a value, ignoring the data: object keys (sorted),
-// primitive types, null, and for arrays "empty" or the first element's shape.
-function shape(v) {
-  if (v === null) return "null";
-  if (Array.isArray(v)) return v.length === 0 ? [] : [shape(v[0])];
-  if (typeof v === "object") {
-    return Object.fromEntries(Object.keys(v).sort().map((k) => [k, shape(v[k])]));
+// Does `real` have the structure of the documented `example`? Object
+// keys must be identical (recursively); primitives must have the same
+// type and the same null-ness; arrays must both be empty or both
+// non-empty, and EVERY element on either side must match the first
+// element of the other (so a missing field on any item fails).
+function matches(example, real, path = "$") {
+  const fail = (why) => { throw new assert.AssertionError({ message: `${path}: ${why}` }); };
+  if (example === null || real === null) {
+    if (example !== real) fail(`null mismatch (${JSON.stringify(example)} vs ${JSON.stringify(real)})`);
+    return;
   }
-  return typeof v;
+  if (Array.isArray(example) || Array.isArray(real)) {
+    if (!Array.isArray(example) || !Array.isArray(real)) fail("array vs non-array");
+    if ((example.length === 0) !== (real.length === 0)) fail("one array is empty and the other is not");
+    for (const [i, r] of real.entries()) matches(example[0], r, `${path}[real ${i}]`);
+    for (const [i, e] of example.entries()) matches(e, real[0], `${path}[doc ${i}]`);
+    return;
+  }
+  if (typeof example === "object") {
+    if (typeof real !== "object") fail("object vs primitive");
+    assert.deepEqual(Object.keys(real).sort(), Object.keys(example).sort(), `${path}: keys`);
+    for (const k of Object.keys(example)) matches(example[k], real[k], `${path}.${k}`);
+    return;
+  }
+  if (typeof example !== typeof real) fail(`type ${typeof example} vs ${typeof real}`);
+}
+
+// The core catalogue responses carry no ids or timestamps, so they are
+// compared exactly: the stale `tools` example (#104) must fail.
+const EXACT = new Set(["core/tools.response", "core/modules.response"]);
+function checkExample(key, example, real) {
+  if (EXACT.has(key)) assert.deepEqual(example, real, key);
+  else matches(example, real, key);
 }
 
 const EXPECTED_STATUS = {
@@ -51,9 +76,20 @@ const EXPECTED_STATUS = {
   "maintenance/delete_asset": 200, "maintenance/error_not_found": 404,
 };
 
+// The due buckets depend on today's Denver date, which the handlers read
+// themselves; if midnight passes mid-scenario, run it again.
+async function scenario() {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = denverDate();
+    const { app, db, users, tokens } = await setup();
+    const real = await runContractScenario({ app, db, user: users.a, token: tokens.a });
+    if (denverDate() === before) return real;
+  }
+  throw new Error("the Denver date changed during every attempt");
+}
+
 test("every documented example has the shape of the real request and response", async () => {
-  const { app, db, users, tokens } = await setup();
-  const real = await runContractScenario({ app, db, user: users.a, token: tokens.a });
+  const real = await scenario();
   const docs = docExamples();
 
   for (const [name, step] of Object.entries(real)) {
@@ -61,13 +97,13 @@ test("every documented example has the shape of the real request and response", 
     assert.equal(step.status, EXPECTED_STATUS[name], `${name}: status`);
     const response = docs.get(`${name}.response`);
     assert.ok(response !== undefined, `docs/contracts.md has no example for ${name}.response`);
-    assert.deepEqual(shape(response), shape(step.response), `${name}.response`);
+    checkExample(`${name}.response`, response, step.response);
   }
   for (const [key, example] of docs) {
     const [name, part] = key.split(".");
     const step = real[name];
     assert.ok(step, `documented example ${key} has no scenario step`);
-    if (part === "request") assert.deepEqual(shape(example), shape(step.request), key);
+    if (part === "request") matches(example, step.request, key);
     else assert.equal(part, "response", `bad example key ${key}`);
   }
   assert.deepEqual(Object.keys(EXPECTED_STATUS).sort(),
@@ -90,4 +126,22 @@ test("every registered tasks and maintenance tool has an MCP heading", () => {
   const heads = [...DOC.matchAll(/^### ([a-z_]+) — .*MCP `([a-z_]+)/gm)];
   const documented = new Set(heads.map((m) => m[2]));
   for (const name of registered) assert.ok(documented.has(name), `${name} has no "MCP \`${name}\`" heading`);
+});
+
+test("the guard catches drift: the stale /api/v1/tools example and a missing field both fail", async () => {
+  const real = await scenario();
+  const stale = { tools: [
+    { key: "calories", name: "Calories", implemented: true, enabled: true },
+    { key: "tasks", name: "Tasks", implemented: false, enabled: false },
+  ] };
+  assert.throws(() => checkExample("core/tools.response", stale, real["core/tools"].response));
+  const due = real["maintenance/get_due_maintenance"].response;
+  const withoutAssetName = structuredClone(due);
+  delete withoutAssetName.next_30_days[0].asset_name;
+  assert.throws(() => matches(withoutAssetName, due), /keys/);
+  // A field missing on the SECOND real item is caught too, not just the first.
+  const second = structuredClone(due);
+  second.overdue.push({ ...second.overdue[0] });
+  delete second.overdue[1].asset_name;
+  assert.throws(() => matches(due, second));
 });
