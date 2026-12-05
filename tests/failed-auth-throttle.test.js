@@ -280,6 +280,18 @@ test("deployed entry: guessing tb_ or arbitrary bearers through /mcp is throttle
     assert.equal((await over.json()).error.code, "rate_limited");
     assert.equal((await mcpCall(call, "203.0.113.62", auth)).status, 401, "another client is unaffected");
   }
+  // The provider treats "/mcp/" and "/mcp/anything" as the API route too, so a
+  // trailing slash must not step around the budget; "/mcpx" is not that route.
+  for (const path of ["/mcp/", "/mcp/sub"]) {
+    resetThrottleState();
+    const at = (ip) => call(new Request(`${BASE}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer tb_guess", "cf-connecting-ip": ip },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }));
+    for (let i = 0; i < FAILED_AUTH_LIMIT; i++) assert.equal((await at("203.0.113.64")).status, 401, `${path} attempt ${i + 1}`);
+    assert.equal((await at("203.0.113.64")).status, 429, path);
+  }
   // The budget is shared with REST: a client that used it up there is over here.
   resetThrottleState();
   const { app } = await setup();

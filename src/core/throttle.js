@@ -238,10 +238,15 @@ export function rateLimitedResponse() {
 // connectors refresh tokens from shared egress IPs, and a 429 in the
 // app's error shape is not an RFC 6749 token error.
 const PROVIDER_BUDGETED = new Set(["/oauth/register"]);
+// The provider's own rule for apiRoute "/mcp" (workers-oauth-provider
+// matchApiRoute): the path itself or anything under it. So "/mcp/" and
+// "/mcp/x" reach the provider (and its D1 lookup) too and must be
+// counted; "/mcpx" does not match.
+const isMcpPath = (path) => path === "/mcp" || path.startsWith("/mcp/");
 export async function guardProvider(env, request, run) {
   const path = new URL(request.url).pathname;
   if (PROVIDER_BUDGETED.has(path) && await publicOverBudget(env, request)) return rateLimitedResponse();
-  if (path !== "/mcp" || !isThrottleableCredential(request.headers.get("authorization"))) return run();
+  if (!isMcpPath(path) || !isThrottleableCredential(request.headers.get("authorization"))) return run();
   const res = await run();
   if (res.status !== 401) return res;
   const client = clientKey(request);
