@@ -8,9 +8,10 @@
 //
 // Decision (docs/tenancy-and-auth.md, "Failed-auth logging and
 // throttling"):
-//   1. LOGGING (the app-only entry's failed API auth; the deployed
-//      entry's /mcp failures are answered by the OAuth provider and
-//      were never logged) is bounded in code, per isolate and per minute: at most
+//   1. LOGGING (failed API auth that reaches the app: REST everywhere,
+//      and /mcp in the app-only dev entry; the deployed entry's /mcp
+//      failures are answered by the OAuth provider and were never
+//      logged) is bounded in code, per isolate and per minute: at most
 //      FAILED_AUTH_LOG_PER_CLIENT rows per client, then one "suppressed"
 //      summary row, then nothing; and at most FAILED_AUTH_LOG_GLOBAL
 //      rows in total across all clients (a flood from many addresses).
@@ -137,9 +138,7 @@ async function overBudget(env, counter, prefix, client, limit) {
 //                        written when the throttle first trips)
 //   { throttled: false, log: null | "log" | "suppressed" | "throttled" }
 //                        what to write: nothing, the row, or a summary.
-// `logging: false` counts the failure without spending log budget (the
-// deployed entry, where the provider's failures were never logged).
-export async function noteFailedAuth(env, request, { logging = true } = {}) {
+export async function noteFailedAuth(env, request) {
   const client = clientKey(request);
   if (client === null) {
     // No IP: not behind Cloudflare (local dev, tests; in production the
@@ -152,9 +151,9 @@ export async function noteFailedAuth(env, request, { logging = true } = {}) {
     // One summary row per client per window, whichever of the in-isolate
     // count or the bound limiter tripped first.
     const first = throttledSummaries.hit(client, clock()) === 1;
-    return { throttled: true, log: first && logging ? admitLog(client, "throttled") : null };
+    return { throttled: true, log: first ? admitLog(client, "throttled") : null };
   }
-  return { throttled: false, log: logging ? admitLog(client) : null };
+  return { throttled: false, log: admitLog(client) };
 }
 
 // Whether a public /auth/* or /invite/* request is over its budget.
@@ -190,21 +189,21 @@ export function rateLimitedResponse() {
 }
 
 // The deployed entry (src/worker.js): the OAuth provider authenticates
-// /mcp itself, so a bad bearer never reaches the app's authFailure.
-// Count the provider's own 401s on /mcp against the failed-auth budget
-// (a request that authenticates is never touched), and give the open
-// unauthenticated provider endpoints (/oauth/register writes to KV,
-// /oauth/token) the public per-client budget before the provider runs.
+// /mcp itself, so a bad bearer never reaches the app's authFailure. Its
+// 401s are deliberately NOT counted or rewritten here: they cost KV
+// reads only (no D1 row), and answering 429 instead of the provider's
+// 401 + WWW-Authenticate challenge would stop a client with an expired
+// token from refreshing, and hosted MCP connectors share egress IPs, so
+// one bad client could do that to the others. A per-client cap on /mcp
+// belongs in a Cloudflare WAF rate-limiting rule (docs/infrastructure.md).
+// The open, unauthenticated provider endpoints (/oauth/register writes
+// to KV, /oauth/token) get the public per-client budget before the
+// provider runs.
 const PROVIDER_BUDGETED = new Set(["/oauth/register", "/oauth/token"]);
 export async function guardProvider(env, request, run) {
   const path = new URL(request.url).pathname;
   if (PROVIDER_BUDGETED.has(path) && await publicOverBudget(env, request)) return rateLimitedResponse();
-  const response = await run();
-  if (path === "/mcp" && response.status === 401) {
-    const verdict = await noteFailedAuth(env, request, { logging: false });
-    if (verdict.throttled) return rateLimitedResponse();
-  }
-  return response;
+  return run();
 }
 
 export const SUMMARY_MESSAGES = {

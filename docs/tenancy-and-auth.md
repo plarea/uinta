@@ -170,13 +170,17 @@ both; the numbers are constants at the top of that file.
   invite endpoints) share a budget of 60 requests per client per
   minute, then `429`. Magic-link sending keeps its own per-email and
   per-IP limits (see above).
-- **Deployed entry.** The OAuth provider authenticates `/mcp` itself,
-  so a bad bearer never reaches the app's auth path. `src/worker.js`
-  therefore counts the provider's own `401`s on `/mcp` against the same
-  failed-auth budget (a request that authenticates is untouched; these
-  failures were never logged and still are not), and puts the open
-  provider endpoints `/oauth/register` (writes to KV) and
-  `/oauth/token` under the public per-client budget.
+- **Deployed entry.** The OAuth provider authenticates `/mcp` itself, so
+  a bad bearer there never reaches the app's auth path: it is answered
+  by the provider (`401` + `WWW-Authenticate`), costs KV reads only, and
+  writes no request-log row, so the unbounded-logging problem does not
+  exist on that path. It is deliberately **not** counted or rewritten
+  to `429`: that would stop a client with an expired token from
+  refreshing, and hosted MCP connectors share egress IPs, so one bad
+  client could do that to the others. A per-client cap on `/mcp` belongs
+  in a Cloudflare WAF rate-limiting rule (not in this repo). `src/worker.js`
+  does put the open provider endpoints `/oauth/register` (writes to KV)
+  and `/oauth/token` under the public per-client budget (`429`).
 - **"Client"** is `cf-connecting-ip` (IPv6 reduced to its /64), kept in
   memory only: the log has no IP column and never stores one. A request
   without it (local dev, tests) is never throttled.
@@ -184,9 +188,10 @@ both; the numbers are constants at the top of that file.
   run many isolates, so they are a backstop that bounds the worst case
   per isolate, not a global limit. The cross-isolate mechanism is the
   Workers Rate Limiting binding: when `env.AUTH_RATE_LIMIT` is bound it
-  makes the throttle decision (keys `fail:<client>` and `pub:<client>`,
-  one shared limit/period from its config) and any binding error fails
-  open. The binding stanza is in `docs/infrastructure.md`; it is not
+  adds a cross-isolate check on top of the in-isolate counters, which
+  still apply, so it can only tighten the limits (keys `fail:<client>`
+  and `pub:<client>`, one shared limit/period from its config); any
+  binding error fails open. The binding stanza is in `docs/infrastructure.md`; it is not
   declared yet (wrangler config needs the owner's review, and the
   `namespace_id` must be unique in the account).
 - Cloudflare WAF rate-limiting rules at the edge are the other option

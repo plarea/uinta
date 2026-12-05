@@ -161,20 +161,19 @@ async function deployed() {
   return { db, call: (request) => worker.fetch(request, env, ctx) };
 }
 
-test("deployed entry: bad-bearer /mcp calls are answered 429 after the failed-auth limit", async () => {
+test("deployed entry: bad-bearer /mcp calls keep the provider's 401 challenge (never rewritten to 429) and log nothing", async () => {
   const { call, db } = await deployed();
-  const mcp = (ip, auth = "Bearer garbage") => call(new Request(`${BASE}/mcp`, {
+  const mcp = (ip) => call(new Request(`${BASE}/mcp`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: auth, "cf-connecting-ip": ip },
+    headers: { "content-type": "application/json", authorization: "Bearer garbage", "cf-connecting-ip": ip },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
   }));
-  for (let i = 0; i < FAILED_AUTH_LIMIT; i++) assert.equal((await mcp("203.0.113.60")).status, 401);
-  const over = await mcp("203.0.113.60");
-  assert.equal(over.status, 429);
-  assert.equal(over.headers.get("retry-after"), "60");
-  assert.equal((await over.json()).error.code, "rate_limited");
-  assert.equal((await mcp("203.0.113.61")).status, 401, "another client is unaffected");
-  assert.equal((await logRows(db)).length, 0, "the provider's failures are counted, not logged (as before)");
+  for (let i = 0; i < FAILED_AUTH_LIMIT * 3; i++) {
+    const res = await mcp("203.0.113.60");
+    assert.equal(res.status, 401, `attempt ${i + 1}`);
+    assert.ok(res.headers.get("www-authenticate"), "the challenge that starts a token refresh is kept");
+  }
+  assert.equal((await logRows(db)).length, 0, "the provider's failures write no request-log rows");
 });
 
 test("deployed entry: /oauth/register and /oauth/token get the public per-client budget", async () => {
