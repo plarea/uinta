@@ -219,13 +219,19 @@ export function rateLimitedResponse() {
 }
 
 // The deployed entry (src/worker.js): the OAuth provider authenticates
-// /mcp itself, so a bad bearer never reaches the app's authFailure. Its
-// 401s are deliberately NOT counted or rewritten here: they cost KV
-// reads only (no D1 row), and answering 429 instead of the provider's
-// 401 + WWW-Authenticate challenge would stop a client with an expired
-// token from refreshing, and hosted MCP connectors share egress IPs, so
-// one bad client could do that to the others. A per-client cap on /mcp
-// belongs in a Cloudflare WAF rate-limiting rule (docs/infrastructure.md).
+// /mcp itself, so a bad bearer never reaches the app's authFailure.
+//   - A 401 for a credential that cannot be refreshed (a tb_ token or any
+//     bearer not shaped like a provider token; the provider checks tb_
+//     bearers against D1) counts toward the same per-client failed-auth
+//     budget as REST, and is answered 429 once it is over.
+//   - A 401 for a provider-shaped token (userId:grantId:secret), or for no
+//     Authorization header, is NOT counted or rewritten: it costs KV reads
+//     only, and a 429 instead of the provider's 401 + WWW-Authenticate
+//     challenge would stop a client with an expired token from
+//     refreshing, and hosted MCP connectors share egress IPs, so one bad
+//     client could do that to the others.
+//   A per-client cap on the rest of /mcp belongs in a Cloudflare WAF
+//   rate-limiting rule (docs/infrastructure.md).
 // The one open, unauthenticated provider endpoint that writes
 // (/oauth/register, to KV) gets the public per-client budget before the
 // provider runs. /oauth/token is deliberately NOT budgeted: hosted
@@ -235,7 +241,13 @@ const PROVIDER_BUDGETED = new Set(["/oauth/register"]);
 export async function guardProvider(env, request, run) {
   const path = new URL(request.url).pathname;
   if (PROVIDER_BUDGETED.has(path) && await publicOverBudget(env, request)) return rateLimitedResponse();
-  return run();
+  if (path !== "/mcp" || !isThrottleableCredential(request.headers.get("authorization"))) return run();
+  const res = await run();
+  if (res.status !== 401) return res;
+  const client = clientKey(request);
+  if (client === null) return res;
+  const { over } = await overBudget(env, failedByClient, "fail", client, FAILED_AUTH_LIMIT);
+  return over ? rateLimitedResponse() : res;
 }
 
 export const SUMMARY_MESSAGES = {

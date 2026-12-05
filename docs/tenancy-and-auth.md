@@ -182,18 +182,23 @@ both; the numbers are constants at the top of that file.
   minute, then `429`. Magic-link sending keeps its own per-email and
   per-IP limits (see above).
 - **Deployed entry.** The OAuth provider authenticates `/mcp` itself, so
-  a bad bearer there never reaches the app's auth path: it is answered
-  by the provider (`401` + `WWW-Authenticate`), costs KV reads only, and
-  writes no request-log row, so the unbounded-logging problem does not
-  exist on that path. It is deliberately **not** counted or rewritten
-  to `429`: that would stop a client with an expired token from
-  refreshing, and hosted MCP connectors share egress IPs, so one bad
-  client could do that to the others. A per-client cap on `/mcp` belongs
-  in a Cloudflare WAF rate-limiting rule (not in this repo). `src/worker.js`
-  does put the open `/oauth/register` endpoint (it writes to KV) under
-  the public per-client budget (`429`). `/oauth/token` is deliberately
-  not budgeted: hosted connectors refresh tokens from shared egress IPs,
-  and a `429` in the app's error shape is not an RFC 6749 token error.
+  a bad bearer there never reaches the app's auth path and writes no
+  request-log row. A `401` for a credential that cannot be refreshed (a
+  `tb_` token, which the provider checks against D1, or any bearer not
+  shaped like a provider token) counts toward the same per-client budget
+  as REST and becomes `429` once over it (`guardProvider` in
+  `src/core/throttle.js`). A `401` for a provider-shaped token
+  (`userId:grantId:secret`) or for no `Authorization` header is
+  deliberately **not** counted or rewritten: it costs KV reads only, a
+  `429` in place of the provider's `401` + `WWW-Authenticate` challenge
+  would stop a client with an expired token from refreshing, and hosted
+  MCP connectors share egress IPs, so one bad client could do that to the
+  others. A broader per-client cap on `/mcp` belongs in a Cloudflare WAF
+  rate-limiting rule (not in this repo). `src/worker.js` also puts the
+  open `/oauth/register` endpoint (it writes to KV) under the public
+  per-client budget (`429`). `/oauth/token` is deliberately not budgeted:
+  hosted connectors refresh tokens from shared egress IPs, and a `429` in
+  the app's error shape is not an RFC 6749 token error.
 - **What the throttle is and is not.** The `429` is a client signal and
   a bound on log and D1 *writes* (the log bound); it is not a load
   limiter. The throttle decision follows the credential check, so a

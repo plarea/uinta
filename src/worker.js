@@ -35,9 +35,11 @@ export default {
     // before providerForEnv, which derives the OAuth resource from it.
     const misconfigured = configErrorResponse(env);
     if (misconfigured) return withSecurityHeaders(request, misconfigured);
-    // Per-client budget around the provider (#89): only the open
-    // /oauth/register endpoint. /mcp 401s and /oauth/token are
-    // deliberately not budgeted (see guardProvider in core/throttle.js).
+    // Per-client budget around the provider (#89): the open
+    // /oauth/register endpoint, and /mcp 401s for credentials that cannot
+    // be refreshed (tb_ or non-provider-shaped bearers). Provider-shaped
+    // /mcp 401s and /oauth/token are deliberately not budgeted (see
+    // guardProvider in core/throttle.js).
     const response = handlePageAsset(request)
       ?? await guardProvider(env, request, () => providerForEnv(env).fetch(request, env, ctx));
     return withSecurityHeaders(request, response);

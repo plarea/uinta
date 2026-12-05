@@ -246,19 +246,45 @@ async function deployed() {
   return { db, call: (request) => worker.fetch(request, env, ctx) };
 }
 
-test("deployed entry: bad-bearer /mcp calls keep the provider's 401 challenge (never rewritten to 429) and log nothing", async () => {
+const mcpCall = (call, ip, authorization) => call(new Request(`${BASE}/mcp`, {
+  method: "POST",
+  headers: {
+    "content-type": "application/json", "cf-connecting-ip": ip,
+    ...(authorization ? { authorization } : {}),
+  },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+}));
+
+test("deployed entry: a provider-shaped or absent credential keeps the provider's 401 challenge (never 429) and logs nothing", async () => {
   const { call, db } = await deployed();
-  const mcp = (ip) => call(new Request(`${BASE}/mcp`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: "Bearer garbage", "cf-connecting-ip": ip },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-  }));
-  for (let i = 0; i < FAILED_AUTH_LIMIT * 3; i++) {
-    const res = await mcp("203.0.113.60");
-    assert.equal(res.status, 401, `attempt ${i + 1}`);
-    assert.ok(res.headers.get("www-authenticate"), "the challenge that starts a token refresh is kept");
+  for (const [label, auth] of [["provider-shaped", "Bearer 1:grantid:expiredsecret"], ["absent", null]]) {
+    for (let i = 0; i < FAILED_AUTH_LIMIT * 3; i++) {
+      const res = await mcpCall(call, "203.0.113.60", auth);
+      assert.equal(res.status, 401, `${label} attempt ${i + 1}`);
+      assert.ok(res.headers.get("www-authenticate"), "the challenge that starts a token refresh is kept");
+    }
   }
   assert.equal((await logRows(db)).length, 0, "the provider's failures write no request-log rows");
+});
+
+test("deployed entry: guessing tb_ or arbitrary bearers through /mcp is throttled like REST", async () => {
+  const { call } = await deployed();
+  for (const auth of ["Bearer tb_guess", "Bearer x"]) {
+    resetThrottleState();
+    for (let i = 0; i < FAILED_AUTH_LIMIT; i++) {
+      assert.equal((await mcpCall(call, "203.0.113.61", auth)).status, 401, `${auth} attempt ${i + 1}`);
+    }
+    const over = await mcpCall(call, "203.0.113.61", auth);
+    assert.equal(over.status, 429, auth);
+    assert.equal(over.headers.get("retry-after"), "60");
+    assert.equal((await over.json()).error.code, "rate_limited");
+    assert.equal((await mcpCall(call, "203.0.113.62", auth)).status, 401, "another client is unaffected");
+  }
+  // The budget is shared with REST: a client that used it up there is over here.
+  resetThrottleState();
+  const { app } = await setup();
+  for (let i = 0; i < FAILED_AUTH_LIMIT; i++) await bad(app, "203.0.113.63");
+  assert.equal((await mcpCall(call, "203.0.113.63", "Bearer tb_guess")).status, 429);
 });
 
 test("deployed entry: /oauth/register gets the public per-client budget; /oauth/token does not", async () => {
