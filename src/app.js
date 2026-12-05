@@ -60,7 +60,7 @@
 // carries its request_id so a failure can be quoted and found.
 
 import { authenticate, listUserTokens, mintToken, parseTokenExpiry, revokeUserToken, userForGrantProps } from "./core/auth.js";
-import { negotiateProtocolVersion, SERVER_VERSION } from "./core/version.js";
+import { negotiateProtocolVersion, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "./core/version.js";
 import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
@@ -700,6 +700,15 @@ async function finalizeError(response, obs) {
 
 async function handleMcp(ctx, request, obs) {
   if (request.method !== "POST") throw new HttpError(400, "validation_error", "MCP endpoint requires POST");
+  // Streamable HTTP (2025-06-18+): after initialize the client sends
+  // the negotiated version in MCP-Protocol-Version, and a value the
+  // server does not support must be refused with a 400. Absent is
+  // allowed (older clients, and initialize itself).
+  const headerVersion = request.headers.get("mcp-protocol-version");
+  if (headerVersion !== null && !SUPPORTED_PROTOCOL_VERSIONS.includes(headerVersion)) {
+    throw new HttpError(400, "validation_error",
+      `unsupported MCP-Protocol-Version; supported: ${SUPPORTED_PROTOCOL_VERSIONS.join(", ")}`);
+  }
   const msg = await readJson(request);
   // JSON-RPC batches are deliberately not implemented (issue #70): one
   // HTTP request is one call for the daily cap, the request log and

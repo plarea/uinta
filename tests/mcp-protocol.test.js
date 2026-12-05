@@ -62,3 +62,23 @@ test("batches are refused with a clear 400 and run nothing", async () => {
   assert.equal(one.status, 200);
   assert.deepEqual(one.json.result, {});
 });
+
+test("MCP-Protocol-Version header: absent or supported is served; an unsupported value is a 400", async () => {
+  const { app, tokens } = await setup();
+  const call = (headers) => app.handle(new Request("http://test/mcp", {
+    method: "POST",
+    headers: { authorization: `Bearer ${tokens.a}`, "content-type": "application/json", ...headers },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+  }));
+  assert.equal((await call({})).status, 200, "absent");
+  for (const v of SUPPORTED_PROTOCOL_VERSIONS) {
+    assert.equal((await call({ "mcp-protocol-version": v })).status, 200, v);
+  }
+  for (const bad of ["1999-01-01", "", "latest"]) {
+    const res = await call({ "mcp-protocol-version": bad });
+    assert.equal(res.status, 400, JSON.stringify(bad));
+    const body = await res.json();
+    assert.equal(body.error.code, "validation_error");
+    assert.ok(body.error.request_id, "error carries a request_id");
+  }
+});

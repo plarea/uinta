@@ -120,6 +120,9 @@ Protocol versions and batches (`src/core/version.js`):
   (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) is echoed
   back; anything else, or a missing value, gets the latest supported
   one (`2025-11-25`) and the client decides whether to continue.
+- After `initialize`, a client following `2025-06-18` or later sends
+  `MCP-Protocol-Version`. An absent header is served; a value outside
+  the supported list is a `400 validation_error`.
 - JSON-RPC **batches are not supported**: an array body is a `400
   validation_error` and nothing in it runs. Protocol `2025-03-26` has
   servers receive batches and `2025-06-18` removed them; this server
