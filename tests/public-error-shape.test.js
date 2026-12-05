@@ -112,3 +112,23 @@ test("an HttpError on a sign-in route keeps its own status, code and message, wi
   const rows = await logRows(db);
   assert.deepEqual(rows.map((r) => [r.status, r.error_code]), [[409, "conflict_demo"], [409, "conflict_demo"]]);
 });
+
+test("a malformed %-escape in an invite URL is the generic invalid page and writes no log row", async () => {
+  const { db } = await setup();
+  const app = createApp({ db, env: testEnv() });
+  const landing = await app.handle(new Request("http://test/invite/%ZZ"));
+  const accept = await app.handle(new Request("http://test/invite/%ZZ/accept", { method: "POST" }));
+  for (const res of [landing, accept]) {
+    assert.equal(res.status, 400);
+    assert.match(await res.text(), /Invite link invalid or expired/);
+  }
+  assert.equal((await logRows(db)).length, 0);
+});
+
+test("failure pages are never cached and send no referrer", async () => {
+  const { app } = await faultyApp();
+  const res = await app.handle(new Request(`http://test/auth/verify?token=ml_abc`));
+  assert.equal(res.status, 500);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+});

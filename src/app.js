@@ -168,7 +168,23 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
 <p class="muted">Reference <code>${escapeHtml(requestId)}</code>: quote it if you ask for help.</p>`,
       }));
     response.headers.set("x-request-id", requestId);
+    // These URLs carry a live token: never cache, never send as a Referer
+    // (the deployed Worker also adds both via core/security-headers.js).
+    response.headers.set("cache-control", "no-store");
+    response.headers.set("referrer-policy", "no-referrer");
     return response;
+  }
+
+  // A path segment as the invite token. A malformed %-escape is just a
+  // token that matches nothing: it gets the generic invalid-invite page,
+  // not a logged 500 (an anonymous caller must not be able to grow the
+  // request log with a bad URL).
+  function tokenParam(segment) {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      return "";
+    }
   }
 
   // Wrap a public page handler so every failure goes through pageFailure.
@@ -227,10 +243,10 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // core/invites.js.
     { method: "POST", path: "/invite/:token/accept", auth: PUBLIC,
       handler: publicPage("POST /invite/:token/accept",
-        ({ request, match }) => handleInviteAccept(db, env, request, registry, decodeURIComponent(match[1]))) },
+        ({ request, match }) => handleInviteAccept(db, env, request, registry, tokenParam(match[1]))) },
     { method: "GET", path: "/invite/:token", auth: PUBLIC,
       handler: publicPage("GET /invite/:token",
-        ({ request, match }) => handleInvitePage(db, request, decodeURIComponent(match[1]))) },
+        ({ request, match }) => handleInvitePage(db, request, tokenParam(match[1]))) },
     // Logout: revoke the browser session (if any) and clear the cookie.
     // Idempotent and unauthenticated: a stale cookie must always be
     // clearable.
