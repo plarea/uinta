@@ -68,10 +68,10 @@ test("magic-link request: with the local opt-in the forwarded IP is recorded and
   assert.deepEqual(rows.map((r) => r.request_ip), ["198.51.100.9"]);
 });
 
-test("dev servers bind to loopback unless HOST says otherwise", () => {
+test("dev servers bind to loopback unless TOOLBOX_HOST says otherwise", () => {
   for (const file of ["../src/local/server.js", "../src/local/server-full.js"]) {
     const src = readFileSync(new URL(file, import.meta.url), "utf8");
-    assert.match(src, /const host = process\.env\.HOST \?\? "127\.0\.0\.1";/, file);
+    assert.match(src, /const host = process\.env\.TOOLBOX_HOST \?\? "127\.0\.0\.1";/, file);
     assert.match(src, /\.listen\(port, host,/, file);
   }
 });

@@ -14,8 +14,8 @@ await applyMigrations(db, new URL("../../migrations", import.meta.url).pathname)
 
 const port = Number(process.env.PORT ?? 8787);
 // Loopback only by default: the seeded dev tokens must not be reachable
-// from the LAN. Set HOST=0.0.0.0 to opt in (issue #69).
-const host = process.env.HOST ?? "127.0.0.1";
+// from the LAN. Set TOOLBOX_HOST=0.0.0.0 to opt in (issue #69).
+const host = process.env.TOOLBOX_HOST ?? "127.0.0.1";
 // Default APP_BASE_URL to this server's own origin (like server-full.js)
 // so sign-in links point here, and are printed to the console when no
 // EMAIL binding exists (only local origins may log links; issue #79).

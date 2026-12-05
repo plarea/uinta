@@ -29,6 +29,11 @@
 //                                     logged when there is no EMAIL binding
 //                                     on a non-local origin (issue #79).
 //                                     Anything else is off.
+//   TRUST_X_FORWARDED_FOR   optional  "1" makes per-IP limits read
+//                                     x-forwarded-for when there is no
+//                                     cf-connecting-ip, and only on a
+//                                     loopback APP_BASE_URL (issue #69).
+//                                     Anything else is off.
 //
 // Bindings (DB, EMAIL, OAUTH_KV, OAUTH_PROVIDER) are not config: they
 // stay raw on `env` and are used at their binding seams. Config only
