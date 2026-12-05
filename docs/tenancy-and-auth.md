@@ -148,6 +148,45 @@ approved without it (reproduced against `@cloudflare/workers-oauth-provider`
 clients can re-authorize. The REST path also checks the token's
 audience against the deployment's own origin (`resourceFromEnv`).
 
+### Failed-auth logging and throttling (#89)
+
+Unauthenticated callers must not be able to grow `core_request_log` or
+D1 write volume without limit, and `/auth`, `/invite` and `/mcp` need a
+per-client limit that the per-user daily call cap (which skips failed
+auth, and exempts admins) does not give. `src/core/throttle.js` does
+both; the numbers are constants at the top of that file.
+
+- **Log bound.** Each failed API authentication (REST or `/mcp`) used
+  to write one row. Now, per isolate per minute, a client gets at most
+  5 rows, then one `auth_suppressed` summary row, then none; and all
+  clients together get at most 120 rows. 1,000 failures from one client
+  write 7 rows (`tests/failed-auth-throttle.test.js`).
+- **Throttle.** After 30 failed API authentications from one client in a
+  minute, further failures are answered `429 rate_limited` with
+  `Retry-After: 60` instead of `401` (one `auth_throttled` summary row
+  is written when it trips). A request that **authenticates** is never
+  throttled, so a noisy client cannot lock its own valid token out.
+  The public `/auth/*` and `/invite/*` pages (the sign-in, verify and
+  invite endpoints) share a budget of 60 requests per client per
+  minute, then `429`. Magic-link sending keeps its own per-email and
+  per-IP limits (see above); invite accept has no separate limiter
+  any more.
+- **"Client"** is `cf-connecting-ip` (IPv6 reduced to its /64), kept in
+  memory only: the log has no IP column and never stores one. A request
+  without it (local dev, tests) is never throttled.
+- **Scope of the in-code counters.** They are per isolate, and Workers
+  run many isolates, so they are a backstop that bounds the worst case
+  per isolate, not a global limit. The cross-isolate mechanism is the
+  Workers Rate Limiting binding: when `env.AUTH_RATE_LIMIT` is bound it
+  makes the throttle decision (keys `fail:<client>` and `pub:<client>`,
+  one shared limit/period from its config) and any binding error fails
+  open. The binding stanza is in `docs/infrastructure.md`; it is not
+  declared yet (wrangler config needs the owner's review, and the
+  `namespace_id` must be unique in the account).
+- Cloudflare WAF rate-limiting rules at the edge are the other option
+  and are not in this repo; the per-client limits above are what the
+  code guarantees on its own.
+
 ### Bearer tokens
 
 - Each user has one or more API tokens in `core_api_tokens`. Only the

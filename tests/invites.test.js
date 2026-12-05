@@ -385,7 +385,9 @@ test("rate limit: accept attempts from one IP are capped", async () => {
   const { app } = await setup({ env: emailStub() });
   const ip = { "cf-connecting-ip": "198.51.100.9" };
   let last;
-  for (let i = 0; i < 100; i++) {
+  // The per-client public budget (core/throttle.js, #89) is the tighter
+  // of the two limits here; this test pins the behaviour either way.
+  for (let i = 0; i < 60; i++) {
     last = await raw(app, "POST", "/invite/inv_deadbeef/accept", { headers: ip });
     assert.equal(last.status, 400);
   }

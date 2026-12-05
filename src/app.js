@@ -72,6 +72,7 @@ import { handleInviteAccept, handleInvitePage } from "./core/invites.js";
 import { handleDocsPage, handleLlmsTxt } from "./core/docs-page.js";
 import { handleTestOutbox } from "./core/test-outbox.js";
 import { parseConfig } from "./core/config.js";
+import { SUMMARY_MESSAGES, noteFailedAuth, publicOverBudget } from "./core/throttle.js";
 import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
@@ -344,6 +345,12 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     const match = found?.match ?? null;
 
     if (route.auth.includes(PUBLIC)) {
+      // The unauthenticated sign-in and invite pages get a per-client
+      // request budget (#89); everything else public is static.
+      if ((url.pathname.startsWith("/auth/") || url.pathname.startsWith("/invite/"))
+        && await publicOverBudget(env, request)) {
+        return tooManyRequests(requestId);
+      }
       if (preauth) return authFailure(request, new HttpError(403, "forbidden", "not available to this credential"), requestId);
       return route.handler({ request, url, match, requestId });
     }
@@ -403,32 +410,55 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     throw unauthorized();
   }
 
+  async function tooManyRequests(requestId) {
+    const res = await withRequestId(errorResponse(
+      new HttpError(429, "rate_limited", "too many requests from this client; try again in a minute")), requestId);
+    res.headers.set("retry-after", "60");
+    return res;
+  }
+
   // An authentication failure on the API surface: logged with a null
   // user (a rejected token at noon is exactly the kind of failure the
   // log exists to find), answered with the error plus its request_id.
   // Non-API paths just get the error.
   async function authFailure(request, err, requestId) {
+    const url = new URL(request.url);
+    const apiSurface = isApiSurface(url.pathname);
+    // Bounded logging and a per-client budget on failed API auth (#89):
+    // a client that keeps failing is answered 429, never 200-ing work,
+    // and the log gets a bounded number of rows however many it sends.
+    const verdict = apiSurface ? await noteFailedAuth(env, request) : { throttled: false, log: null };
+    if (verdict.throttled) {
+      const throttled = await tooManyRequests(requestId);
+      await logFailedAuth(request, url, requestId, throttled.status, err, verdict.log);
+      return throttled;
+    }
     const response = await withRequestId(errorResponse(err), requestId);
     if (err instanceof HttpError && err.code === "insufficient_scope") {
       response.headers.set("www-authenticate", insufficientScopeChallenge(env));
     }
-    const url = new URL(request.url);
-    if (isApiSurface(url.pathname)) {
-      const httpErr = err instanceof HttpError ? err : null;
-      await scheduleLog({
-        request_id: requestId,
-        ts: new Date().toISOString(),
-        user_id: null,
-        surface: url.pathname === "/mcp" ? "mcp" : "rest",
-        name: `${request.method} ${routeTemplate(url.pathname)}`,
-        module: null,
-        status: response.status,
-        duration_ms: 0,
-        error_code: httpErr?.code ?? "internal_error",
-        error_message: httpErr?.message ?? "internal error",
-      });
-    }
+    if (apiSurface) await logFailedAuth(request, url, requestId, response.status, err, verdict.log);
     return response;
+  }
+
+  // `kind` is what noteFailedAuth admitted: null (drop), "log", or a
+  // summary row ("suppressed", "throttled").
+  async function logFailedAuth(request, url, requestId, status, err, kind) {
+    if (!kind) return;
+    const httpErr = err instanceof HttpError ? err : null;
+    const summary = SUMMARY_MESSAGES[kind];
+    await scheduleLog({
+      request_id: requestId,
+      ts: new Date().toISOString(),
+      user_id: null,
+      surface: url.pathname === "/mcp" ? "mcp" : "rest",
+      name: `${request.method} ${routeTemplate(url.pathname)}`,
+      module: null,
+      status,
+      duration_ms: 0,
+      error_code: summary ? `auth_${kind}` : (httpErr?.code ?? "internal_error"),
+      error_message: summary ?? httpErr?.message ?? "internal error",
+    });
   }
 
   // The observability pipeline around one authenticated request:
