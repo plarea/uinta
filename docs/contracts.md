@@ -16,6 +16,14 @@ contracts; the only changes are the Toolbox tenancy rules — see
   token without the `toolbox` scope returns 403 `insufficient_scope`.
   Account, token, module-toggle and admin endpoints take the browser
   session only (docs/tenancy-and-auth.md).
+- Examples: in the Tasks, Maintenance and Core sections, the JSON
+  examples are checked against real responses by
+  `tests/contracts-docs.test.js`. What is contractual, and enforced, is the
+  **shape** (the exact set of keys, value types, null-ness, array
+  emptiness, for every array element) and the **HTTP status** of each
+  response. The concrete values (ids, timestamps, names, dates, amounts)
+  are illustrative, except in the `/tools` and `/modules` catalogue
+  responses, which are compared exactly.
 - Timezone: `America/Denver` for all day boundaries.
 - Dates: `date` is `YYYY-MM-DD` (local). Timestamps are RFC 3339 UTC.
 - Numbers: kcal is an integer >= 0. Macros are numbers >= 0 in grams,

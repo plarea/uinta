@@ -2,6 +2,14 @@
 // tasks, maintenance and core examples are checked against the real
 // requests and responses of a scripted scenario (tests/contract-examples.js),
 // and every tool and route of both modules must be documented.
+//
+// What the guard enforces is SHAPE and STATUS: identical keys, value
+// types, null-ness and array emptiness for every element, and the
+// documented HTTP status of each response. Concrete values (ids,
+// timestamps, names, dates, amounts) in the examples are illustrative and
+// are deliberately not compared, except for the core catalogue responses
+// (EXACT below), which carry no ids or timestamps. docs/contracts.md
+// ("Examples") says the same, so nobody reads a value as a promise.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
