@@ -13,6 +13,7 @@ import {
   isAdmin, parseSettings, updateSettings,
 } from "./observability.js";
 import { handleAdminInvitesApi } from "./invites.js";
+import { emailDeliveryConfigured } from "./magic-links.js";
 import { handleAdminFlagsApi } from "./flags.js";
 
 export function requireAdmin(user) {
@@ -44,7 +45,10 @@ export async function handleAdminApi(db, env, request, url, user, readJson) {
   }
 
   if (url.pathname === "/api/v1/admin/overview" && request.method === "GET") {
-    return jsonResponse(200, await getOverview(db));
+    return jsonResponse(200, {
+      ...(await getOverview(db)),
+      email_delivery_configured: emailDeliveryConfigured(env),
+    });
   }
   if (url.pathname === "/api/v1/admin/errors" && request.method === "GET") {
     const userIdRaw = url.searchParams.get("user_id");

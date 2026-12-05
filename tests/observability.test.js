@@ -450,6 +450,24 @@ test("/admin page: admin session renders; non-admin and anonymous get 404", asyn
   assert.ok(text.includes("admin@example.com"));
 });
 
+test("admin overview reports whether email delivery is configured (issue #79)", async () => {
+  const send = async () => {};
+  for (const [env, configured] of [[{}, false], [{ EMAIL: { send } }, true]]) {
+    const { db, app, client } = await setup({ env });
+    const { user: adminUser, token: adminToken } = await makeAdmin(db);
+    const r = await client.req("GET", "/api/v1/admin/overview", { token: adminToken });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.email_delivery_configured, configured);
+
+    const session = await createSession(db, adminUser.id);
+    const page = await app.handle(new Request("http://test/admin", {
+      headers: { cookie: `tb_session=${session.token}` },
+    }));
+    const text = await page.text();
+    assert.equal(text.includes("Email delivery not configured"), !configured);
+  }
+});
+
 test("denver day range: DST boundaries land on local midnights", async () => {
   // 2026-03-08 is the spring-forward day in America/Denver (MDT begins).
   const { start, end } = denverDayRangeUtc("2026-03-08");

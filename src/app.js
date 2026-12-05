@@ -200,7 +200,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
       return handleConnectPage(db, request, registry);
     }
     if (url.pathname === "/admin" && request.method === "GET") {
-      return handleAdminPage(db, request);
+      return handleAdminPage(db, request, env);
     }
     // Agent documentation: public, static content (issue #32).
     if (url.pathname === "/docs" && request.method === "GET") {

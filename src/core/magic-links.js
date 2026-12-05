@@ -66,6 +66,13 @@ export function mayLogSignInLinks(env) {
   return env?.ALLOW_LOG_SIGNIN_LINKS === "1" || isLocalOrigin(env?.APP_BASE_URL);
 }
 
+// Whether the EMAIL send_email binding is present (the same test the
+// senders use). Surfaced on the admin overview so a missing binding is
+// visible instead of mail silently not arriving (issue #79).
+export function emailDeliveryConfigured(env) {
+  return Boolean(env?.EMAIL && typeof env.EMAIL.send === "function");
+}
+
 // Send the sign-in email via the EMAIL send_email binding when present;
 // otherwise log the link for copy-paste in local dev only (see
 // mayLogSignInLinks), or a loud error without it anywhere else.
