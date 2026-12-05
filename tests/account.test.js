@@ -19,7 +19,12 @@ import { createMemoryKv } from "../src/local/kv-stub.js";
 import { all, first, run } from "../src/core/db.js";
 import { TOOLBOX_CSS } from "../src/core/page-style.js";
 import { PAGE_ASSETS } from "../src/core/page-assets-content.js";
-import { deleteUserAccount, USER_DATA_TABLES, USER_DATA_TABLES_ALLOWLIST } from "../src/core/account.js";
+import { deleteUserAccount, CORE_USER_DATA_TABLES, USER_DATA_TABLES_ALLOWLIST } from "../src/core/account.js";
+import { registry } from "../src/index.js";
+
+// A5 (#58): the full deletion set is the modules' declared tables
+// (via the registry) plus core's own list.
+const ALL_USER_TABLES = [...registry.userTables(), ...CORE_USER_DATA_TABLES];
 
 async function raw(app, method, path, { headers = {}, body } = {}) {
   const init = { method, headers: { ...headers } };
@@ -372,16 +377,16 @@ test("H2: deletion succeeds with child rows in every user table and removes only
     VALUES (?, 'a@example.com', 'ml-a', ?, ?, NULL)`, crypto.randomUUID(), now, now);
 
   const bCountsBefore = {};
-  for (const table of USER_DATA_TABLES) bCountsBefore[table] = await countUserRows(db, table, B);
-  for (const table of USER_DATA_TABLES) {
+  for (const table of ALL_USER_TABLES) bCountsBefore[table] = await countUserRows(db, table, B);
+  for (const table of ALL_USER_TABLES) {
     assert.ok(bCountsBefore[table] >= 1, `seed covers ${table}`);
   }
 
   const userRow = await first(db, "SELECT id, email FROM core_users WHERE id = ?", A);
-  const result = await deleteUserAccount(db, {}, userRow);
+  const result = await deleteUserAccount(db, {}, userRow, registry);
   assert.equal(result.oauthKeysDeleted, 0);
 
-  for (const table of USER_DATA_TABLES) {
+  for (const table of ALL_USER_TABLES) {
     assert.equal(await countUserRows(db, table, A), 0, `${table} empty for A`);
     assert.equal(await countUserRows(db, table, B), bCountsBefore[table], `${table} untouched for B`);
   }
@@ -406,7 +411,7 @@ test("H2: deletion is atomic — a failing statement mid-batch deletes nothing",
     ]),
   };
   const userRow = await first(db, "SELECT id, email FROM core_users WHERE id = ?", A);
-  await assert.rejects(() => deleteUserAccount(failingDb, {}, userRow));
+  await assert.rejects(() => deleteUserAccount(failingDb, {}, userRow, registry));
 
   assert.equal((await all(db, "SELECT COUNT(*) AS n FROM core_users WHERE id = ?", A))[0].n, 1);
   for (const table of ["cal_entries", "task_items", "task_lists", "maint_records", "maint_assets", "core_flag_targets"]) {
@@ -423,12 +428,12 @@ test("H2: schema guard — every table with a user_id column is deleted or allow
   const withUserId = tables.filter((name) =>
     raw.prepare(`PRAGMA table_info(${name})`).all().some((c) => c.name === "user_id"));
   assert.ok(withUserId.length > 0, "guard found user_id tables");
-  const covered = new Set([...USER_DATA_TABLES, ...USER_DATA_TABLES_ALLOWLIST]);
+  const covered = new Set([...ALL_USER_TABLES, ...USER_DATA_TABLES_ALLOWLIST]);
   for (const name of withUserId) {
-    assert.ok(covered.has(name), `${name} has a user_id column but is in neither USER_DATA_TABLES nor the allowlist`);
+    assert.ok(covered.has(name), `${name} has a user_id column but is declared by no module, missing from CORE_USER_DATA_TABLES, and not allowlisted`);
   }
-  // And the delete list names only real tables.
-  for (const name of USER_DATA_TABLES) {
-    assert.ok(tables.includes(name), `USER_DATA_TABLES names missing table ${name}`);
+  // And the delete lists name only real tables.
+  for (const name of ALL_USER_TABLES) {
+    assert.ok(tables.includes(name), `deletion set names missing table ${name}`);
   }
 });
