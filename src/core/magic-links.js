@@ -395,6 +395,19 @@ async function redeemMagicLink(db, request, registry, env) {
   // sign-ins after the var is set). No-op when the var is unset.
   user = await promoteAdminIfMatches(db, user, env);
 
+  // Spend any pending invite for this email (#147): the person has just
+  // proved they own the address, so the invite has done its job. Left
+  // pending, its 30-day token (a URL that Workers Logs records) would
+  // keep working as a sign-in credential for this now-real account.
+  // One atomic statement; same predicate as findPendingInviteForEmail
+  // in core/invites.js, inlined to stay out of an import cycle.
+  await run(
+    db,
+    `UPDATE core_invites SET accepted_at = ?, accepted_user_id = ?
+      WHERE email = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+    nowIso, user.id, row.email, nowIso,
+  );
+
   // Sign the browser in: a session cookie lets the account pages
   // (/connect, /tools) recognize this user without a pasted token.
   const session = await createSession(db, user.id);

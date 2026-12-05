@@ -106,6 +106,70 @@ test("signup gate: signups off + pending invite creates the account at verify; n
   assert.equal(await first(db, "SELECT id FROM core_users WHERE email = ?", "stranger@example.com"), null);
 });
 
+test("magic-link signup spends the pending invite; the invite URL is then dead (#147)", async () => {
+  const stub = emailStub();
+  const { app, db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["joined@example.com", "other@example.com"]);
+  const joinedToken = inviteTokenFrom(inviteEmails(stub)[0]);
+  const otherToken = inviteTokenFrom(inviteEmails(stub)[1]);
+
+  const verified = await magicLinkVerify(app, stub, "joined@example.com");
+  assert.equal(verified.status, 200);
+  const user = await first(db, "SELECT id FROM core_users WHERE email = ?", "joined@example.com");
+
+  const spent = await first(db, "SELECT * FROM core_invites WHERE email = ?", "joined@example.com");
+  assert.ok(spent.accepted_at !== null, "invite is marked accepted");
+  assert.equal(spent.accepted_user_id, user.id);
+  const listed = await client.req("GET", "/api/v1/admin/invites", { session: adminSession });
+  assert.equal(listed.json.invites.find((i) => i.email === "joined@example.com").status, "accepted");
+
+  // The invite URL no longer signs anyone in: both endpoints show the
+  // generic invalid page and no session cookie is issued.
+  const landing = await raw(app, "GET", `/invite/${joinedToken}`);
+  assert.equal(landing.status, 400);
+  const accept = await raw(app, "POST", `/invite/${joinedToken}/accept`);
+  assert.equal(accept.status, 400);
+  assert.equal(accept.headers.get("set-cookie"), null);
+
+  // Another email's invite is untouched.
+  const other = await first(db, "SELECT accepted_at FROM core_invites WHERE email = ?", "other@example.com");
+  assert.equal(other.accepted_at, null);
+  assert.equal((await raw(app, "GET", `/invite/${otherToken}`)).status, 200);
+});
+
+test("magic-link sign-in by an existing account also spends a leftover pending invite (#147)", async () => {
+  const stub = emailStub();
+  const { app, db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["early2@example.com"]);
+  const token = inviteTokenFrom(inviteEmails(stub)[0]);
+  const early = await createUser(db, { name: "Early2", email: "early2@example.com" });
+
+  assert.equal((await magicLinkVerify(app, stub, "early2@example.com")).status, 200);
+  const invite = await first(db, "SELECT * FROM core_invites WHERE email = ?", "early2@example.com");
+  assert.equal(invite.accepted_user_id, early.id);
+  assert.equal((await raw(app, "POST", `/invite/${token}/accept`)).status, 400);
+});
+
+test("a revoked or expired invite is left as it was by magic-link signup (#147)", async () => {
+  const stub = emailStub();
+  const { app, db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["rev@example.com", "exp@example.com"]);
+  await run(db, "UPDATE core_invites SET revoked_at = ? WHERE email = ?", new Date().toISOString(), "rev@example.com");
+  await run(db, "UPDATE core_invites SET expires_at = ? WHERE email = ?", "2000-01-01T00:00:00.000Z", "exp@example.com");
+  assert.equal((await client.req("PATCH", "/api/v1/admin/settings", {
+    session: adminSession, body: { signups_enabled: true } })).status, 200);
+
+  // Both sign-ins must succeed (signups are open), or the spend step
+  // is never reached and the assertion below would pass vacuously.
+  assert.equal((await magicLinkVerify(app, stub, "rev@example.com")).status, 200);
+  assert.equal((await magicLinkVerify(app, stub, "exp@example.com")).status, 200);
+  const rows = await all(db, "SELECT email, accepted_at, revoked_at FROM core_invites WHERE email IN ('rev@example.com','exp@example.com') ORDER BY email");
+  assert.ok(rows.every((r) => r.accepted_at === null), "neither dead invite is marked accepted");
+});
+
 test("batch: mixed outcomes are per-email and independent", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });

@@ -489,7 +489,10 @@ this file, this section is the correction.
   `signups_enabled` is `true` **or** a pending invite exists for that
   email (not accepted, not revoked, not expired). Otherwise the refusal
   is the same 403 `signups_disabled` as ever. Existing users never hit
-  the check, and verify does not consume the invite.
+  the check. A successful verify then **spends** any pending invite for
+  that email (marks it accepted by that user), so the invite's 30-day
+  URL token stops working as a second sign-in path once the person has
+  signed in by email link (#147).
 - **Invites** (`src/core/invites.js`, `core_invites`): `inv_` tokens
   with only a SHA-256 hash stored, 30-day expiry, status derived from
   timestamps rather than stored. Admins invite in batches (cap 100) and
