@@ -11,7 +11,17 @@ import { createApp, registry } from "../src/index.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 
-export async function setup({ foodProviders = [], env = {}, withSessions = false } = {}) {
+// APP_BASE_URL is required since #80 (src/core/config.js: no production
+// fallback). Tests default to the production origin, which is what
+// they were written against: absolute links on toolbox.txe.app, link
+// logging and the test outbox off. A test env may override it.
+export const TEST_BASE_URL = "https://toolbox.txe.app";
+export function testEnv(env = {}) {
+  return { APP_BASE_URL: TEST_BASE_URL, ...env };
+}
+
+export async function setup({ foodProviders = [], env: envIn = {}, withSessions = false } = {}) {
+  const env = testEnv(envIn);
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
 

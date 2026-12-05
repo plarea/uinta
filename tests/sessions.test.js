@@ -14,6 +14,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import { createApp } from "../src/index.js";
+import { testEnv } from "./helpers.js";
 import { createUser, issueToken, sha256Hex } from "../src/core/auth.js";
 import {
   SESSION_COOKIE, createSession, listUserSessions, resolveSession, sessionCookieHeader, validateNextPath,
@@ -30,7 +31,7 @@ async function harness() {
   // through the magic-link flow, so it enables signups explicitly.
   await setSetting(db, "signups_enabled", "true");
   const sent = [];
-  const env = { EMAIL: { async send(message) { sent.push(message); } } };
+  const env = testEnv({ EMAIL: { async send(message) { sent.push(message); } } });
   return { db, env, sent, app: createApp({ db, env }) };
 }
 

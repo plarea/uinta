@@ -9,12 +9,17 @@
 
 import { createApp } from "./app.js";
 import { runDailyMaintenance } from "./core/observability.js";
+import { configErrorResponse } from "./core/config.js";
 
 export { createApp, registry } from "./app.js";
 export { runDailyMaintenance } from "./core/observability.js";
 
 export default {
   fetch(request, env, ctx) {
+    // Same boot check as src/worker.js (issue #80): never serve with a
+    // missing or invalid config var.
+    const misconfigured = configErrorResponse(env);
+    if (misconfigured) return misconfigured;
     const app = createApp({ db: env.DB, env, waitUntil: ctx?.waitUntil?.bind(ctx) ?? null });
     return app.handle(request);
   },

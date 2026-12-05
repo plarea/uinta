@@ -25,8 +25,9 @@
 //     the library treats an origin audience as covering every path, so
 //     one token audience covers /mcp and /api/v1/* alike. The resource
 //     metadata document lives at /.well-known/oauth-protected-resource.
-//     The origin comes from APP_BASE_URL (set per deployment; the
-//     production default is https://toolbox.txe.app). It MUST be the
+//     The origin comes from APP_BASE_URL (required, set per deployment
+//     in the wrangler templates; no production default, issue #80,
+//     see core/config.js). It MUST be the
 //     deployment's own origin: the library also checks token audiences
 //     against the actual request URL, so pinning the production origin
 //     makes every /mcp token check fail on any other host — that is
@@ -49,6 +50,7 @@ import { ensureUserUid, sha256Hex, userForGrantProps, userRowForGrantProps } fro
 import { escapeHtml } from "./core/magic-links.js";
 import { resolveSession } from "./core/sessions.js";
 import { pageShell } from "./core/page-style.js";
+import { parseConfig } from "./core/config.js";
 
 // The resource identity and scope vocabulary live in core/resource.js
 // (importable in plain Node); re-exported for the Worker entry/tests.
@@ -150,7 +152,9 @@ async function resolveExternalToken({ token, env }) {
 // Provider configuration for this deployment. Exported so tests can
 // drive the library's helpers (getOAuthApi) with the same options.
 export function oauthProviderOptions(env) {
-  const resource = resourceFromEnv(env);
+  // The parsed config (core/config.js): throws a ConfigError naming
+  // the variable when APP_BASE_URL is missing or invalid (#80).
+  const resource = parseConfig(env).appBaseUrl;
   return {
     apiRoute: "/mcp",
     apiHandler,
@@ -178,7 +182,7 @@ export function createOAuthProvider(env) {
 // deployment — the staging bug this replaces.
 const providersByResource = new Map();
 export function providerForEnv(env) {
-  const resource = resourceFromEnv(env);
+  const resource = parseConfig(env).appBaseUrl;
   let provider = providersByResource.get(resource);
   if (!provider) {
     provider = createOAuthProvider(env);

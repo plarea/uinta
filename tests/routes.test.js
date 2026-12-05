@@ -38,6 +38,7 @@ function oauthEnv(userId, extra = {}, uid = undefined) {
     oauth_wrong_aud: { scope: ["toolbox"], audience: "https://staging.toolbox.txe.app" },
   };
   return {
+    APP_BASE_URL: BASE,
     OAUTH_PROVIDER: {
       async unwrapToken(token) {
         const g = grants[token];
@@ -360,7 +361,9 @@ test("scopeList and audienceIsResource normalize every shape and fail closed", (
   assert.equal(audienceIsResource("https://other.example", BASE), false);
   assert.equal(audienceIsResource([], BASE), false);
 
-  assert.equal(resourceFromEnv({}), BASE);
+  // No production fallback (#80): a missing APP_BASE_URL is a config error.
+  assert.throws(() => resourceFromEnv({}), { name: "ConfigError", variable: "APP_BASE_URL" });
+  assert.equal(resourceFromEnv({ APP_BASE_URL: BASE }), BASE);
   assert.equal(resourceFromEnv({ APP_BASE_URL: "https://staging.toolbox.txe.app/" }), "https://staging.toolbox.txe.app");
 });
 

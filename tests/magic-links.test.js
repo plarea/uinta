@@ -308,6 +308,7 @@ test("without an EMAIL binding the request still succeeds (link neither returned
   const r = await client.req("POST", "/auth/magic-link", { body: { email: "local@example.com" } });
   assert.equal(r.status, 200);
   assert.deepEqual(r.json, { ok: true });
-  // Non-local APP_BASE_URL (unset = production default): issue #79.
+  // Non-local APP_BASE_URL (the test default is the production
+  // origin, tests/helpers.js): issue #79.
   assert.ok(lines.every((l) => !l.includes("token=")), "no link in the logs");
 });

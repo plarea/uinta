@@ -18,7 +18,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
-import { makeClient, setup } from "./helpers.js";
+import { makeClient, setup, testEnv } from "./helpers.js";
 import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import {
   createUser, findOrCreateUserByEmail, issueToken, userForGrantProps,
@@ -165,7 +165,7 @@ function interleavingDb(db) {
 async function racingSetup(env) {
   const base = await setup({ env });
   const db = interleavingDb(base.db);
-  const app = createApp({ db, env });
+  const app = createApp({ db, env: testEnv(env) });
   return { ...base, db, app, client: makeClient(app) };
 }
 
@@ -257,7 +257,7 @@ async function harness() {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
   await setSetting(db, "signups_enabled", "true");
-  const env = { DB: db, OAUTH_KV: createMemoryKv() };
+  const env = testEnv({ DB: db, OAUTH_KV: createMemoryKv() });
   const provider = createOAuthProvider(env);
   const ctx = { waitUntil() {}, passThroughOnException() {} };
   return { db, env, call: (request) => provider.fetch(request, env, ctx) };

@@ -34,6 +34,16 @@ routes = [
   { pattern = "toolbox.txe.app", custom_domain = true }
 ]
 
+# Production vars. APP_BASE_URL is REQUIRED (src/core/config.js,
+# issue #80): it is this deployment's own origin, used for absolute
+# links in email and as the OAuth resource tokens are bound to. There
+# is no fallback; a Worker without it answers 500 on every request
+# instead of serving with the wrong origin. ADMIN_EMAIL and
+# USDA_API_KEY are Worker secrets, never vars here. Staging-only vars
+# never belong in this file (the production render is guarded).
+[vars]
+APP_BASE_URL = "https://toolbox.txe.app"
+
 # One D1 database for the whole suite. Tables are prefixed per tool module
 # (core_, cal_, task_, exp_, maint_). The database is declared in Terraform
 # (infra/); the ids in this file are placeholders for local dev, and CI

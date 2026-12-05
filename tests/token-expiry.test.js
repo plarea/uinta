@@ -40,6 +40,7 @@ async function harness() {
     DB: db,
     OAUTH_KV: createMemoryKv(),
     EMAIL: { async send(message) { sent.push(message); } },
+    APP_BASE_URL: BASE,
   };
   const provider = createOAuthProvider(env);
   const ctx = { waitUntil() {}, passThroughOnException() {} };

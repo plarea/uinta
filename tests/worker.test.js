@@ -53,8 +53,9 @@ test("worker default export shape: fetch + scheduled, app re-exports", () => {
   assert.equal(typeof workerModule.registry?.list, "function");
 });
 
-test("resourceFromEnv: deployment origin, trailing slashes trimmed, production fallback", () => {
-  assert.equal(resourceFromEnv({}), "https://toolbox.txe.app");
+test("resourceFromEnv: deployment origin, trailing slashes trimmed, no production fallback (#80)", () => {
+  assert.throws(() => resourceFromEnv({}), { name: "ConfigError", variable: "APP_BASE_URL" });
+  assert.equal(resourceFromEnv({ APP_BASE_URL: BASE }), BASE);
   assert.equal(resourceFromEnv({ APP_BASE_URL: "https://staging.toolbox.txe.app" }),
     "https://staging.toolbox.txe.app");
   assert.equal(resourceFromEnv({ APP_BASE_URL: "https://staging.toolbox.txe.app///" }),

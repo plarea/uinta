@@ -24,9 +24,16 @@ import { providerForEnv } from "./oauth.js";
 import { runDailyMaintenance } from "./core/observability.js";
 import { handlePageAsset } from "./core/page-assets.js";
 import { withSecurityHeaders } from "./core/security-headers.js";
+import { configErrorResponse } from "./core/config.js";
 
 export default {
   async fetch(request, env, ctx) {
+    // Boot check (issue #80): a missing or invalid config var (e.g.
+    // APP_BASE_URL) answers 500 on EVERY request, /health and page
+    // assets included, with a log line naming the variable. Checked
+    // before providerForEnv, which derives the OAuth resource from it.
+    const misconfigured = configErrorResponse(env);
+    if (misconfigured) return withSecurityHeaders(request, misconfigured);
     const response = handlePageAsset(request)
       ?? await providerForEnv(env).fetch(request, env, ctx);
     return withSecurityHeaders(request, response);

@@ -17,7 +17,7 @@ import { listFlagsWithTargets } from "../src/core/flags.js";
 import { setSetting } from "../src/core/observability.js";
 import { all, run } from "../src/core/db.js";
 import { encodeCursor } from "../src/core/pagination.js";
-import { makeClient, sessionCookie } from "./helpers.js";
+import { makeClient, sessionCookie, testEnv } from "./helpers.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 const NOW = "2026-12-04T00:00:00.000Z";
@@ -227,7 +227,7 @@ test("get_range makes a constant number of queries regardless of span", async ()
     batch: (statements) => db.batch(statements),
     exec: (sql) => db.exec(sql),
   };
-  const app = createApp({ db: countingDb, env: {} });
+  const app = createApp({ db: countingDb, env: testEnv() });
   const client = makeClient(app);
 
   const measure = async (args) => {

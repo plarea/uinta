@@ -38,7 +38,8 @@ import { first, run, all } from "./db.js";
 import { findOrCreateUserByEmail, findUserByEmail, mintToken, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
-import { isLocalOrigin, recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
+import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
+import { DEFAULT_AUTH_SENDER_EMAIL, readAppBaseUrl, readAuthSenderEmail, readEmailConfigured, readMayLogSignInLinks } from "./config.js";
 import { badRequest, jsonResponse } from "./errors.js";
 import { pageShell } from "./page-style.js";
 
@@ -49,8 +50,9 @@ export const MAGIC_LINK_PER_IP_PER_HOUR = 20;
 // not forever: they expire after this long.
 export const MAGIC_LINK_TOKEN_TTL_DAYS = 90;
 
-// Sender address for sign-in mail; overridable via env.AUTH_SENDER_EMAIL.
-export const FROM_EMAIL = "auth@txe.app";
+// Default sender address for sign-in mail; overridable via the
+// AUTH_SENDER_EMAIL var (read through core/config.js).
+export const FROM_EMAIL = DEFAULT_AUTH_SENDER_EMAIL;
 
 export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -64,8 +66,10 @@ function htmlResponse(status, body) {
   return new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8" } });
 }
 
+// This deployment's own origin, for absolute links. APP_BASE_URL is
+// required (core/config.js): there is no production fallback (#80).
 export function baseUrl(env) {
-  return (env?.APP_BASE_URL ?? "https://toolbox.txe.app").replace(/\/+$/, "");
+  return readAppBaseUrl(env);
 }
 
 // Whether a sign-in or invite link may be written to the console when
@@ -74,14 +78,14 @@ export function baseUrl(env) {
 // deployed Workers ship console output to Workers Logs, and a missing
 // binding there must not turn the logs into a store of live links.
 export function mayLogSignInLinks(env) {
-  return env?.ALLOW_LOG_SIGNIN_LINKS === "1" || isLocalOrigin(env?.APP_BASE_URL);
+  return readMayLogSignInLinks(env);
 }
 
 // Whether the EMAIL send_email binding is present (the same test the
 // senders use). Surfaced on the admin overview so a missing binding is
 // visible instead of mail silently not arriving (issue #79).
 export function emailDeliveryConfigured(env) {
-  return Boolean(env?.EMAIL && typeof env.EMAIL.send === "function");
+  return readEmailConfigured(env);
 }
 
 // Send the sign-in email via the EMAIL send_email binding when present;
@@ -121,7 +125,7 @@ If you did not request it, you can ignore this email.</p>
   }
   if (env?.EMAIL && typeof env.EMAIL.send === "function") {
     await env.EMAIL.send({
-      from: { email: env?.AUTH_SENDER_EMAIL ?? FROM_EMAIL, name: "Toolbox" },
+      from: { email: readAuthSenderEmail(env), name: "Toolbox" },
       to: email,
       subject: "Your Toolbox sign-in link",
       text,
