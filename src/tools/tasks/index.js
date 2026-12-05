@@ -4,7 +4,7 @@
 // deleted_at, the shared idempotency convention on creates, and REST/MCP
 // parity over one set of operations.
 
-import { all, first, run } from "../../core/db.js";
+import { all, batch, first, run } from "../../core/db.js";
 import { badRequest, notFound, HttpError } from "../../core/errors.js";
 import { sha256Hex } from "../../core/auth.js";
 import { addDays, denverDate, isValidDateStr } from "../../core/time.js";
@@ -151,14 +151,20 @@ async function idemLookup(db, userId, operation, key, payload) {
   return { hash, replay: { status: 200, body } };
 }
 
-async function idemStore(db, userId, operation, key, hash, status, body) {
-  if (!key) return;
-  await run(
-    db,
+// The idempotency record as a prepared statement (A6, #59), so the
+// caller can commit it in the same atomic batch as the write it
+// belongs to. Null when no key was supplied.
+function idemStatement(db, userId, operation, key, hash, status, body) {
+  if (!key) return null;
+  return db.prepare(
     `INSERT INTO task_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    userId, operation, key, hash, status, JSON.stringify(body), new Date().toISOString(),
-  );
+  ).bind(userId, operation, key, hash, status, JSON.stringify(body), new Date().toISOString());
+}
+
+// Commit a module write and its idempotency record atomically (A6).
+async function commitWrite(db, statements) {
+  await batch(db, statements.filter(Boolean));
 }
 
 // ---------- operations (shared by REST and MCP) ----------
@@ -173,13 +179,13 @@ async function createList(ctx, args = {}) {
   const name = requireName(args.name, "name");
   const now = new Date().toISOString();
   const list = { id: crypto.randomUUID(), name, created_at: now, updated_at: now, deleted_at: null };
-  await run(
-    db,
-    "INSERT INTO task_lists (id, user_id, name, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, NULL)",
-    list.id, user.id, list.name, list.created_at, list.updated_at,
-  );
   const body = { list, idempotent_replay: false };
-  await idemStore(db, user.id, "create_list", args.idempotency_key, idem?.hash, 201, body);
+  await commitWrite(db, [
+    db.prepare(
+      "INSERT INTO task_lists (id, user_id, name, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, NULL)",
+    ).bind(list.id, user.id, list.name, list.created_at, list.updated_at),
+    idemStatement(db, user.id, "create_list", args.idempotency_key, idem?.hash, 201, body),
+  ]);
   return { status: 201, body };
 }
 
@@ -219,16 +225,17 @@ async function deleteList(ctx, args = {}) {
     throw badRequest("cannot delete the last remaining list");
   }
   const now = new Date().toISOString();
-  await run(db, "UPDATE task_lists SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-    now, now, row.id, user.id);
-  // The list's open items are soft-deleted with it. Done items keep
-  // deleted_at NULL: they stay readable (and patchable) by id as history.
-  await run(
-    db,
-    `UPDATE task_items SET deleted_at = ?, updated_at = ?
-      WHERE list_id = ? AND user_id = ? AND status = 'open' AND deleted_at IS NULL`,
-    now, now, row.id, user.id,
-  );
+  // The list and its open items are soft-deleted together, atomically
+  // (A6, #59). Done items keep deleted_at NULL: they stay readable
+  // (and patchable) by id as history.
+  await batch(db, [
+    db.prepare("UPDATE task_lists SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?")
+      .bind(now, now, row.id, user.id),
+    db.prepare(
+      `UPDATE task_items SET deleted_at = ?, updated_at = ?
+        WHERE list_id = ? AND user_id = ? AND status = 'open' AND deleted_at IS NULL`,
+    ).bind(now, now, row.id, user.id),
+  ]);
   return { status: 200, body: { deleted: listFromRow({ ...row, deleted_at: now, updated_at: now }) } };
 }
 
@@ -266,16 +273,16 @@ async function createTask(ctx, args = {}) {
     updated_at: now,
     deleted_at: null,
   };
-  await run(
-    db,
-    `INSERT INTO task_items (id, user_id, list_id, title, notes, due_date, priority, status,
-       completed_at, position, created_at, updated_at, deleted_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?, ?, NULL)`,
-    task.id, user.id, task.list_id, task.title, task.notes, task.due_date,
-    task.priority, task.position, task.created_at, task.updated_at,
-  );
   const body = { task, idempotent_replay: false };
-  await idemStore(db, user.id, "create_task", args.idempotency_key, idem?.hash, 201, body);
+  await commitWrite(db, [
+    db.prepare(
+      `INSERT INTO task_items (id, user_id, list_id, title, notes, due_date, priority, status,
+         completed_at, position, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?, ?, NULL)`,
+    ).bind(task.id, user.id, task.list_id, task.title, task.notes, task.due_date,
+      task.priority, task.position, task.created_at, task.updated_at),
+    idemStatement(db, user.id, "create_task", args.idempotency_key, idem?.hash, 201, body),
+  ]);
   return { status: 201, body };
 }
 
