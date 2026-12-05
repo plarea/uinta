@@ -394,7 +394,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
   // The tenant is always the authenticated user.
   async function handleAccountApi(request, url, user) {
     if (url.pathname === "/api/v1/account" || url.pathname.startsWith("/api/v1/account/")) {
-      return handleAccountEndpoints(db, env, request, url, user, await currentSessionId(request, user));
+      return handleAccountEndpoints(db, env, request, url, user, await currentSessionId(request, user), registry);
     }
     // Caller read for feature flags (issue #22): the caller's own
     // effective flags. Read-only; flag administration is admin-only

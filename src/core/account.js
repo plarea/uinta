@@ -11,7 +11,7 @@
 // dispatch. The tenant is always the authenticated user; another user's
 // session id reads as not found, exactly like token revoke.
 
-import { first, run } from "./db.js";
+import { batch, first } from "./db.js";
 import { jsonResponse, notFound } from "./errors.js";
 import { isAdmin } from "./observability.js";
 import {
@@ -20,25 +20,35 @@ import {
 
 const SESSION_PATH = /^\/api\/v1\/account\/sessions\/([^/]+)$/;
 
-// Every user-data table keyed by user_id, deleted before the user row
-// itself (foreign keys are enforced). cal_foods_cache is deliberately
-// absent: it is a shared public-nutrition cache, not user data.
+// CORE's own user-data tables, deleted before the user row itself
+// (foreign keys are enforced). Module tables are NOT listed here
+// (A5, #58): each module declares its own in its definition
+// (`userTables`, child-first), and the Registry aggregates them;
+// deleteUserAccount deletes module tables first, then these, then
+// the user row. Module tables only ever reference core_users (and
+// their own parents), and core tables never reference module tables,
+// so that order is FK-safe.
 // core_request_log / core_usage_daily are observability metadata, but
 // they are this user's data and the deletion promise is "all of it".
-export const USER_DATA_TABLES = [
-  // module tables
-  "cal_entries", "cal_weights", "cal_settings", "cal_idempotency",
-  "task_lists", "task_items", "task_idempotency",
-  "maint_assets", "maint_tasks", "maint_records", "maint_mileage_readings",
-  "maint_idempotency",
-  // core tables
+export const CORE_USER_DATA_TABLES = [
   "core_api_tokens", "core_sessions", "core_user_tools",
   "core_request_log", "core_usage_daily",
   // feature flags (issue #22): the user's group memberships and the
   // flag targets that name the user. Group/percent targets name no
   // user (user_id NULL) and are not this user's data.
-  "core_group_members", "core_flag_targets",
+  "core_flag_targets", "core_group_members",
 ];
+
+// Tables that carry a user_id column but are deliberately NOT deleted
+// with the account. The schema-guard test (tests/account.test.js)
+// fails if a user_id table appears in neither the modules'
+// declarations, this core list, nor this allowlist, so a future
+// module cannot silently escape account deletion; an entry here needs
+// a comment saying why the rows outlive the user. Currently empty:
+// the shared foods cache would belong here, but it has no user_id
+// column (public nutrition data), and the invites table is keyed by
+// email / created_by, not user_id.
+export const USER_DATA_TABLES_ALLOWLIST = [];
 
 // OAuth grants and their access tokens live in the OAUTH_KV namespace,
 // keyed by user id (workers-oauth-provider key layout):
@@ -73,25 +83,51 @@ async function deleteOAuthGrants(env, userId) {
   return deleted;
 }
 
-// Hard-delete a user and all of their data. Returns a summary for the
+// Hard-delete a user and all of their data. `registry` supplies the
+// modules' declared user tables (A5, #58). Returns a summary for the
 // caller (and the report/tests): how many OAuth KV keys were removed.
-export async function deleteUserAccount(db, env, user) {
-  for (const table of USER_DATA_TABLES) {
-    await run(db, `DELETE FROM ${table} WHERE user_id = ?`, user.id);
-  }
+export async function deleteUserAccount(db, env, user, registry) {
+  const tables = [...registry.userTables(), ...CORE_USER_DATA_TABLES];
+  const statements = tables.map((table) =>
+    db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).bind(user.id));
   // Magic links are keyed by email, not user id.
   if (user.email) {
-    await run(db, "DELETE FROM core_magic_links WHERE email = ?", user.email);
+    statements.push(
+      db.prepare("DELETE FROM core_magic_links WHERE email = ?").bind(user.email));
   }
+  // Invites (L4, #53): rows naming this user as the INVITEE (by email
+  // or by accepted_user_id) are the user's own data and are deleted.
+  // Rows the user SENT to other people survive — a third party's
+  // pending invite must not die with its sender's account — but are
+  // anonymized: created_by is nulled (migration 0012) so no row keeps
+  // the deleted user's id, which id reuse (H3, #41) could otherwise
+  // re-point at a different, later user.
+  if (user.email) {
+    statements.push(
+      db.prepare("DELETE FROM core_invites WHERE email = ? OR accepted_user_id = ?")
+        .bind(user.email, user.id));
+  } else {
+    statements.push(
+      db.prepare("DELETE FROM core_invites WHERE accepted_user_id = ?").bind(user.id));
+  }
+  statements.push(
+    db.prepare("UPDATE core_invites SET created_by = NULL WHERE created_by = ?").bind(user.id));
+  statements.push(db.prepare("DELETE FROM core_users WHERE id = ?").bind(user.id));
+  // One batch = one transaction: if any delete fails, nothing is
+  // deleted (the pre-#40 code deleted table by table and stranded a
+  // half-deleted account on the first FK failure).
+  await batch(db, statements);
+  // OAuth KV cleanup stays outside the batch — KV has no transactions
+  // — and runs only once the D1 side has committed.
   const oauthKeysDeleted = await deleteOAuthGrants(env, user.id);
-  await run(db, "DELETE FROM core_users WHERE id = ?", user.id);
   return { oauthKeysDeleted };
 }
 
 // Dispatch for the /api/v1/account* endpoints. `currentSessionId` is
 // the id of the session the caller authenticated with (null for bearer
-// auth), used to mark the current session in the list.
-export async function handleAccountEndpoints(db, env, request, url, user, currentSessionId) {
+// auth), used to mark the current session in the list. `registry` is
+// used only by account deletion (module user tables, A5 #58).
+export async function handleAccountEndpoints(db, env, request, url, user, currentSessionId, registry) {
   if (url.pathname === "/api/v1/account" && request.method === "GET") {
     const row = await first(
       db,
@@ -136,7 +172,7 @@ export async function handleAccountEndpoints(db, env, request, url, user, curren
   }
 
   if (url.pathname === "/api/v1/account" && request.method === "DELETE") {
-    await deleteUserAccount(db, env, user);
+    await deleteUserAccount(db, env, user, registry);
     const res = jsonResponse(200, { ok: true });
     // The session (if any) died with the account; clear the cookie.
     res.headers.set("set-cookie", clearSessionCookieHeader());

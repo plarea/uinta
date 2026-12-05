@@ -64,3 +64,19 @@ test("auth on everything: no token or bad token is 401 with the standard error s
   }
   assert.ok(tokens.a); // sanity: valid tokens were issued by setup
 });
+
+test("A5 (#58): every registered module declares userTables; an undeclared module throws", async () => {
+  const { registry } = await import("../src/index.js");
+  for (const mod of registry.list()) {
+    assert.ok(Array.isArray(mod.userTables), `module ${mod.key} declares userTables`);
+  }
+  const tables = registry.userTables();
+  assert.ok(tables.includes("task_items") && tables.indexOf("task_items") < tables.indexOf("task_lists"),
+    "module tables aggregate child-first");
+
+  const { Registry } = await import("../src/core/registry.js");
+  const bad = new Registry([{ key: "undeclared", name: "X", implemented: false, mcpTools: [], routes: [] }]);
+  assert.throws(() => bad.userTables(), /does not declare userTables/);
+  const empty = new Registry([{ key: "empty", name: "X", implemented: false, userTables: [], mcpTools: [], routes: [] }]);
+  assert.deepEqual(empty.userTables(), []);
+});

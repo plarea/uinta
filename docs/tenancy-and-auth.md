@@ -263,3 +263,84 @@ the token table would have meant re-implementing the provider's
 storage. `core_api_tokens` remains the home of human-issued `tb_`
 tokens, and both kinds resolve to the same user at the same auth
 points.
+
+## Appendix: deployment notes and decisions (ported from the archived build reports)
+
+This section was moved in from the point-in-time reports now archived
+under `docs/history/`. Where it disagrees with an earlier section of
+this file, this section is the correction.
+
+### OAuth: why the topology is what it is
+
+- **The provider fronts `/mcp` only (`apiRoute: "/mcp"`).** The library
+  can front several routes, but it answers a request that carries no
+  bearer token with its own 401 challenge before any handler runs. The
+  account endpoints (`/api/v1/modules`, `/api/v1/tokens`, ...) must
+  accept the browser session cookie with no `Authorization` header, so
+  fronting `/api/v1/*` would make cookie sign-in impossible. REST gets
+  OAuth support at the app layer instead (`env.OAUTH_PROVIDER
+  .unwrapToken`), and one OAuth token still works identically on
+  `/mcp` and `/api/v1/*`.
+- **The canonical resource is the deployment's own origin, not a fixed
+  production URL.** `src/oauth.js` derives it from the `APP_BASE_URL`
+  var (default `https://toolbox.txe.app`). This corrects the
+  "canonical resource is the bare origin (`https://toolbox.txe.app`)"
+  wording in the OAuth section above: the library also checks a
+  token's audience against the actual request URL, so a pinned
+  production origin made every `/mcp` call 401 on staging. Each
+  deployment is its own resource server; staging tokens are valid only
+  on staging and production tokens only on production. Every
+  deployment must therefore set `APP_BASE_URL` to its own origin.
+- **Entry split.** The provider package imports `cloudflare:workers`,
+  which exists only in the Workers runtime. To keep the app importable
+  in plain Node (local dev and the test suite), the application lives
+  in `src/app.js`, `src/index.js` is the app-only entry, and
+  `src/worker.js` (wrangler `main`) wraps the app with the provider.
+  `npm run dev` therefore has no OAuth endpoints; `npm run dev:full`
+  serves the real `src/worker.js` locally with an in-memory KV stub,
+  and the OAuth tests drive the real provider against the same stub.
+- **Grants live in KV, not `core_api_tokens`.** The comments in
+  `src/core/auth.js` and `migrations/0001_core.sql` that say OAuth
+  access tokens will be minted into `core_api_tokens` describe an
+  earlier design sketch and are stale. The migration is applied and
+  immutable, so the correction lives here; `core_api_tokens` holds only
+  human-issued `tb_` tokens. The provider keys grants
+  `grant:<userId>:<grantId>` and tokens
+  `token:<userId>:<grantId>:<tokenId>` in `OAUTH_KV`; account deletion
+  enumerates and removes both prefixes.
+
+### Signups, invites and the admin role
+
+- **Gating rule.** At magic-link verify (the one place accounts come
+  into existence) creating an account for a new email is allowed when
+  `signups_enabled` is `true` **or** a pending invite exists for that
+  email (not accepted, not revoked, not expired). Otherwise the refusal
+  is the same 403 `signups_disabled` as ever. Existing users never hit
+  the check, and verify does not consume the invite.
+- **Invites** (`src/core/invites.js`, `core_invites`): `inv_` tokens
+  with only a SHA-256 hash stored, 30-day expiry, status derived from
+  timestamps rather than stored. Admins invite in batches (cap 100) and
+  can resend (revoke-and-replace) or revoke. Acceptance
+  (`GET /invite/:token`, `POST /invite/:token/accept`) find-or-creates
+  the account (calories enabled for a new one), claims the invite
+  atomically, starts a session and lands on `/account`. Unknown,
+  expired, revoked and accepted tokens all get the same generic error
+  page.
+- **Admin.** `core_users.is_admin` is set when the signing-in email
+  matches `ADMIN_EMAIL` (a Worker secret, never committed; at magic-link verify, and on invite
+  acceptance). Non-admin users get `404` on every admin surface,
+  anonymous callers `401`, and admin is never exposed over MCP. Admin
+  settings (`signups_enabled`, `service_paused`, `daily_call_cap`) are
+  kill switches: a paused service returns `503` for everything except
+  the admin endpoints and `/health`; the daily cap (per user, Denver
+  day, admins exempt) returns `429 daily_cap_exceeded`.
+
+### Account deletion
+
+`DELETE /api/v1/account` removes every user-data table keyed by
+`user_id` (the table list lives in `src/core/account.js`; any new
+module's user tables must be added there), then `core_magic_links` by
+email, then the user's OAuth grants and tokens from KV, then the
+`core_users` row. `cal_foods_cache` is shared public data and is never
+touched. KV failures are logged and swallowed so a KV hiccup cannot
+strand a half-deleted account; a surviving grant resolves to no user.

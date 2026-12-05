@@ -13,11 +13,15 @@
 //     HTTP status is >= 400 (MCP tool errors return HTTP 200 with an
 //     error body, so status alone would miss them).
 
-import { all, first, run } from "./db.js";
+import { all, batch, first, run } from "./db.js";
 import { addDays, denverDate, denverDayRangeUtc } from "./time.js";
 
 export const SETTING_DEFAULTS = {
-  signups_enabled: "true",
+  // Fail closed (issue #47 / M4): the product is invite-only, so a
+  // database with no explicit signups_enabled row must refuse new
+  // accounts, not open them. Staging opts back in explicitly via
+  // scripts/staging-settings.sql.
+  signups_enabled: "false",
   service_paused: "false",
   daily_call_cap: "2000",
 };
@@ -56,13 +60,16 @@ export async function setSetting(db, key, value) {
 
 // Validate and apply a settings patch (API shape in, API shape out).
 // Throws HttpError(400) on unknown keys or bad values; callers surface
-// it through errorResponse.
+// it through errorResponse. Validation runs for EVERY key before any
+// write, and the writes commit in one atomic batch (A6, #59): a patch
+// is applied whole or not at all.
 export async function updateSettings(db, patch, badRequest) {
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
     throw badRequest("body must be an object of settings to change");
   }
   const keys = Object.keys(patch);
   if (keys.length === 0) throw badRequest("no settings provided");
+  const writes = [];
   for (const key of keys) {
     if (!Object.hasOwn(SETTING_DEFAULTS, key)) throw badRequest(`unknown setting: ${key}`);
     const v = patch[key];
@@ -71,14 +78,19 @@ export async function updateSettings(db, patch, badRequest) {
       if (!Number.isInteger(n) || n < 1 || n > 1000000) {
         throw badRequest("daily_call_cap must be an integer between 1 and 1000000");
       }
-      await setSetting(db, key, String(n));
+      writes.push([key, String(n)]);
     } else {
       if (v !== true && v !== false && v !== "true" && v !== "false") {
         throw badRequest(`${key} must be true or false`);
       }
-      await setSetting(db, key, v === true || v === "true" ? "true" : "false");
+      writes.push([key, v === true || v === "true" ? "true" : "false"]);
     }
   }
+  const now = new Date().toISOString();
+  await batch(db, writes.map(([key, value]) => db.prepare(
+    `INSERT INTO core_settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).bind(key, value, now)));
   return parseSettings(await getSettings(db));
 }
 
