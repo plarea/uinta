@@ -33,7 +33,7 @@
 // to the console instead. The token NEVER appears in an API response.
 
 import { first, run, all } from "./db.js";
-import { createUser, issueToken, sha256Hex } from "./auth.js";
+import { createUser, mintToken, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
@@ -43,6 +43,9 @@ import { pageShell } from "./page-style.js";
 export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000;
 export const MAGIC_LINK_PER_EMAIL_PER_HOUR = 5;
 export const MAGIC_LINK_PER_IP_PER_HOUR = 20;
+// Tokens issued at sign-in (only ever when the token is displayed) are
+// not forever: they expire after this long.
+export const MAGIC_LINK_TOKEN_TTL_DAYS = 90;
 
 // Sender address for sign-in mail; overridable via env.AUTH_SENDER_EMAIL.
 export const FROM_EMAIL = "auth@txe.app";
@@ -275,6 +278,15 @@ async function tokenFromBody(request) {
   }
 }
 
+// Mint the sign-in API token for a response that DISPLAYS it (the JSON
+// response and the no-`next` token page). Never call this on a path
+// that does not show the plaintext.
+async function mintDisplayedToken(db, userId) {
+  const expiresAt = new Date(Date.now() + MAGIC_LINK_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const { token } = await mintToken(db, userId, "magic-link", { expiresAt });
+  return { token, expiresAt };
+}
+
 // POST /auth/verify handler (public; the link token is the credential).
 // Claims the link atomically, then signs the user in. Returns an HTML
 // page by default, or JSON when the request asks for JSON. A brand-new
@@ -342,23 +354,23 @@ async function redeemMagicLink(db, request, registry, env) {
   // it to admin at sign-in (covers both first creation and later
   // sign-ins after the var is set). No-op when the var is unset.
   user = await promoteAdminIfMatches(db, user, env);
-  const apiToken = await issueToken(db, user.id, "magic-link");
 
-  // Sign the browser in too: a session cookie lets the account pages
-  // (/connect, /tools) recognize this user without a pasted token. The
-  // API token above is still issued and shown exactly as before.
+  // Sign the browser in: a session cookie lets the account pages
+  // (/connect, /tools) recognize this user without a pasted token.
   const session = await createSession(db, user.id);
   const cookie = sessionCookieHeader(session.token);
 
   if (wantsJson) {
-    const res = jsonResponse(200, { ok: true, email: row.email, token: apiToken });
+    const { token: apiToken, expiresAt } = await mintDisplayedToken(db, user.id);
+    const res = jsonResponse(200, { ok: true, email: row.email, token: apiToken, expires_at: expiresAt });
     res.headers.set("set-cookie", cookie);
     return res;
   }
   // Continuation: if this link was requested with a `next`, send the
   // browser there (re-validated now; the session cookie is what the
-  // destination uses). The token page is skipped in that case — the
-  // destination page can mint/display tokens itself.
+  // destination uses). NO token is minted in that case: it would never
+  // be shown, leaving a live credential nobody holds. The destination
+  // page can mint one on demand.
   const next = validateNextPath(row.next);
   if (next) {
     return new Response(null, {
@@ -366,14 +378,17 @@ async function redeemMagicLink(db, request, registry, env) {
       headers: { location: next, "set-cookie": cookie },
     });
   }
+  const { token: apiToken, expiresAt } = await mintDisplayedToken(db, user.id);
   const page = htmlResponse(200, pageShell({
     title: "Toolbox sign-in",
     content: `
 <h1>You are signed in</h1>
 <p>Signed in as <strong>${escapeHtml(row.email)}</strong>. Your Toolbox access token is:</p>
 <pre class="token-box">${escapeHtml(apiToken)}</pre>
-<p><strong>Copy this token now. It will not be shown again.</strong></p>
-<p><a href="/tools#token=${escapeHtml(apiToken)}">Choose your tools</a> —
+<p><strong>Copy this token now. It will not be shown again.</strong>
+It expires on ${escapeHtml(expiresAt.slice(0, 10))}; after that, request a new
+sign-in link or create a token on the tools page.</p>
+<p><a href="/tools">Choose your tools</a> —
 pick which Toolbox modules your assistant can use. The calories module is
 enabled for new accounts; you can turn modules on or off at any time.</p>
 <p>Add it to your assistant's configuration as the bearer token for the

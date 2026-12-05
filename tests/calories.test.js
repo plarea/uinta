@@ -234,6 +234,33 @@ test("search_food edge cases: both/neither q+upc is 400, nonsense is 200 [], ups
   assert.equal(r.json.error.code, "upstream_unavailable");
 });
 
+test("search_food: LIKE wildcards in q match literally, not as patterns (L12/#72)", async () => {
+  const empty = async () => [];
+  const { client, tokens, db } = await setup({ foodProviders: [empty] });
+  const seed = (ref, name) => run(db,
+    `INSERT INTO cal_foods_cache (food_ref, name, name_norm, brand, upc, serving_label, kcal, protein_g, carbs_g, fat_g, source, fetched_at)
+     VALUES (?, ?, ?, NULL, NULL, '1 serving', 100, 1, 10, 2, 'usda', '2026-11-29T00:00:00Z')`,
+    ref, name, name.toLowerCase());
+  await seed("usda:ritz", "Ritz Original Crackers");
+  await seed("usda:juice", "100% Apple Juice");
+  await seed("usda:bar", "Energy_bar, Peanut");
+
+  // "%" must find only the name containing a literal %, not every row.
+  const pct = await client.req("GET", `/api/v1/foods/search?q=${encodeURIComponent("%")}`, { token: tokens.a });
+  assert.equal(pct.status, 200);
+  assert.deepEqual(pct.json.candidates.map((c) => c.name), ["100% Apple Juice"]);
+
+  // "_" must find only the name containing a literal _, not every row.
+  const under = await client.req("GET", "/api/v1/foods/search?q=_", { token: tokens.a });
+  assert.equal(under.status, 200);
+  assert.deepEqual(under.json.candidates.map((c) => c.name), ["Energy_bar, Peanut"]);
+
+  // A literal % inside the query text still matches the name containing it.
+  const literal = await client.req("GET", `/api/v1/foods/search?q=${encodeURIComponent("100%")}`, { token: tokens.a });
+  assert.equal(literal.status, 200);
+  assert.deepEqual(literal.json.candidates.map((c) => c.name), ["100% Apple Juice"]);
+});
+
 test("log_entry never calls upstream: succeeds with providers down (A)", async () => {
   const down = async () => { throw new Error("down"); };
   const { client, tokens } = await setup({ foodProviders: [down] });

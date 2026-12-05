@@ -1,9 +1,9 @@
 "use strict";
 // Tools page (core/tools-page.js): loads the caller's modules and
 // tokens from the account API via the browser session, or via a
-// bearer token pasted into the form or supplied in the URL fragment
-// (#token=...). A pasted/fragment token is kept in this variable
-// only — never stored anywhere.
+// bearer token pasted into the form. A pasted token is kept in this
+// variable only — never stored anywhere, and never read from the URL
+// (no token ever travels in a URL or fragment).
 let token = "";
 const statusEl = document.getElementById("status");
 const authEl = document.getElementById("auth");
@@ -198,11 +198,5 @@ document.getElementById("copy-token").addEventListener("click", async () => {
   }
 });
 
-const frag = new URLSearchParams(location.hash.slice(1));
-if (frag.get("token")) {
-  token = frag.get("token");
-  load();
-} else {
-  // No token supplied: try the browser session.
-  load();
-}
+// Try the browser session first; a pasted token takes over on demand.
+load();

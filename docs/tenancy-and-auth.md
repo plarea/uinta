@@ -61,10 +61,9 @@ user has turned on. Enablement gates everything:
 - `GET /tools` is a public page (it serves only a static shell; all
   data flows through the authenticated endpoints above). When the
   browser is signed in, the page loads through the session cookie (see
-  "Browser sessions"); otherwise the user pastes their bearer token,
-  or arrives with it in the URL fragment (`/tools#token=...`, which
-  the magic-link verify page links to; the fragment is never sent to
-  the server). The page lists one checkbox per module and PATCHes on
+  "Browser sessions"); otherwise the user pastes their bearer token. No token is ever read
+  from (or placed in) a URL or fragment: history and sync would keep
+  it. The page lists one checkbox per module and PATCHes on
   toggle. A pasted token lives only in page memory — no web storage,
   and the page never reads or writes cookies itself. A pasted token is
   **read-only** (it can list modules, nothing more): toggling and
@@ -158,6 +157,13 @@ audience against the deployment's own origin (`resourceFromEnv`).
   tokens return `401` with the standard error shape
   (`{ "error": { "code": "unauthorized", "message": "..." } }`).
 - Tokens can be revoked by setting `revoked_at`.
+- Tokens may expire: `core_api_tokens.expires_at` (migration
+  `0016_token_expiry.sql`) is nullable, `NULL` meaning never (every
+  token minted before the migration). `authenticate()` refuses a token
+  whose `expires_at` is at or before now, with the same `401
+  invalid token` as an unknown or revoked one. The OAuth provider's
+  `resolveExternalToken` (`src/oauth.js`) applies the same predicate,
+  so an expired `tb_` token is refused on `/mcp` and REST alike.
 - `authenticate()` only resolves token → user. It does not care how the
   token was issued, and nothing downstream changes when a new issuance
   path is added.
@@ -209,8 +215,16 @@ There are no passwords. Email is the identity proof
    (`invalid_magic_link`). Both responses are `Cache-Control: no-store`.
    If the verify created the user, the `calories` module is enabled
    for them by default (see "New-user default" above), and the HTML
-   page links to `/tools#token=<the issued token>` ("Choose your
-   tools") so they can adjust module enablement right away.
+   page links to plain `/tools` ("Choose your tools"; the session
+   cookie signs that page in) so they can adjust module enablement
+   right away.
+   **A token is minted only when it is displayed**: the JSON response
+   and the no-`next` token page. A redemption with a `next`
+   continuation creates the session and redirects, and mints no
+   `tb_` token at all (an unshown token would be a live credential
+   nobody holds). Magic-link tokens expire after 90 days
+   (`MAGIC_LINK_TOKEN_TTL_DAYS`); the page and the JSON response
+   (`expires_at`) say when.
 5. Redeeming **also starts a browser session** (below) and sets its
    cookie on the response — the token page is otherwise unchanged.
 6. `POST /auth/magic-link` accepts an optional `next`: a same-origin
@@ -256,11 +270,15 @@ session replaces the pasted token (`src/core/sessions.js`, migration
 ### Account endpoints: API token management
 
 `GET /api/v1/tokens` lists the caller's tokens as
-`{ "tokens": [{ "id", "label", "created_at", "revoked_at" }] }` —
+`{ "tokens": [{ "id", "label", "created_at", "last_used_at", "revoked_at", "expires_at" }] }` —
 metadata only, never any token material (only hashes exist server-side
 anyway). `POST /api/v1/tokens` with `{ "label": "..." }` (optional,
 default `"api"`, max 80 chars) mints a `tb_` token and returns the
-plaintext exactly once, in that `201` response.
+plaintext exactly once, in that `201` response, together with
+`expires_at`. The body may also carry an optional expiry, either
+`"expires_in_days": <integer 1–3650>` or `"expires_at": "<future
+ISO-8601 timestamp, within 3650 days>"` (not both); omitted means the
+token never expires. Anything else is a `400 validation_error`.
 `DELETE /api/v1/tokens/<id>` revokes one of the caller's tokens; it is
 idempotent, and another user's id returns `404 token_not_found`, like
 any nonexistent id. These endpoints accept the **session cookie only**
