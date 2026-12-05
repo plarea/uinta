@@ -9,6 +9,7 @@ import { badRequest, notFound } from "../../core/errors.js";
 import { createIdempotency } from "../../core/idempotency.js";
 import { addDays, denverDate } from "../../core/time.js";
 import { validateArgs } from "../../core/validate.js";
+import { PAGE_SCHEMA_PROPS, pageParams, nextCursor } from "../../core/pagination.js";
 
 const PRIORITIES = ["low", "normal", "high"];
 const STATUSES = ["open", "done"];
@@ -130,16 +131,18 @@ async function createList(ctx, args = {}) {
   return { status: 201, body };
 }
 
-async function listLists(ctx) {
+async function listLists(ctx, args = {}) {
   const { db, user } = ctx;
   await ensureInbox(db, user.id);
+  const page = pageParams(args);
   const rows = await all(
     db,
     `SELECT * FROM task_lists WHERE user_id = ? AND deleted_at IS NULL
-      ORDER BY (name = ?) DESC, created_at ASC, rowid ASC`,
-    user.id, DEFAULT_LIST_NAME,
+      ORDER BY (name = ?) DESC, created_at ASC, rowid ASC
+      LIMIT ? OFFSET ?`,
+    user.id, DEFAULT_LIST_NAME, page.limit, page.offset,
   );
-  return { status: 200, body: { lists: rows.map(listFromRow) } };
+  return { status: 200, body: { lists: rows.map(listFromRow), next_cursor: nextCursor(rows.length, page) } };
 }
 
 async function renameList(ctx, args = {}) {
@@ -263,13 +266,15 @@ async function listTasks(ctx, args = {}) {
     clauses.push("status = 'open' AND due_date IS NOT NULL AND due_date < ?");
     binds.push(denverDate());
   }
+  const page = pageParams(args);
   const rows = await all(
     db,
     `SELECT * FROM task_items WHERE ${clauses.join(" AND ")}
-      ORDER BY (due_date IS NULL), due_date ASC, position ASC, created_at ASC`,
-    ...binds,
+      ORDER BY (due_date IS NULL), due_date ASC, position ASC, created_at ASC
+      LIMIT ? OFFSET ?`,
+    ...binds, page.limit, page.offset,
   );
-  return { status: 200, body: { tasks: rows.map(taskFromRow) } };
+  return { status: 200, body: { tasks: rows.map(taskFromRow), next_cursor: nextCursor(rows.length, page) } };
 }
 
 async function updateTask(ctx, args = {}) {
@@ -366,7 +371,7 @@ const TOOLS = [
     handler: createList,
   },
   {
-    def: { name: "list_lists", description: "List task lists. Creates the default Inbox on first use.", inputSchema: { type: "object", properties: {} } },
+    def: { name: "list_lists", description: "List task lists (paginated: limit/cursor, see next_cursor). Creates the default Inbox on first use.", inputSchema: { type: "object", properties: { ...PAGE_SCHEMA_PROPS } } },
     handler: listLists,
   },
   {
@@ -391,7 +396,7 @@ const TOOLS = [
   {
     def: {
       name: "list_tasks",
-      description: "List tasks. Filters: list_id, status, due_before (exclusive), overdue (open and past due).",
+      description: "List tasks (paginated: limit/cursor, see next_cursor). Filters: list_id, status, due_before (exclusive), overdue (open and past due).",
       inputSchema: {
         type: "object",
         properties: {
@@ -399,6 +404,7 @@ const TOOLS = [
           status: { type: "string", enum: STATUSES },
           due_before: { type: "string", format: "date" },
           overdue: { type: "boolean" },
+          ...PAGE_SCHEMA_PROPS,
         },
       },
     },
@@ -452,8 +458,16 @@ const DELETE_LIST_SCHEMA = {
   required: ["list_id"],
 };
 
+// List endpoints take limit/cursor as query parameters; limit is
+// coerced with Number(...) and the kernel then applies the same
+// integer rule an MCP caller faces (the calories search precedent).
+const pageQuery = (url) => ({
+  limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+  cursor: url.searchParams.get("cursor") ?? undefined,
+});
+
 const ROUTES = [
-  { method: "GET", pattern: /^\/api\/v1\/tasks\/lists$/, run: (ctx) => listLists(ctx) },
+  { method: "GET", pattern: /^\/api\/v1\/tasks\/lists$/, run: (ctx, m, body, url) => listLists(ctx, validateArgs(S("list_lists"), pageQuery(url))) },
   { method: "POST", pattern: /^\/api\/v1\/tasks\/lists$/, run: (ctx, m, body) => createList(ctx, validateArgs(S("create_list"), body ?? {})) },
   { method: "PATCH", pattern: /^\/api\/v1\/tasks\/lists\/([^/]+)$/, run: (ctx, m, body) => renameList(ctx, validateArgs(RENAME_LIST_SCHEMA, { ...(body ?? {}), list_id: decodeURIComponent(m[1]) })) },
   { method: "DELETE", pattern: /^\/api\/v1\/tasks\/lists\/([^/]+)$/, run: (ctx, m) => deleteList(ctx, validateArgs(DELETE_LIST_SCHEMA, { list_id: decodeURIComponent(m[1]) })) },
@@ -465,6 +479,7 @@ const ROUTES = [
       status: url.searchParams.get("status") ?? undefined,
       due_before: url.searchParams.get("due_before") ?? undefined,
       overdue: url.searchParams.get("overdue") === "true" ? true : undefined,
+      ...pageQuery(url),
     })),
   },
   { method: "POST", pattern: /^\/api\/v1\/tasks$/, run: (ctx, m, body) => createTask(ctx, validateArgs(S("create_task"), body ?? {})) },
