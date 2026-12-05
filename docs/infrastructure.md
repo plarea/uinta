@@ -219,9 +219,10 @@ is used as written and the action's own progress comment is not added.
 - **Skipped**: draft PRs (the multi-agent claim PRs), Dependabot PRs
   (Dependabot runs get no repository secrets) and fork PRs (the action
   skips them by default).
-- **Read-only**: the tool allowlist permits file reads, the `gh pr`
-  subcommands view, diff, checks and comment, and `git` diff, log and
-  show. The action defaults to `--permission-mode auto`, where a
+- **Read-only**: the tool allowlist permits file reads and the `gh pr`
+  subcommands view, diff, checks and comment; no `git` command is
+  allowlisted, because prefix rules do not check flags (`git log
+  --output=<file>` writes files). The action defaults to `--permission-mode auto`, where a
   classifier can approve commands outside the allowlist, so the workflow
   sets `--permission-mode dontAsk` (deny anything not allowlisted) and
   disallows the edit tools. Claude cannot run `npm` or `node`, so PR code

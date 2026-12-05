@@ -72,10 +72,10 @@ jobs:
       # deterministic gates instead of repeating them.
       checks: read
     steps:
-      # Full history so `git diff origin/<base>...HEAD` works.
+      # Default shallow checkout: the diff comes from `gh pr diff`, and no
+      # git command is allowlisted (prefix rules do not check flags, so
+      # `git log --output=<file>` would write files).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0
 
       # Turn budget per PR size. A `review-size:xs|s|m|l|xl` label sets
       # it explicitly (the largest label wins if several are present);
@@ -223,4 +223,4 @@ jobs:
             --max-turns ${{ steps.size.outputs.turns }}
             --permission-mode dontAsk
             --disallowedTools "Edit,MultiEdit,Write,NotebookEdit"
-            --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr comment:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+            --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr comment:*)"
