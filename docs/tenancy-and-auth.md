@@ -299,6 +299,65 @@ continuation it was given); signed in, it renders the user's email,
 the module toggles, the token list with revoke buttons, and a
 create-token form.
 
+### Account endpoints: sessions and OAuth connections
+
+The `/account` page lists browser sessions (Sessions tab) and OAuth
+connections (Connections tab, issue #76). All of these endpoints sit
+under `/api/v1/account/*` and are `session` class: cookie only, with
+the CSRF header on writes. A bearer or OAuth token gets `401`, so a
+connected assistant can neither see its own grant nor disconnect
+anything.
+
+- `GET /api/v1/account/sessions` and `DELETE
+  /api/v1/account/sessions/<id>` list and revoke the caller's browser
+  sessions. Another user's session id is a `404`, like a missing one.
+- `GET /api/v1/account/connections` lists the caller's OAuth grants
+  as `{ "connections": [{ "id", "client_id", "client_name", "scopes",
+  "created_at", "expires_at" }], "next_cursor" }`. `client_name` comes
+  from the client's registration or CIMD metadata via the provider's
+  `lookupClient`. It is `null` when that fails, and it is always
+  client-supplied text, so the page renders it as text only. The list
+  never includes token material, grant props or grant metadata. It is
+  paged with `limit` (default 50, max 200) and the provider's opaque
+  KV cursor: pass `next_cursor` back as `cursor`. `next_cursor` is
+  `null` only when the listing is exhausted.
+- `DELETE /api/v1/account/connections/<grantId>` revokes one grant
+  and every access and refresh token under it, via the provider's
+  `revokeGrant`. The access token then gets `401` on `/mcp` and REST,
+  and the refresh token answers `invalid_grant`. A malformed id, a
+  missing id and another account's id all get the same `404
+  connection_not_found`.
+- **Whose grants.** The provider keys grants by `core_users.id`, and
+  ids can be reused (see Grant props). A grant counts as the
+  caller's only when its metadata names the caller's `uid`; since
+  #76 the authorize step writes `{ email, uid }` into the grant
+  metadata. For grants issued before that, the metadata must name the
+  caller's email (emails are unique and cannot be changed). A
+  leftover grant from an earlier holder of the id is never listed and
+  reads as `404` on DELETE. It is already unusable, because its `uid`
+  does not match.
+- **Without the OAuth wrapper** (`npm run dev`, where the app runs
+  without `env.OAUTH_PROVIDER`), no grants can exist. The list is
+  empty and DELETE is `404`.
+
+**Decision: "Sign out everywhere" also disconnects every assistant.**
+`POST /api/v1/account/sessions/revoke-all` revokes every browser
+session (the caller's included, and its cookie is cleared) and then
+every OAuth grant under the user's id, leftovers included. A user who
+suspects a compromise expects everything to be disconnected.
+`tb_` API tokens are **not** revoked: they are managed and revoked
+one by one on `/tools`. Sessions are revoked first, in one D1
+statement. Grants live in KV, which has no transactions. If listing
+or revoking a grant fails part way, the response is `500
+connections_revoke_incomplete` and not a clean `200`. The sessions
+stay revoked, and the user can sign in again and retry. On success
+the response is `200 { "ok": true, "revoked": <sessions>,
+"connections_revoked": <grants> }`. The alternative was to keep sign
+out everywhere for sessions only and add a separate "Disconnect all
+assistants" control. It was not chosen because it leaves the
+dangerous default in place: signing out everywhere would leave
+connected assistants live.
+
 ### OAuth 2.1 (directory-listed MCP clients)
 
 OAuth is a protocol wrapper around the same sign-in, for MCP clients

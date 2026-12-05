@@ -211,7 +211,7 @@ export async function handleAccountEndpoints(db, env, request, url, user, curren
 
   const connectionMatch = CONNECTION_PATH.exec(url.pathname);
   if (connectionMatch && request.method === "DELETE") {
-    let grantId = null;
+    let grantId;
     try {
       grantId = decodeURIComponent(connectionMatch[1]);
     } catch {

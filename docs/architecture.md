@@ -117,9 +117,17 @@ Core infrastructure in `src/core/`, always on, no module registration:
 - **Feature flags**: D1-backed flags with user, group and percentage
   targeting (`flags.js`), administered by the owner only. A flag named
   `module:<key>` gates that module per user.
-- **Account self-service**: account pages, session management, and
-  account deletion with a full data cascade, including OAuth KV grants
-  (`account.js`).
+- **Account self-service**: account pages, session management, OAuth
+  connections (list and disconnect the user's grants through the
+  provider's helpers; "sign out everywhere" also disconnects them,
+  `connections.js`), and account deletion with a full data cascade,
+  including OAuth KV grants (`account.js`). Endpoints:
+  `GET|DELETE /api/v1/account`, `GET /api/v1/account/sessions`,
+  `DELETE /api/v1/account/sessions/<id>`,
+  `POST /api/v1/account/sessions/revoke-all`,
+  `GET /api/v1/account/connections`,
+  `DELETE /api/v1/account/connections/<id>`, all session-class (see
+  `docs/tenancy-and-auth.md`).
 
 ## Tenancy and tokens
 
