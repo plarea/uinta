@@ -70,9 +70,11 @@ contracts; the only changes are the Toolbox tenancy rules — see
   enums, numeric ranges, and `YYYY-MM-DD` date formats. Unknown
   arguments are rejected. The same violation produces the same
   message on REST and MCP.
-- Pagination (#78): every list operation is bounded. List operations
-  accept `limit` (default 50, maximum 200) and `cursor` (an opaque
-  string; pass back the previous response's `next_cursor` verbatim,
+- Pagination (#78): list operations are bounded, with three exceptions
+  that return their whole result (tracked in #162): `get_mileage`
+  (the full reading history), `get_due` and `get_due_maintenance`.
+  The paginated list operations accept `limit` (default 50, maximum
+  200) and `cursor` (an opaque string; pass back the previous response's `next_cursor` verbatim,
   never construct one) and return `next_cursor` alongside the list:
   non-null when the returned page is full (a full page may be
   followed by one empty final page), null when the list is
