@@ -63,7 +63,7 @@ async function accountHtml(db, user, registry) {
   const modules = registry.list().map((m) => `
 <div class="row v16">
 <label class="switch">
-<input type="checkbox" data-module="${escapeHtml(m.key)}"${enabled.has(m.key) ? " checked" : ""}>
+<input type="checkbox" data-module="${escapeHtml(m.key)}"${enabled.has(m.key) ? " checked" : ""}${m.implemented ? "" : " disabled"}>
 <span class="track"></span>
 </label>
 <span><strong>${escapeHtml(m.name)}</strong> — ${escapeHtml(m.description ?? "")}${m.implemented ? "" : " (coming soon)"}</span>

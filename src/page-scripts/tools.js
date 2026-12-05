@@ -48,6 +48,10 @@ function render(modules) {
     const box = document.createElement("input");
     box.type = "checkbox";
     box.checked = m.enabled;
+    // Unimplemented modules cannot be enabled (the API refuses with
+    // module_not_implemented, #86): render the switch inert rather
+    // than inviting a toggle that would only error.
+    if (!m.implemented) box.disabled = true;
     const track = document.createElement("span");
     track.className = "track";
     label.append(box, track);
