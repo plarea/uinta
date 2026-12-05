@@ -21,14 +21,116 @@ export async function sha256Hex(text) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// A fresh immutable user identifier (migration 0015): 128 random bits,
+// lowercase hex, the same shape the migration's backfill produces.
+export function newUserUid() {
+  return [...crypto.getRandomValues(new Uint8Array(16))]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export async function createUser(db, { id = null, name, email = null }) {
   const now = new Date().toISOString();
+  const uid = newUserUid();
   if (id !== null) {
-    await run(db, "INSERT INTO core_users (id, name, email, created_at) VALUES (?, ?, ?, ?)", id, name, email, now);
-    return { id, name, email };
+    await run(db, "INSERT INTO core_users (id, uid, name, email, created_at) VALUES (?, ?, ?, ?, ?)", id, uid, name, email, now);
+    return { id, uid, name, email };
   }
-  const res = await run(db, "INSERT INTO core_users (name, email, created_at) VALUES (?, ?, ?)", name, email, now);
-  return { id: res.meta.last_row_id, name, email };
+  const res = await run(db, "INSERT INTO core_users (uid, name, email, created_at) VALUES (?, ?, ?, ?)", uid, name, email, now);
+  return { id: res.meta.last_row_id, uid, name, email };
+}
+
+// The account for an email, or null. Emails are stored lowercased; the
+// comparison matches the unique index on lower(email) (migration 0015).
+export async function findUserByEmail(db, email) {
+  return first(
+    db,
+    "SELECT * FROM core_users WHERE email IS NOT NULL AND lower(email) = lower(?)",
+    email,
+  );
+}
+
+// Race-safe find-or-create by email (#48). Two concurrent sign-ins for
+// one new email (two magic links, or a link plus an invite) both try
+// the INSERT; the unique email index lets exactly one take effect and
+// the other is a no-op, so both then read the same row. `created` is
+// true only for the caller whose INSERT took effect: callers use it to
+// run one-time new-account setup exactly once.
+export async function findOrCreateUserByEmail(db, { name, email }) {
+  const existing = await findUserByEmail(db, email);
+  if (existing) return { user: existing, created: false };
+  const res = await run(
+    db,
+    `INSERT INTO core_users (uid, name, email, created_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT DO NOTHING`,
+    newUserUid(), name, email, new Date().toISOString(),
+  );
+  const user = await findUserByEmail(db, email);
+  if (!user) throw new Error("user creation failed");
+  return { user, created: (res.meta?.changes ?? 0) === 1 };
+}
+
+// The user's uid, assigning one if the row has none. Migration 0015
+// backfills every row and createUser always sets one; the only
+// uid-less rows are accounts created by the previous code version in
+// the short window between the production migration and the deploy.
+export async function ensureUserUid(db, userId) {
+  await run(db, "UPDATE core_users SET uid = ? WHERE id = ? AND uid IS NULL", newUserUid(), userId);
+  const row = await first(db, "SELECT uid FROM core_users WHERE id = ?", userId);
+  return row?.uid ?? null;
+}
+
+// ---------- OAuth grant -> user resolution (#41) ----------
+//
+// OAuth grants live in KV, outside D1, and their props name the user:
+// { userId, uid, email }. core_users.id can be reused after an account
+// is deleted, and grant cleanup on deletion is best-effort, so the id
+// alone does not prove identity: a grant resolves only when its uid
+// matches the user row's uid. Every resolution point goes through
+// userForGrantProps / userRowForGrantProps: the /mcp API handler and
+// the token-refresh callback (src/oauth.js) and REST's
+// userFromOAuthToken (src/app.js).
+
+// Legacy grants were issued before grants carried a uid (migration
+// 0015). THE POLICY DECISION LIVES HERE (see the PR for #41).
+// Current choice: accept a uid-less grant only when the account
+// predates migration 0015 (uid_backfilled = 1). Every account created
+// after it, including one that is handed a previously used id, can
+// only hold uid-bound grants, so a stale legacy grant never resolves
+// to it. Accepted legacy grants are upgraded to carry the uid at their
+// next refresh (tokenExchangeCallback in src/oauth.js).
+//   Reject every legacy grant:  return false;
+//   Accept every legacy grant:  return true;
+export function acceptLegacyGrant(user) {
+  return user.uid_backfilled === 1;
+}
+
+// Does a grant (its props) belong to this user row?
+export function grantMatchesUser(props, user) {
+  if (!user || !user.uid) return false;
+  if (typeof props?.uid === "string" && props.uid.length > 0) return props.uid === user.uid;
+  return acceptLegacyGrant(user);
+}
+
+// Grant props -> the full user row (including uid), or null when the
+// user is gone or the grant does not belong to the current holder of
+// the id.
+export async function userRowForGrantProps(db, props) {
+  const id = Number(props?.userId);
+  if (!Number.isInteger(id)) return null;
+  const row = await first(
+    db,
+    "SELECT id, uid, uid_backfilled, name, email, is_admin FROM core_users WHERE id = ?",
+    id,
+  );
+  return grantMatchesUser(props, row) ? row : null;
+}
+
+// Grant props -> the request user, in the same shape authenticate()
+// returns ({ id, name, email, is_admin }), or null.
+export async function userForGrantProps(db, props) {
+  const row = await userRowForGrantProps(db, props);
+  if (!row) return null;
+  return { id: row.id, name: row.name, email: row.email, is_admin: row.is_admin };
 }
 
 export async function issueToken(db, userId, label = "dev") {

@@ -129,7 +129,10 @@ There are no passwords. Email is the identity proof
    expired, and already-used tokens all get the same error page
    ("invalid or expired", no oracle detail). On success the link is
    marked used (single use, claimed atomically), the user is found by
-   email in `core_users` or created (name = email local part), and a
+   email in `core_users` or created (name = email local part; emails
+   are unique case-insensitively, and creation is
+   `INSERT ... ON CONFLICT DO NOTHING` then re-select, so concurrent
+   verifies or invite accepts for one email yield one account), and a
    normal API token is issued via `issueToken()` with label
    `magic-link`, shown exactly once: an HTML page with copy-paste
    instructions for the assistant's config, or JSON
@@ -235,8 +238,19 @@ namespace (hashed tokens, encrypted props, managed by the library).
   requested scopes, the account email, and the currently enabled
   modules). Approve completes the authorization; deny redirects to
   the client with `error=access_denied`.
-- **Grant props** are `{ "userId", "email" }`. The API handler
-  resolves the user from `userId` and runs the app's post-auth
+- **Grant props** are `{ "userId", "uid", "email" }`. `uid` is the
+  user's immutable random identifier (`core_users.uid`, migration
+  0015). `core_users.id` can be reused after an account is deleted and
+  grant cleanup in KV is best-effort, so a grant resolves only when its
+  `uid` matches the row that currently holds `userId`
+  (`userForGrantProps` in `src/core/auth.js`, used by the `/mcp` API
+  handler, REST's OAuth path and the token-refresh callback). On a
+  mismatch, `/mcp` and REST answer `401` and a refresh answers
+  `invalid_grant`, which revokes the grant. Grants issued before
+  0015 carry no `uid`; `acceptLegacyGrant` decides whether they still
+  resolve (currently: only for accounts that existed before 0015,
+  `uid_backfilled = 1`), and an accepted one gains the `uid` at its
+  next refresh. The API handler then runs the app's post-auth
   surface; module enablement remains the permission layer.
 - **Scopes**: `toolbox` (required — the suite is one resource) and
   `offline_access` (refresh tokens; the library also issues refresh
@@ -338,5 +352,10 @@ this file, this section is the correction.
 module's user tables must be added there), then `core_magic_links` by
 email, then the user's OAuth grants and tokens from KV, then the
 `core_users` row. `cal_foods_cache` is shared public data and is never
-touched. KV failures are logged and swallowed so a KV hiccup cannot
-strand a half-deleted account; a surviving grant resolves to no user.
+touched. The KV cleanup is best-effort: KV list is eventually
+consistent and has no transactions, so failures are logged (user id and
+counts only) and swallowed so a KV hiccup cannot strand a
+half-deleted account. A surviving grant cannot reach anyone else even
+if a later account is given the same id: grants are bound to the
+user's `uid` (see Grant props above), and the next refresh of a
+surviving grant revokes it.

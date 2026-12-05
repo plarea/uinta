@@ -65,7 +65,7 @@
 // switches (service_paused, daily_call_cap). Every error response
 // carries its request_id so a failure can be quoted and found.
 
-import { authenticate, listUserTokens, mintToken, revokeUserToken } from "./core/auth.js";
+import { authenticate, listUserTokens, mintToken, revokeUserToken, userForGrantProps } from "./core/auth.js";
 import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
@@ -83,7 +83,6 @@ import {
 import {
   PAGE_HEADER, clearSessionCookieHeader, resolveSession, revokeSession,
 } from "./core/sessions.js";
-import { first } from "./core/db.js";
 import { badRequest, errorResponse, jsonResponse, HttpError, notFound, unauthorized } from "./core/errors.js";
 import { Registry } from "./core/registry.js";
 import { effectiveFlags } from "./core/flags.js";
@@ -362,9 +361,11 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     } catch {
       return null;
     }
-    const userId = summary?.userId ?? summary?.grant?.props?.userId;
+    const props = summary?.grant?.props ?? {};
+    const userId = summary?.userId ?? props.userId;
     if (userId === undefined || userId === null) return null;
-    return first(db, "SELECT id, name, email, is_admin FROM core_users WHERE id = ?", Number(userId));
+    // The grant's uid must match the user row (#41): ids can be reused.
+    return userForGrantProps(db, { ...props, userId });
   }
 
   // Account-endpoint auth: bearer token (either kind, as above) when an

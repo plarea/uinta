@@ -25,7 +25,7 @@
 // to the console instead. The token NEVER appears in an API response.
 
 import { first, run, all } from "./db.js";
-import { createUser, issueToken, sha256Hex } from "./auth.js";
+import { findOrCreateUserByEmail, findUserByEmail, issueToken, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
@@ -220,7 +220,7 @@ export async function handleMagicLinkVerify(db, request, registry, env = {}) {
   );
   if ((claimed.meta?.changes ?? 0) !== 1) return verifyErrorPage(wantsJson);
 
-  let user = await first(db, "SELECT * FROM core_users WHERE email = ? ORDER BY id LIMIT 1", row.email);
+  let user = await findUserByEmail(db, row.email);
   if (!user) {
     // Kill switch: with signups disabled, a magic link for a new email
     // is refused here — the one place accounts come into existence.
@@ -243,11 +243,16 @@ export async function handleMagicLinkVerify(db, request, registry, env = {}) {
       );
       if (!invite) return signupsDisabledPage(wantsJson);
     }
-    user = await createUser(db, { name: row.email.split("@")[0], email: row.email });
+    // Race-safe (#48): a concurrent verify or invite accept for the
+    // same email may create the account first; then this resolves to
+    // that account and `created` is false.
+    const result = await findOrCreateUserByEmail(db, { name: row.email.split("@")[0], email: row.email });
+    user = result.user;
     // Brand-new user only: enable calories by default. This runs exactly
-    // once per user (at creation); later verifies skip this branch, so a
-    // module the user has since disabled is never silently re-enabled.
-    if (registry) await registry.setEnabled(db, user.id, "calories", true);
+    // once per user (for the caller that created it); later verifies
+    // skip it, so a module the user has since disabled is never
+    // silently re-enabled.
+    if (result.created && registry) await registry.setEnabled(db, user.id, "calories", true);
   }
   // The account whose email matches ADMIN_EMAIL is the owner: promote
   // it to admin at sign-in (covers both first creation and later

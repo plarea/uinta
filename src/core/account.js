@@ -58,9 +58,18 @@ export const USER_DATA_TABLES_ALLOWLIST = [];
 // When no KV handle is available (the app running outside the OAuth
 // wrapper) there is nothing enumerable to delete — grants issued by
 // the provider can only exist where the provider runs, and it always
-// has the KV binding. Failures are swallowed: a KV hiccup must not
-// strand a half-deleted account; the rows in D1 are already gone, so a
-// surviving grant resolves to no user and is useless.
+// has the KV binding.
+//
+// This cleanup is BEST-EFFORT, not a guarantee. KV has no transactions
+// and KV list is eventually consistent, so a grant written moments
+// before deletion can be missed, and a KV error stops the sweep part
+// way. Failures are logged (user id and counts only) and otherwise
+// swallowed: the D1 side has already committed, and a KV hiccup must
+// not strand a half-deleted account. A surviving grant is still
+// unusable: core_users ids can be handed to a later account, but every
+// grant carries the user's immutable uid and resolution rejects a
+// mismatch (#41, userForGrantProps in core/auth.js). The next refresh
+// of a surviving grant answers invalid_grant, which revokes it.
 async function deleteOAuthGrants(env, userId) {
   const kv = env?.OAUTH_KV;
   if (!kv || typeof kv.list !== "function" || typeof kv.delete !== "function") return 0;
@@ -78,7 +87,11 @@ async function deleteOAuthGrants(env, userId) {
       } while (cursor);
     }
   } catch (err) {
-    console.error(`[account] OAuth grant cleanup for user ${userId} failed: ${err?.message ?? err}`);
+    // Key names embed token ids, so only the error class is logged,
+    // never the message.
+    console.error(
+      `[account] oauth_grant_cleanup_failed user_id=${userId} keys_deleted=${deleted} error=${err?.name ?? "Error"}`,
+    );
   }
   return deleted;
 }
