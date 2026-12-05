@@ -229,10 +229,15 @@ test("concurrent magic-link verify and invite accept for one email yield exactly
   // already spent (400). The account-identity invariants below hold
   // either way.
   assert.ok([302, 400].includes(a.status), `accept ${a.status}: ${a.text}`);
+  // Pin each outcome: a 302 issues a session cookie, a 400 does not.
+  assert.equal(a.headers.get("set-cookie") !== null, a.status === 302, "cookie iff accept signed in");
 
   const users = await all(db, "SELECT id FROM core_users WHERE email = ?", "both@example.com");
   assert.equal(users.length, 1);
   assert.equal(await tokenUserId(db, JSON.parse(v.text).token), users[0].id);
+  // Verify always starts one session; accept starts one only on a 302.
+  const sessions = await first(db, "SELECT COUNT(*) AS n FROM core_sessions WHERE user_id = ?", users[0].id);
+  assert.equal(sessions.n, a.status === 302 ? 2 : 1);
   const invite = await first(db, "SELECT accepted_user_id FROM core_invites WHERE email = ?", "both@example.com");
   assert.equal(invite.accepted_user_id, users[0].id, "the invite names the same account");
 });
