@@ -82,7 +82,8 @@ jobs:
         env:
           LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
           FILES: ${{ github.event.pull_request.changed_files }}
-          LINES: ${{ github.event.pull_request.additions + github.event.pull_request.deletions }}
+          ADDITIONS: ${{ github.event.pull_request.additions }}
+          DELETIONS: ${{ github.event.pull_request.deletions }}
         run: |
           tiers=(xs s m l xl)
           turns=(20 30 40 60 80)
@@ -95,13 +96,14 @@ jobs:
           source=label
           if [ "$best" -lt 0 ]; then
             source=diff
+            LINES=$((ADDITIONS + DELETIONS))
             f=0; l=0
             for t in 2 5 10 20; do [ "$FILES" -gt "$t" ] && f=$((f + 1)); done
             for t in 100 300 800 2000; do [ "$LINES" -gt "$t" ] && l=$((l + 1)); done
             best=$(( f > l ? f : l ))
           fi
           echo "turns=${turns[$best]}" >> "$GITHUB_OUTPUT"
-          echo "Review size ${tiers[$best]} (${source}): ${turns[$best]} turns (files=$FILES, lines=$LINES)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Review size ${tiers[$best]} (${source}): ${turns[$best]} turns (files=$FILES, additions=$ADDITIONS, deletions=$DELETIONS)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: anthropics/claude-code-action@55f40d5a5f8e26ab89392273c9ba4aa91db07a19 # v1.0.295
         with:
