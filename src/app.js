@@ -60,7 +60,8 @@
 // carries its request_id so a failure can be quoted and found.
 
 import { authenticate, listUserTokens, mintToken, parseTokenExpiry, revokeUserToken, userForGrantProps } from "./core/auth.js";
-import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
+import { escapeHtml, handleMagicLinkRequest, handleMagicLinkVerify, wantsJsonResponse } from "./core/magic-links.js";
+import { htmlPage, pageShell } from "./core/page-style.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
 import { handleLandingPage } from "./core/landing-page.js";
@@ -130,9 +131,70 @@ const ADMIN = "admin";
 // `env` itself stays raw for the binding seams (EMAIL, OAUTH_KV,
 // OAUTH_PROVIDER).
 export function createApp({ db, foodProviders = null, env = {}, waitUntil = null, config = parseConfig(env) }) {
-  const textFailure = (err, body) => {
-    console.error(err);
-    return new Response(body, { status: 500, headers: { "content-type": "text/plain" } });
+  // A failure on a public, browser-facing route (sign-in, invite): the
+  // same treatment an API failure gets. A request_id is minted (the
+  // dispatch one), the failure is written to core_request_log under a
+  // fixed route name (never the URL: it holds a token), and the body is
+  // the standard JSON error for clients that ask for JSON, otherwise an
+  // HTML page that shows the request_id so support can find the row.
+  // 5xx hides the detail; 4xx shows the HttpError's own message.
+  async function pageFailure(err, { request, requestId }, name, startedAt) {
+    const httpErr = err instanceof HttpError ? err : null;
+    const status = httpErr?.status ?? 500;
+    const code = httpErr?.code ?? "internal_error";
+    const message = httpErr?.message ?? "internal error";
+    // The cause of an unexpected failure goes to the Worker log once,
+    // for both response shapes (the log row holds only the generic text).
+    if (!httpErr) console.error(err);
+    await scheduleLog({
+      request_id: requestId,
+      ts: new Date(startedAt).toISOString(),
+      user_id: null,
+      surface: "rest",
+      name,
+      module: null,
+      status,
+      duration_ms: Date.now() - startedAt,
+      error_code: code,
+      error_message: message,
+    });
+    const response = wantsJsonResponse(request)
+      ? await withRequestId(jsonResponse(status, { error: { code, message } }), requestId)
+      : htmlPage(status, pageShell({
+        title: "Toolbox — Error",
+        content: `
+<h1>Something went wrong</h1>
+<p>${escapeHtml(status >= 500 ? "The request could not be completed. Try again in a moment." : message)}</p>
+<p class="muted">Reference <code>${escapeHtml(requestId)}</code>: quote it if you ask for help.</p>`,
+      }));
+    response.headers.set("x-request-id", requestId);
+    // These URLs carry a live token: never cache, never send as a Referer
+    // (the deployed Worker also adds both via core/security-headers.js).
+    response.headers.set("cache-control", "no-store");
+    response.headers.set("referrer-policy", "no-referrer");
+    return response;
+  }
+
+  // A path segment as the invite token. A malformed %-escape is just a
+  // token that matches nothing: it gets the generic invalid-invite page,
+  // not a logged 500 (an anonymous caller must not be able to grow the
+  // request log with a bad URL).
+  function tokenParam(segment) {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      return "";
+    }
+  }
+
+  // Wrap a public page handler so every failure goes through pageFailure.
+  const publicPage = (name, handler) => async (ctx) => {
+    const startedAt = Date.now();
+    try {
+      return await handler(ctx);
+    } catch (err) {
+      return await pageFailure(err, ctx, name, startedAt);
+    }
   };
 
   // ---------- the route table ----------
@@ -174,26 +236,17 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // Magic-link verify (#44): GET only shows a confirmation page (link
     // scanners can't burn the token); the POST from that page redeems it.
     ...["GET", "POST"].map((method) => ({ method, path: "/auth/verify", auth: PUBLIC,
-      handler: async ({ request }) => {
-        try {
-          return await handleMagicLinkVerify(db, request, registry, env);
-        } catch (err) {
-          return textFailure(err, "sign-in failed");
-        }
-      } })),
+      handler: publicPage(`${method} /auth/verify`,
+        ({ request }) => handleMagicLinkVerify(db, request, registry, env)) })),
     // Invites (issue #15): public landing + acceptance. The invite token
     // is the credential; both endpoints are rate-limited per IP inside
     // core/invites.js.
     { method: "POST", path: "/invite/:token/accept", auth: PUBLIC,
-      handler: async ({ request, match }) => {
-        try {
-          return await handleInviteAccept(db, env, request, registry, decodeURIComponent(match[1]));
-        } catch (err) {
-          return textFailure(err, "invite acceptance failed");
-        }
-      } },
+      handler: publicPage("POST /invite/:token/accept",
+        ({ request, match }) => handleInviteAccept(db, env, request, registry, tokenParam(match[1]))) },
     { method: "GET", path: "/invite/:token", auth: PUBLIC,
-      handler: ({ request, match }) => handleInvitePage(db, request, decodeURIComponent(match[1])) },
+      handler: publicPage("GET /invite/:token",
+        ({ request, match }) => handleInvitePage(db, request, tokenParam(match[1]))) },
     // Logout: revoke the browser session (if any) and clear the cookie.
     // Idempotent and unauthenticated: a stale cookie must always be
     // clearable.

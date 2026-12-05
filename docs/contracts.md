@@ -37,6 +37,36 @@ contracts; the only changes are the Toolbox tenancy rules — see
   `code` is a stable snake_case string; `message` is human-readable and
   not parsed by clients. Over MCP, handler errors surface as a tool
   result with `isError: true` and the same object as its content.
+- MCP failures come in four shapes, by where they happen:
+  1. **Protocol errors** are JSON-RPC `error` objects in an HTTP 200:
+     `-32601` for an unknown method, and `-32602` for an unknown tool, a
+     tool whose module is not enabled for the caller, or arguments that
+     fail the tool's `inputSchema`.
+  2. **Tool failures** (the operation ran and the handler refused it:
+     not found, validation inside the handler, upstream trouble) are a
+     normal `result` with `isError: true`, whose content is the
+     standard error object above, `request_id` included.
+  3. **Transport errors** are plain HTTP errors with the standard error
+     body: `401` and `403` for credentials, `400` for a body that is not
+     one JSON-RPC message, `413` for an oversized body.
+  4. **Unexpected failures** are a `500 internal_error` with the same
+     body and a `request_id`.
+
+  Every shape is logged with its `request_id`, so quoting it always
+  finds the row.
+- Unexpected failures on the sign-in and invite routes (`GET` and
+  `POST /auth/verify`, `GET /invite/:token`, `POST
+  /invite/:token/accept`) get the same treatment as API failures: a
+  `request_id` (also in an `x-request-id` header), one request-log row
+  under the route template (never the URL, which holds a token), and the
+  cause in the Worker log. A client that sends `Accept:
+  application/json` gets the standard JSON error; a browser gets an HTML
+  page that shows the `request_id`. This covers thrown errors (a 500, or
+  an `HttpError` with its own status). The expected, deliberately generic
+  refusals (an invalid or expired link, signups disabled, an invalid
+  invite, the invite rate limit) are returned pages that carry no
+  `request_id` and write no row: logging each probe of an unauthenticated
+  route would let anyone grow the log (#89).
 - Size limits (#50): request bodies are capped at 64 KB (65,536
   bytes). A larger body is rejected with 413 `payload_too_large`
   before it is parsed, on every surface (REST, MCP, admin). Free-text
