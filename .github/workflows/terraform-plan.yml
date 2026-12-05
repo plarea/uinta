@@ -1,26 +1,36 @@
 name: Terraform plan checks
 
-# Credential-free Terraform checks for pull requests that touch infra/.
-# This workflow intentionally has NO secrets and NO state access:
-# `terraform init -backend=false` skips the R2 backend entirely, so it
-# can validate the configuration (syntax, provider schema, references)
-# and formatting on any PR — including from forks — without trusting it
-# with production credentials. The real plan/apply happens in the Deploy
-# workflow on main, after merge.
+# Credential-free Terraform checks. This workflow is a REQUIRED status
+# check, so it must report a result on EVERY pull request and merge
+# group: the triggers below therefore carry no `paths:` filter. (A
+# path-filtered trigger never runs at all on non-infra PRs, and a
+# required check that never reports leaves those PRs stuck at
+# "expected" forever.) Instead the job always starts, detects whether
+# the change touches the Terraform inputs, and skips the Terraform
+# steps when it does not.
+#
+# This workflow intentionally has NO configured secrets and NO state
+# access: `terraform init -backend=false` skips the R2 backend
+# entirely, so it can validate the configuration (syntax, provider
+# schema, references) and formatting without trusting the change with
+# production credentials. The only token involved is the automatic
+# GITHUB_TOKEN, scoped read-only below; paths-filter uses it to list
+# a pull request's changed files. The real plan/apply happens in the
+# Deploy workflow on main, after merge.
 
 on:
   pull_request:
-    paths:
-      - "infra/**"
-      - ".github/workflows/terraform-plan.yml"
-  # Merge queue: run on merge-group commits too. merge_group supports
-  # no paths filter, so this runs on every group; the checks are
-  # credential-free and fast, and this workflow stays advisory (it is
-  # NOT a required status check, so it never blocks the queue).
+  # Merge queue: run on merge-group commits too, so the required
+  # check reports for the exact tree the queue is about to land.
+  # merge_group supports no paths filter; the in-job gate below
+  # handles the skip instead.
   merge_group:
 
 permissions:
   contents: read
+  # paths-filter lists a pull request's changed files through the
+  # GitHub REST API on pull_request events.
+  pull-requests: read
 
 jobs:
   terraform-checks:
@@ -30,18 +40,45 @@ jobs:
       run:
         working-directory: infra
     steps:
+      # Full history: on merge_group, paths-filter detects changes
+      # with git against the event's base and head commits, and both
+      # must be present in the clone. (On pull_request it uses the
+      # REST API and the fetch depth is irrelevant.)
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # One detection step serves both events; the action picks the
+      # mechanism per event: REST API on pull_request, git diff
+      # between the merge group's base and head commits on
+      # merge_group. Pinned to the same commit as deploy.yml's
+      # changes job (PR #49).
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            infra:
+              - 'infra/**'
+              - '.github/workflows/terraform-plan.yml'
+
+      - name: Skip Terraform checks (no infra changes)
+        if: steps.filter.outputs.infra != 'true'
+        run: echo "No changes under infra/** or to this workflow; skipping the Terraform steps."
 
       - uses: hashicorp/setup-terraform@v3
+        if: steps.filter.outputs.infra == 'true'
         with:
           terraform_version: "1.10.5"
           terraform_wrapper: false
 
       - name: Terraform format check
+        if: steps.filter.outputs.infra == 'true'
         run: terraform fmt -check -diff
 
       - name: Terraform init (no backend, no credentials)
+        if: steps.filter.outputs.infra == 'true'
         run: terraform init -backend=false -input=false
 
       - name: Terraform validate
+        if: steps.filter.outputs.infra == 'true'
         run: terraform validate
