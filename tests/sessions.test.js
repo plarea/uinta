@@ -16,6 +16,7 @@ import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import { createApp } from "../src/index.js";
 import { createUser, issueToken, sha256Hex } from "../src/core/auth.js";
 import { createSession, resolveSession, validateNextPath } from "../src/core/sessions.js";
+import { setSetting } from "../src/core/observability.js";
 import { run } from "../src/core/db.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
@@ -23,6 +24,9 @@ const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 async function harness() {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
+  // #47: fresh databases fail closed; this harness signs up new users
+  // through the magic-link flow, so it enables signups explicitly.
+  await setSetting(db, "signups_enabled", "true");
   const sent = [];
   const env = { EMAIL: { async send(message) { sent.push(message); } } };
   return { db, env, sent, app: createApp({ db, env }) };

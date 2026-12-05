@@ -17,7 +17,11 @@ import { all, batch, first, run } from "./db.js";
 import { addDays, denverDate, denverDayRangeUtc } from "./time.js";
 
 export const SETTING_DEFAULTS = {
-  signups_enabled: "true",
+  // Fail closed (issue #47 / M4): the product is invite-only, so a
+  // database with no explicit signups_enabled row must refuse new
+  // accounts, not open them. Staging opts back in explicitly via
+  // scripts/staging-settings.sql.
+  signups_enabled: "false",
   service_paused: "false",
   daily_call_cap: "2000",
 };
