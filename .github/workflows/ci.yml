@@ -13,20 +13,24 @@ on:
   # ruleset), so each group is exactly one PR merged onto main.
   merge_group:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
 
       # The project has no runtime dependencies; npm ci just verifies the
-      # lockfile is in sync.
-      - run: npm ci
+      # lockfile is in sync. --ignore-scripts (M6, #49): no dependency's
+      # install scripts ever execute in CI.
+      - run: npm ci --ignore-scripts
 
       # No typechecker is configured (plain ESM JavaScript, no build
       # step), so CI syntax-checks every source file instead.
