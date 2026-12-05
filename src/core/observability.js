@@ -312,10 +312,35 @@ export async function getAdminUsers(db, now = new Date()) {
 
 // ---------- scheduled maintenance ----------
 
+// Retention windows for the daily prune (issue #52). A row is deleted
+// only once it is dead AND past its window, so nothing the app can
+// still act on ever disappears:
+//   core_request_log  90 days (the original rule, below)
+//   core_sessions     30 days after expiry or revocation. Sessions live
+//                     30 days; the grace keeps a month of post-mortem
+//                     history for debugging sign-in problems.
+//   core_magic_links  7 days after creation. Links live 15 minutes and
+//                     the rate-limit window is 1 hour, so a week is
+//                     generous; the table holds emails and request IPs,
+//                     which should not be kept indefinitely.
+//   core_test_outbox  1 day after creation (staging smoke-test copies).
+//   core_invites      90 days after revocation, or 90 days after expiry
+//                     when never accepted. Accepted invites are kept:
+//                     they are the account's provenance.
+const DAY_MS = 24 * 60 * 60 * 1000;
+const RETENTION_DAYS = {
+  sessions: 30,
+  magic_links: 7,
+  test_outbox: 1,
+  invites: 90,
+};
+
 // The daily Cron job: roll the previous Denver day from
 // core_request_log into core_usage_daily (idempotent: a re-run
-// replaces that day's rows), then prune log rows older than 90 days.
-// Unauthenticated rows (user_id NULL) are not rolled up.
+// replaces that day's rows), prune log rows older than 90 days, and
+// prune the dead rows in the retention table above (also idempotent:
+// a second run finds nothing left to delete). Unauthenticated rows
+// (user_id NULL) are not rolled up.
 export async function runDailyMaintenance(db, now = new Date()) {
   const today = denverDate(now);
   const yesterday = addDays(today, -1);
@@ -339,7 +364,34 @@ export async function runDailyMaintenance(db, now = new Date()) {
       yesterday, g.user_id, g.surface, g.name, g.module, g.calls, g.errors,
     );
   }
-  const cutoff = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000).toISOString();
+  const cutoff = new Date(now.getTime() - 90 * DAY_MS).toISOString();
   await run(db, "DELETE FROM core_request_log WHERE ts < ?", cutoff);
-  return { rolled_up_date: yesterday, groups: groups.length, pruned_before: cutoff };
+
+  const daysAgo = (days) => new Date(now.getTime() - days * DAY_MS).toISOString();
+  const sessionCutoff = daysAgo(RETENTION_DAYS.sessions);
+  const inviteCutoff = daysAgo(RETENTION_DAYS.invites);
+  const pruned = await batch(db, [
+    db.prepare(
+      "DELETE FROM core_sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)",
+    ).bind(sessionCutoff, sessionCutoff),
+    db.prepare("DELETE FROM core_magic_links WHERE created_at < ?")
+      .bind(daysAgo(RETENTION_DAYS.magic_links)),
+    db.prepare("DELETE FROM core_test_outbox WHERE created_at < ?")
+      .bind(daysAgo(RETENTION_DAYS.test_outbox)),
+    db.prepare(
+      `DELETE FROM core_invites
+        WHERE (revoked_at IS NOT NULL AND revoked_at < ?)
+           OR (accepted_at IS NULL AND revoked_at IS NULL AND expires_at < ?)`,
+    ).bind(inviteCutoff, inviteCutoff),
+  ]);
+  const [sessions, magicLinks, testOutbox, invites] = pruned.map((r) => r.meta?.changes ?? 0);
+  return {
+    rolled_up_date: yesterday,
+    groups: groups.length,
+    pruned_before: cutoff,
+    pruned_sessions: sessions,
+    pruned_magic_links: magicLinks,
+    pruned_test_outbox: testOutbox,
+    pruned_invites: invites,
+  };
 }

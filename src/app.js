@@ -83,6 +83,7 @@ import {
 import {
   PAGE_HEADER, clearSessionCookieHeader, resolveSession, revokeSession,
 } from "./core/sessions.js";
+import { validateArgs } from "./core/validate.js";
 import { badRequest, errorResponse, jsonResponse, HttpError, notFound, unauthorized } from "./core/errors.js";
 import { Registry } from "./core/registry.js";
 import { effectiveFlags } from "./core/flags.js";
@@ -506,8 +507,48 @@ function moduleEntry(m, enabled) {
   };
 }
 
+// Request bodies are capped at 64 KB (M7, #50): no Toolbox payload
+// is legitimately larger, and an uncapped read lets any caller make
+// the Worker buffer (and then store) arbitrarily large rows. The
+// content-length header is checked first as a fast path; the read
+// itself is then enforced chunk by chunk, so a missing or lying
+// header cannot slip an oversized body past the cap and the body is
+// never fully buffered once it exceeds the cap.
+export const MAX_BODY_BYTES = 64 * 1024;
+
 async function readJson(request) {
-  const text = await request.text();
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    throw new HttpError(413, "payload_too_large", `request body must be at most ${MAX_BODY_BYTES} bytes`);
+  }
+  let text;
+  if (request.body && typeof request.body.getReader === "function") {
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new HttpError(413, "payload_too_large", `request body must be at most ${MAX_BODY_BYTES} bytes`);
+      }
+      chunks.push(value);
+    }
+    const buf = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      buf.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    text = new TextDecoder().decode(buf);
+  } else {
+    text = await request.text();
+    if (text.length > MAX_BODY_BYTES) {
+      throw new HttpError(413, "payload_too_large", `request body must be at most ${MAX_BODY_BYTES} bytes`);
+    }
+  }
   if (!text) return null;
   try {
     return JSON.parse(text);
@@ -633,6 +674,17 @@ async function handleMcp(ctx, request, obs) {
         return rpcError(-32602, `tool module '${mod.key}' is not enabled for this user`);
       }
       const tool = mod.mcpTools.find((t) => t.def.name === name);
+      // A10 (#82): the declared inputSchema is enforced server-side by
+      // the shared validation kernel before the handler runs; a schema
+      // violation is a JSON-RPC invalid-params error, not a tool error.
+      try {
+        validateArgs(tool.def.inputSchema, args);
+      } catch (err) {
+        if (err instanceof HttpError && err.code === "validation_error") {
+          return rpcError(-32602, err.message);
+        }
+        throw err;
+      }
       try {
         const { body } = await tool.handler(ctx, args);
         return reply({ content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body });
