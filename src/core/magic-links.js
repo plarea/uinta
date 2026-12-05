@@ -253,7 +253,7 @@ async function pendingLinkForToken(db, token) {
   return row;
 }
 
-function wantsJsonResponse(request) {
+export function wantsJsonResponse(request) {
   return (request.headers.get("accept") ?? "").includes("application/json");
 }
 
