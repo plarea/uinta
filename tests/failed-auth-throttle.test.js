@@ -1,16 +1,28 @@
 // Bounded failed-auth logging and per-client throttling (issue #89, L15).
 
-import { beforeEach, test } from "node:test";
+import { register } from "node:module";
+register("./cloudflare-workers-hook.mjs", import.meta.url);
+
+import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { setup } from "./helpers.js";
 import { all } from "../src/core/db.js";
 import {
   FAILED_AUTH_LIMIT, FAILED_AUTH_LOG_GLOBAL, FAILED_AUTH_LOG_PER_CLIENT, PUBLIC_LIMIT,
-  WindowCounter, clientKey, resetThrottleState,
+  WINDOW_MS, WindowCounter, clientKey, resetThrottleState, setThrottleClock,
 } from "../src/core/throttle.js";
 
-// The counters are isolate-wide module state; each case starts clean.
-beforeEach(() => resetThrottleState());
+// The counters are isolate-wide module state; each case starts clean, at
+// a pinned instant 30s into a minute, so a minute boundary can never
+// fall inside a loop below.
+const T0 = Date.UTC(2026, 11, 5, 12, 0, 30);
+let now = T0;
+beforeEach(() => {
+  resetThrottleState();
+  now = T0;
+  setThrottleClock(() => now);
+});
+afterEach(() => setThrottleClock(null));
 
 const bad = (app, ip, path = "/api/v1/modules") => app.handle(new Request(`http://test${path}`, {
   headers: { authorization: "Bearer tb_not_a_real_token", ...(ip ? { "cf-connecting-ip": ip } : {}) },
@@ -57,10 +69,19 @@ test("many distinct clients are bounded by the global log budget", async () => {
   assert.equal((await logRows(db)).length, FAILED_AUTH_LOG_GLOBAL);
 });
 
-test("no client IP (local dev, tests): never throttled, log still bounded", async () => {
+test("no client IP (local dev, tests): never throttled and every failure is logged", async () => {
   const { app, db } = await setup();
-  for (let i = 0; i < 300; i++) assert.equal((await bad(app, null)).status, 401);
-  assert.ok((await logRows(db)).length <= FAILED_AUTH_LOG_PER_CLIENT + 1);
+  for (let i = 0; i < 50; i++) assert.equal((await bad(app, null)).status, 401);
+  assert.equal((await logRows(db)).length, 50);
+});
+
+test("a new minute starts a new budget (window rollover on the request path)", async () => {
+  const { app, db } = await setup();
+  for (let i = 0; i < FAILED_AUTH_LIMIT + 3; i++) await bad(app, "203.0.113.50");
+  assert.equal((await bad(app, "203.0.113.50")).status, 429);
+  now += WINDOW_MS;
+  assert.equal((await bad(app, "203.0.113.50")).status, 401, "the client is answered normally again");
+  assert.ok((await logRows(db)).length > FAILED_AUTH_LOG_PER_CLIENT + 2, "and is logged again in the new window");
 });
 
 test("public /auth and /invite pages: a per-client request budget, then 429", async () => {
@@ -112,4 +133,51 @@ test("clientKey: IPv4 as is, IPv6 reduced to its /64, none -> null", () => {
   assert.equal(key("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), key("2001:0db8:0001:0002::1"), "same /64, same client");
   assert.notEqual(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"), "different /64");
   assert.equal(key("::1"), "0:0:0:0::/64");
+});
+
+// ---- the deployed entry: the OAuth provider authenticates /mcp itself ----
+
+const BASE = "https://toolbox.txe.app";
+
+async function deployed() {
+  globalThis.Cloudflare = { compatibilityFlags: { global_fetch_strictly_public: true } };
+  const worker = (await import("../src/worker.js")).default;
+  const { createLocalDb, applyMigrations } = await import("../src/local/d1-adapter.js");
+  const { createMemoryKv } = await import("../src/local/kv-stub.js");
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, new URL("../migrations", import.meta.url).pathname);
+  const env = { DB: db, OAUTH_KV: createMemoryKv(), APP_BASE_URL: BASE, EMAIL: { async send() {} } };
+  const ctx = { waitUntil() {}, passThroughOnException() {} };
+  return { db, call: (request) => worker.fetch(request, env, ctx) };
+}
+
+test("deployed entry: bad-bearer /mcp calls are answered 429 after the failed-auth limit", async () => {
+  const { call, db } = await deployed();
+  const mcp = (ip, auth = "Bearer garbage") => call(new Request(`${BASE}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: auth, "cf-connecting-ip": ip },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  }));
+  for (let i = 0; i < FAILED_AUTH_LIMIT; i++) assert.equal((await mcp("203.0.113.60")).status, 401);
+  const over = await mcp("203.0.113.60");
+  assert.equal(over.status, 429);
+  assert.equal(over.headers.get("retry-after"), "60");
+  assert.equal((await over.json()).error.code, "rate_limited");
+  assert.equal((await mcp("203.0.113.61")).status, 401, "another client is unaffected");
+  assert.equal((await logRows(db)).length, 0, "the provider's failures are counted, not logged (as before)");
+});
+
+test("deployed entry: /oauth/register and /oauth/token get the public per-client budget", async () => {
+  const { call } = await deployed();
+  const register = (ip) => call(new Request(`${BASE}/oauth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({
+      client_name: "Flood", redirect_uris: ["https://client.example.com/cb"],
+      grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none",
+    }),
+  }));
+  for (let i = 0; i < PUBLIC_LIMIT; i++) assert.equal((await register("203.0.113.70")).status, 201);
+  assert.equal((await register("203.0.113.70")).status, 429);
+  assert.equal((await register("203.0.113.71")).status, 201, "another client is unaffected");
 });

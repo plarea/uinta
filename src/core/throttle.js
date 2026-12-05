@@ -8,7 +8,9 @@
 //
 // Decision (docs/tenancy-and-auth.md, "Failed-auth logging and
 // throttling"):
-//   1. LOGGING is bounded in code, per isolate and per minute: at most
+//   1. LOGGING (the app-only entry's failed API auth; the deployed
+//      entry's /mcp failures are answered by the OAuth provider and
+//      were never logged) is bounded in code, per isolate and per minute: at most
 //      FAILED_AUTH_LOG_PER_CLIENT rows per client, then one "suppressed"
 //      summary row, then nothing; and at most FAILED_AUTH_LOG_GLOBAL
 //      rows in total across all clients (a flood from many addresses).
@@ -28,7 +30,9 @@
 // "Client" is the Cloudflare-supplied connecting IP (IPv6 reduced to its
 // /64 so one subscriber cannot rotate addresses), held in memory only:
 // the request log has no IP column and never stores one. A request with
-// no IP (local dev, tests) is never throttled and shares one log bucket.
+// no IP (local dev, tests) is never throttled or sampled.
+
+import { HttpError, errorResponse } from "./errors.js";
 
 export const WINDOW_MS = 60_000;
 export const FAILED_AUTH_LOG_PER_CLIENT = 5;
@@ -62,6 +66,13 @@ export class WindowCounter {
     this.counts.set(key, next);
     return next;
   }
+}
+
+// The clock is injectable so tests can pin a minute and cross a window
+// boundary deterministically (setThrottleClock(null) restores it).
+let clock = () => Date.now();
+export function setThrottleClock(fn) {
+  clock = fn ?? (() => Date.now());
 }
 
 const failedByClient = new WindowCounter();
@@ -104,7 +115,7 @@ function ipv6Prefix64(ip) {
 // compared with `limit`. Fails open on any binding error and on a full
 // counter table: throttling must never take the service down.
 async function overBudget(env, counter, prefix, client, limit) {
-  const count = counter.hit(`${prefix}:${client}`);
+  const count = counter.hit(`${prefix}:${client}`, clock());
   const binding = env?.AUTH_RATE_LIMIT;
   if (binding && typeof binding.limit === "function") {
     try {
@@ -123,20 +134,24 @@ async function overBudget(env, counter, prefix, client, limit) {
 //                        written when the throttle first trips)
 //   { throttled: false, log: null | "log" | "suppressed" | "throttled" }
 //                        what to write: nothing, the row, or a summary.
-export async function noteFailedAuth(env, request) {
+// `logging: false` counts the failure without spending log budget (the
+// deployed entry, where the provider's failures were never logged).
+export async function noteFailedAuth(env, request, { logging = true } = {}) {
   const client = clientKey(request);
   if (client === null) {
-    // No IP to count by: never throttle, and share one bounded log bucket.
-    return { throttled: false, log: admitLog("anonymous") };
+    // No IP: not behind Cloudflare (local dev, tests; in production the
+    // header is always set and cannot be removed by the caller). Nothing
+    // to count by, so nothing is throttled or sampled.
+    return { throttled: false, log: "log" };
   }
   const { over, count } = await overBudget(env, failedByClient, "fail", client, FAILED_AUTH_LIMIT);
   if (over) {
     // One summary row when the in-isolate count first passes the limit
     // (it can lag a bound rate limiter, which is only a missed summary).
     const first = count === FAILED_AUTH_LIMIT + 1;
-    return { throttled: true, log: first ? admitLog(client, "throttled") : null };
+    return { throttled: true, log: first && logging ? admitLog(client, "throttled") : null };
   }
-  return { throttled: false, log: admitLog(client) };
+  return { throttled: false, log: logging ? admitLog(client) : null };
 }
 
 // Whether a public /auth/* or /invite/* request is over its budget.
@@ -148,7 +163,7 @@ export async function publicOverBudget(env, request) {
 
 // Log admission: per-client budget first, then the global budget.
 function admitLog(client, summary = null) {
-  const used = logsByClient.hit(client);
+  const used = logsByClient.hit(client, clock());
   let kind;
   if (summary) kind = summary;
   else if (used === null) kind = null;
@@ -156,9 +171,37 @@ function admitLog(client, summary = null) {
   else if (used === FAILED_AUTH_LOG_PER_CLIENT + 1) kind = "suppressed";
   else kind = null;
   if (kind === null) return null;
-  const global = logsGlobal.hit("all");
+  const global = logsGlobal.hit("all", clock());
   if (global === null || global > FAILED_AUTH_LOG_GLOBAL) return null;
   return kind;
+}
+
+export function rateLimitedError() {
+  return new HttpError(429, "rate_limited", "too many requests from this client; try again in a minute");
+}
+
+export function rateLimitedResponse() {
+  const res = errorResponse(rateLimitedError());
+  res.headers.set("retry-after", "60");
+  return res;
+}
+
+// The deployed entry (src/worker.js): the OAuth provider authenticates
+// /mcp itself, so a bad bearer never reaches the app's authFailure.
+// Count the provider's own 401s on /mcp against the failed-auth budget
+// (a request that authenticates is never touched), and give the open
+// unauthenticated provider endpoints (/oauth/register writes to KV,
+// /oauth/token) the public per-client budget before the provider runs.
+const PROVIDER_BUDGETED = new Set(["/oauth/register", "/oauth/token"]);
+export async function guardProvider(env, request, run) {
+  const path = new URL(request.url).pathname;
+  if (PROVIDER_BUDGETED.has(path) && await publicOverBudget(env, request)) return rateLimitedResponse();
+  const response = await run();
+  if (path === "/mcp" && response.status === 401) {
+    const verdict = await noteFailedAuth(env, request, { logging: false });
+    if (verdict.throttled) return rateLimitedResponse();
+  }
+  return response;
 }
 
 export const SUMMARY_MESSAGES = {

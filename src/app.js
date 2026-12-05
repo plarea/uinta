@@ -72,7 +72,7 @@ import { handleInviteAccept, handleInvitePage } from "./core/invites.js";
 import { handleDocsPage, handleLlmsTxt } from "./core/docs-page.js";
 import { handleTestOutbox } from "./core/test-outbox.js";
 import { parseConfig } from "./core/config.js";
-import { SUMMARY_MESSAGES, noteFailedAuth, publicOverBudget } from "./core/throttle.js";
+import { SUMMARY_MESSAGES, noteFailedAuth, publicOverBudget, rateLimitedError } from "./core/throttle.js";
 import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
@@ -411,8 +411,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
   }
 
   async function tooManyRequests(requestId) {
-    const res = await withRequestId(errorResponse(
-      new HttpError(429, "rate_limited", "too many requests from this client; try again in a minute")), requestId);
+    const res = await withRequestId(errorResponse(rateLimitedError()), requestId);
     res.headers.set("retry-after", "60");
     return res;
   }

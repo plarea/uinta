@@ -156,8 +156,8 @@ per-client limit that the per-user daily call cap (which skips failed
 auth, and exempts admins) does not give. `src/core/throttle.js` does
 both; the numbers are constants at the top of that file.
 
-- **Log bound.** Each failed API authentication (REST or `/mcp`) used
-  to write one row. Now, per isolate per minute, a client gets at most
+- **Log bound.** Each failed API authentication on the app (REST, and
+  `/mcp` in the app-only dev entry) used to write one row. Now, per isolate per minute, a client gets at most
   5 rows, then one `auth_suppressed` summary row, then none; and all
   clients together get at most 120 rows. 1,000 failures from one client
   write 7 rows (`tests/failed-auth-throttle.test.js`).
@@ -169,8 +169,14 @@ both; the numbers are constants at the top of that file.
   The public `/auth/*` and `/invite/*` pages (the sign-in, verify and
   invite endpoints) share a budget of 60 requests per client per
   minute, then `429`. Magic-link sending keeps its own per-email and
-  per-IP limits (see above); invite accept has no separate limiter
-  any more.
+  per-IP limits (see above).
+- **Deployed entry.** The OAuth provider authenticates `/mcp` itself,
+  so a bad bearer never reaches the app's auth path. `src/worker.js`
+  therefore counts the provider's own `401`s on `/mcp` against the same
+  failed-auth budget (a request that authenticates is untouched; these
+  failures were never logged and still are not), and puts the open
+  provider endpoints `/oauth/register` (writes to KV) and
+  `/oauth/token` under the public per-client budget.
 - **"Client"** is `cf-connecting-ip` (IPv6 reduced to its /64), kept in
   memory only: the log has no IP column and never stores one. A request
   without it (local dev, tests) is never throttled.
