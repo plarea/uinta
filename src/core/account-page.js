@@ -71,8 +71,8 @@ this one, <strong>and disconnects every connected assistant</strong>
 
 <section id="panel-connections" role="tabpanel" hidden>
 <p>These are the assistants and apps you connected to Toolbox by
-signing in and approving them. Disconnecting one revokes its access
-right away; to use it again you approve it again. API tokens you
+signing in and approving them. Disconnecting one revokes its access;
+to use it again you approve it again. API tokens you
 pasted into an assistant are listed on
 <a href="/tools">Modules &amp; tokens</a> instead.</p>
 <div id="connections"></div>
