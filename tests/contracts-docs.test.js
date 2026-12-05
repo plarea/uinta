@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setup } from "./helpers.js";
 import { runContractScenario } from "./contract-examples.js";
+import { registry } from "../src/index.js";
 import { denverDate } from "../src/core/time.js";
 import { tasksModule } from "../src/tools/tasks/index.js";
 import { maintenanceModule } from "../src/tools/maintenance/index.js";
@@ -144,6 +145,21 @@ test("each documented REST method and path matches the one the scenario really c
   const h = headings.get("record_maintenance");
   assert.doesNotMatch("/api/v1/maintenance/services", h.path);
   assert.notEqual("PUT", headings.get("rename_list").method);
+});
+
+test("mileage rule as documented: below the highest reading is a 400; recorded_on is not considered", async () => {
+  const { app, db, users, tokens } = await setup();
+  await registry.setEnabled(db, users.a.id, "maintenance", true);
+  const post = (path, body) => app.handle(new Request(`http://test${path}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${tokens.a}`, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  }));
+  const asset = (await (await post("/api/v1/maintenance/assets", { name: "Truck", type: "vehicle" })).json()).asset;
+  const reading = (n, recorded_on) => post("/api/v1/maintenance/mileage", { asset_id: asset.id, reading: n, recorded_on });
+  assert.equal((await reading(62000, "2098-12-10")).status, 201);
+  assert.equal((await reading(70000, "2000-01-01")).status, 201, "higher but earlier-dated: accepted");
+  assert.equal((await reading(65000, "2099-01-01")).status, 400, "below the highest (70000), though above the latest-dated");
 });
 
 test("every tasks and maintenance tool, and REST-only route, has a section in docs/contracts.md", () => {

@@ -50,8 +50,9 @@ contracts; the only changes are the Toolbox tenancy rules — see
   that request in the service's request log): quote it when reporting a
   failure. The OAuth layer in front of `/mcp` answers its own failures
   without one: the provider's `401` challenge for a missing or invalid
-  bearer, and the `403 insufficient_scope` for a grant approved without
-  the `toolbox` scope. Over MCP, handler errors surface as a tool
+  bearer, the `403 insufficient_scope` for a grant approved without the
+  `toolbox` scope, and a plain `401 unauthorized` (no challenge) when an
+  accepted grant no longer resolves to a user. Over MCP, handler errors surface as a tool
   result with `isError: true` and the same object as its content.
 - Size limits (#50): request bodies are capped at 64 KB (65,536
   bytes). A larger body is rejected with 413 `payload_too_large`
@@ -1099,8 +1100,10 @@ item also carries `asset_name`. Response `200`:
 
 Request: `asset_id`, `reading` (integer >= 0) required; `recorded_on`
 (`YYYY-MM-DD`, default today in Denver); `idempotency_key` (optional).
-Odometers do not run backwards: a `reading` lower than the asset's
-latest is rejected with `400 validation_error`. Response `201`:
+A `reading` lower than the asset's highest recorded reading is rejected
+with `400 validation_error`; `recorded_on` is not considered, so readings
+are not guaranteed to increase with `recorded_on` (a higher reading with
+an earlier date is accepted). Response `201`:
 `{ "reading": MileageReading, "idempotent_replay": false }`.
 `404 asset_not_found`.
 
@@ -1196,7 +1199,8 @@ newest recorded). Response `200`:
 10. Completing a schedule (`record_maintenance` with `task_id`) records
     the work and advances `last_completed_date` and `next_due` in one
     atomic write, together with the idempotency record.
-11. Mileage never goes backwards for an asset: a lower `reading` than
-    the latest is a `400`.
+11. A mileage `reading` lower than the asset's highest recorded reading
+    is a `400`. `recorded_on` is not considered, so readings do not
+    necessarily increase with `recorded_on`.
 12. Day boundaries (`get_due`, `get_due_maintenance`, defaults for
     `recorded_on`) use America/Denver.
