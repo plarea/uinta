@@ -40,6 +40,17 @@ export function handleLlmsTxt() {
 
 // ---------- minimal Markdown renderer (guide subset) ----------
 
+// Link targets the renderer will emit as <a href> (issue #90): https:
+// URLs, root-relative paths ("/x", but not "//host" or "/\host", which
+// browsers treat as another host) and same-page "#fragment" links.
+// Anything else (javascript:, data:, http:, mailto:, relative paths)
+// renders as its plain label text.
+export function isSafeDocHref(href) {
+  if (/^https:/i.test(href)) return true;
+  if (href.startsWith("#")) return true;
+  return href.startsWith("/") && !/^\/[/\\]/.test(href);
+}
+
 function renderInline(text) {
   const codes = [];
   let out = text.replace(/`([^`]+)`/g, (_, code) => {
@@ -50,7 +61,7 @@ function renderInline(text) {
   out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
   out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,
-    (_, label, href) => `<a href="${href}">${label}</a>`);
+    (_, label, href) => (isSafeDocHref(href) ? `<a href="${href}">${label}</a>` : label));
   out = out.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)]);
   return out;
 }
