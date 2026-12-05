@@ -114,6 +114,10 @@ regenerated `src/core/agents-guide-content.js` (a test fails on drift).
 - No applied migration edited; no secrets or personal data added.
 - The PR description says what changed, how it was tested and any
   follow-ups. Do not merge your own PR.
+- Non-draft PRs get an advisory Claude review (`docs/infrastructure.md`,
+  "Claude review"). Its turn budget follows the diff size; for a large
+  or cross-cutting change, add a `review-size:l` or `review-size:xl`
+  label (`xs`/`s`/`m` for small ones) so the review is not cut short.
 
 ## Owner review required
 

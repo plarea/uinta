@@ -198,6 +198,57 @@ credential-free checks on PRs touching `infra/**`
 with no secrets and no state access. `.github/CODEOWNERS` requires the
 owner's review for `migrations/` and `infra/`.
 
+### Claude review (advisory)
+
+`.github/workflows/claude-review.yml` runs Claude as a PR reviewer on
+`opened`, `synchronize`, `reopened` and `ready_for_review`. It is
+**advisory and must not be added to the required checks**: an LLM
+verdict is nondeterministic, so the gates that block a merge stay the
+deterministic ones in `ci.yml` (`npm run check`, coverage floors, the
+bundle dry run, the migration guard). Claude reads their results with
+`gh pr checks` and spends its effort on what they cannot see: logic
+bugs, `AGENTS.md` invariants, missing or non-deterministic tests, and
+standards drift. Findings are inline comments plus one summary comment.
+
+- **Secret**: the repository (or plarea org) secret `CLAUDE_TOKEN`, an
+  OAuth token created with `claude setup-token`.
+  Only the action step receives it. Without the secret the job fails;
+  it never blocks a merge.
+- **Skipped**: draft PRs (the multi-agent claim PRs), Dependabot PRs
+  (Dependabot runs get no repository secrets) and fork PRs (the action
+  skips them by default).
+- **Read-only**: the tool allowlist permits file reads, the `gh pr`
+  subcommands view, diff, checks and comment, and `git` diff, log and
+  show. It cannot run `npm` or `node`, so PR code never executes beside
+  the token. The job holds `pull-requests: write` for comments and
+  `checks: read`.
+- **Auth path**: `github_token` is passed instead of the Claude GitHub
+  App, so the job needs no `id-token` permission and does not depend on
+  the App being installed.
+- **Cost control**: one run per PR at a time (a new push cancels the
+  in-flight review), a 45-minute timeout and a turn cap set by PR size
+  (below).
+- **Review size**: the turn budget is chosen per run. Apply one label to
+  override it; with none, the budget comes from the diff (the larger of
+  the changed-files tier and the changed-lines tier).
+
+  | Label            | Turns | Typical PR                    |
+  | ---------------- | ----- | ----------------------------- |
+  | `review-size:xs` | 20    | up to 2 files and 100 lines   |
+  | `review-size:s`  | 30    | up to 5 files and 300 lines   |
+  | `review-size:m`  | 40    | up to 10 files and 800 lines  |
+  | `review-size:l`  | 60    | up to 20 files and 2000 lines |
+  | `review-size:xl` | 80    | anything larger               |
+
+  If several labels are present the largest wins. Adding a
+  `review-size:*` label re-runs the review with the new budget; any other
+  label is ignored (it does not cancel an in-flight review). Create the
+  five labels once in the repository so they appear in the picker. When
+  the budget runs short the prompt tells Claude to post its summary
+  first and list the files it did not read.
+- Untrusted PR text is never interpolated into the prompt; only the
+  repository name and PR number are. Keep it that way when editing.
+
 ## Staging
 
 Staging is a fully isolated second deployment of the same code:
