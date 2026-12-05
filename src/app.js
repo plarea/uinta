@@ -424,11 +424,12 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // Bounded logging and a per-client budget on failed API auth (#89):
     // a client that keeps failing is answered 429, never 200-ing work,
     // and the log gets a bounded number of rows however many it sends.
-    // Only a failed tb_ (or absent) CREDENTIAL (401) counts toward the
-    // throttle. A valid token with the wrong scope (403 + challenge), a
-    // server fault, and a non-tb_ (OAuth access) token keep their own
-    // response and are only subject to the log bound: an expired OAuth
-    // token needs its 401 to refresh, and connectors share egress IPs.
+    // Only a failed CREDENTIAL (401) counts toward the throttle. A valid
+    // token with the wrong scope (403 + challenge), a server fault, and a
+    // provider-shaped (userId:grantId:secret) OAuth access token keep
+    // their own response and are only subject to the log bound: an
+    // expired OAuth token needs its 401 to refresh, and connectors share
+    // egress IPs. Any other bearer string counts like a bad tb_ token.
     const credential = err instanceof HttpError && err.status === 401
       && isThrottleableCredential(request.headers.get("authorization"));
     const verdict = apiSurface ? await noteFailedAuth(env, request, { credential }) : { throttled: false, log: null };

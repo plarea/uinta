@@ -81,6 +81,17 @@ test("an OAuth-shaped bearer's 401 is not counted, so its client can still refre
   assert.equal((await bad(app, "203.0.113.26")).status, 401, "and a tb_ failure from that client is still a plain 401");
 });
 
+test("an arbitrary non-tb_ bearer cannot opt out of the throttle", async () => {
+  const { app } = await setup();
+  const garbage = () => app.handle(new Request("http://test/api/v1/modules", {
+    headers: { authorization: "Bearer x", "cf-connecting-ip": "203.0.113.28" },
+  }));
+  for (let i = 0; i < FAILED_AUTH_LIMIT; i++) assert.equal((await garbage()).status, 401, `attempt ${i + 1}`);
+  const over = await garbage();
+  assert.equal(over.status, 429);
+  assert.equal((await over.json()).error.code, "rate_limited");
+});
+
 test("logout is not budgeted: a signed-in user can always sign out from a busy address", async () => {
   const { app, sessions } = await setup({ withSessions: true });
   const ip = "203.0.113.27";

@@ -170,13 +170,17 @@ export function isBudgetedPublicPath(pathname) {
 }
 
 // Whether a failed credential counts toward the throttle: no credential
-// at all, or a tb_ token. An OAuth access token (any other bearer) that
-// is expired or revoked is NOT counted: its 401 is what makes a client
-// refresh, and hosted connectors share egress IPs.
+// at all, a tb_ token, or any bearer that is not shaped like a token the
+// OAuth provider issued (userId:grantId:secret). Only a provider-shaped
+// token that is expired or revoked is NOT counted: its 401 is what makes
+// a client refresh, and hosted connectors share egress IPs. Any other
+// string ("Bearer x") is not a refreshable credential, so it cannot be
+// used to opt out of the throttle.
+const PROVIDER_TOKEN_SHAPE = /^[^:\s]+:[^:\s]+:[^:\s]+$/;
 export function isThrottleableCredential(authorization) {
   if (!authorization) return true;
   const m = /^Bearer\s+(\S+)/i.exec(authorization);
-  return m === null || m[1].startsWith("tb_");
+  return m === null || m[1].startsWith("tb_") || !PROVIDER_TOKEN_SHAPE.test(m[1]);
 }
 
 // Whether a public /auth/* or /invite/* request is over its budget.

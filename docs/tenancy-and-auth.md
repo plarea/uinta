@@ -166,10 +166,12 @@ both; the numbers are constants at the top of that file.
   `Retry-After: 60` instead of `401` (one `auth_throttled` summary row
   is written when it trips). A request that **authenticates** is never
   throttled, so a noisy client cannot lock its own valid token out. Only a
-  `401` on a `tb_` or missing credential counts. A valid token with the
+  failed credential (`401`) counts: a `tb_` token, a missing one, or any
+  bearer that is not shaped like a provider-issued token. A valid token with the
   wrong scope or plane (`403`, with its re-authorize challenge), a server
-  fault, and an expired or revoked OAuth access token (it needs its
-  `401` to refresh, and hosted connectors share egress IPs) keep their
+  fault, and an expired or revoked provider-shaped OAuth access token
+  (`userId:grantId:secret`; it needs its `401` to refresh, and hosted
+  connectors share egress IPs) keep their
   own response and are only subject to the log bound.
   `/auth/magic-link`, `/auth/verify` and `/invite/*` (not logout: it
   guesses nothing, and a stale cookie must always be clearable) share a budget of 60 requests per client per
@@ -192,8 +194,8 @@ both; the numbers are constants at the top of that file.
   a bound on log and D1 *writes* (the log bound); it is not a load
   limiter. The throttle decision follows the credential check, so a
   throttled request still costs one D1 token lookup (and, for a non-`tb_`
-  bearer, one KV read), and a non-`tb_` bearer is never answered `429`
-  (see above). Capping read load on `/api/v1/*` and `/mcp` is the job of
+  bearer, one KV read), and only a provider-shaped OAuth bearer is never
+  answered `429` (see above). Capping read load on `/api/v1/*` and `/mcp` is the job of
   an edge rule (Cloudflare WAF rate limiting, not in this repo).
 - **"Client"** is `cf-connecting-ip` (IPv6 reduced to its /64), kept in
   memory only: the log has no IP column and never stores one. A request
