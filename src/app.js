@@ -700,16 +700,19 @@ async function finalizeError(response, obs) {
 
 async function handleMcp(ctx, request, obs) {
   if (request.method !== "POST") throw new HttpError(400, "validation_error", "MCP endpoint requires POST");
+  const msg = await readJson(request);
   // Streamable HTTP (2025-06-18+): after initialize the client sends
   // the negotiated version in MCP-Protocol-Version, and a value the
   // server does not support must be refused with a 400. Absent is
-  // allowed (older clients, and initialize itself).
+  // allowed (older clients). `initialize` is exempt: it is where an
+  // unsupported version gets negotiated down, so a header there must
+  // not stop the request.
   const headerVersion = request.headers.get("mcp-protocol-version");
-  if (headerVersion !== null && !SUPPORTED_PROTOCOL_VERSIONS.includes(headerVersion)) {
+  const isInitialize = !Array.isArray(msg) && msg?.method === "initialize";
+  if (!isInitialize && headerVersion !== null && !SUPPORTED_PROTOCOL_VERSIONS.includes(headerVersion)) {
     throw new HttpError(400, "validation_error",
       `unsupported MCP-Protocol-Version; supported: ${SUPPORTED_PROTOCOL_VERSIONS.join(", ")}`);
   }
-  const msg = await readJson(request);
   // JSON-RPC batches are deliberately not implemented (issue #70): one
   // HTTP request is one call for the daily cap, the request log and
   // retry safety, and no known client sends them (protocol 2025-06-18

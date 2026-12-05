@@ -74,6 +74,15 @@ test("MCP-Protocol-Version header: absent or supported is served; an unsupported
   for (const v of SUPPORTED_PROTOCOL_VERSIONS) {
     assert.equal((await call({ "mcp-protocol-version": v })).status, 200, v);
   }
+  // initialize is where versions are negotiated down, so a header there
+  // must not stop it.
+  const init = await app.handle(new Request("http://test/mcp", {
+    method: "POST",
+    headers: { authorization: `Bearer ${tokens.a}`, "content-type": "application/json", "mcp-protocol-version": "2099-01-01" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2099-01-01" } }),
+  }));
+  assert.equal(init.status, 200);
+  assert.equal((await init.json()).result.protocolVersion, LATEST_PROTOCOL_VERSION);
   for (const bad of ["1999-01-01", "", "latest"]) {
     const res = await call({ "mcp-protocol-version": bad });
     assert.equal(res.status, 400, JSON.stringify(bad));
