@@ -6,7 +6,7 @@
 //     existing rows). OAuth grants carry it, and a grant whose id now
 //     belongs to a different account is rejected on /mcp (loadUser),
 //     on REST (userFromOAuthToken) and at refresh.
-//   - Legacy grants (no uid in props) follow acceptLegacyGrant.
+//   - Legacy grants (no uid in props) are always rejected.
 //
 // The OAuth provider imports `cloudflare:workers`; stub it first (see
 // cloudflare-workers-hook.mjs), then import the provider dynamically.
@@ -21,7 +21,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { makeClient, setup } from "./helpers.js";
 import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import {
-  acceptLegacyGrant, createUser, findOrCreateUserByEmail, issueToken, userForGrantProps,
+  createUser, findOrCreateUserByEmail, issueToken, userForGrantProps,
 } from "../src/core/auth.js";
 import { deleteUserAccount } from "../src/core/account.js";
 import { createSession } from "../src/core/sessions.js";
@@ -61,12 +61,9 @@ test("duplicate email insert fails at the DB level, case-insensitively; NULL ema
 
 test("createUser assigns a distinct uid; uid is unique at the DB level", async () => {
   const { db, users } = await setup();
-  const rows = await all(db, "SELECT id, uid, uid_backfilled FROM core_users ORDER BY id");
+  const rows = await all(db, "SELECT id, uid FROM core_users ORDER BY id");
   assert.equal(rows.length, 3);
-  for (const r of rows) {
-    assert.match(r.uid, /^[0-9a-f]{32}$/);
-    assert.equal(r.uid_backfilled, 0, "accounts created after 0015 are not marked as backfilled");
-  }
+  for (const r of rows) assert.match(r.uid, /^[0-9a-f]{32}$/);
   assert.equal(new Set(rows.map((r) => r.uid)).size, 3);
   assert.equal(users.a.uid, rows[0].uid, "createUser returns the stored uid");
   await assert.rejects(
@@ -87,22 +84,16 @@ async function dbBefore0015() {
   return { db, later };
 }
 
-test("migration 0015 backfills a distinct uid for every existing user and marks them", async () => {
+test("migration 0015 backfills a distinct uid for every existing user", async () => {
   const { db, later } = await dbBefore0015();
   for (const [name, email] of [["One", "one@example.com"], ["Two", "two@example.com"], ["Three", null]]) {
     await run(db, "INSERT INTO core_users (name, email, created_at) VALUES (?, ?, ?)", name, email, new Date().toISOString());
   }
   for (const f of later) db.exec(await readFile(`${MIGRATIONS}/${f}`, "utf8"));
-  const rows = await all(db, "SELECT uid, uid_backfilled FROM core_users");
+  const rows = await all(db, "SELECT uid FROM core_users");
   assert.equal(rows.length, 3);
-  for (const r of rows) {
-    assert.match(r.uid, /^[0-9a-f]{32}$/);
-    assert.equal(r.uid_backfilled, 1);
-  }
+  for (const r of rows) assert.match(r.uid, /^[0-9a-f]{32}$/);
   assert.equal(new Set(rows.map((r) => r.uid)).size, 3);
-  const fresh = await createUser(db, { name: "Fresh", email: "fresh@example.com" });
-  const freshRow = await first(db, "SELECT uid_backfilled FROM core_users WHERE id = ?", fresh.id);
-  assert.equal(freshRow.uid_backfilled, 0);
 });
 
 test("migration 0015 refuses to apply over duplicate emails (the owner pre-check matters)", async () => {
@@ -244,7 +235,7 @@ test("concurrent magic-link verify and invite accept for one email yield exactly
 
 // ---------- grant resolution ----------
 
-test("userForGrantProps: uid must match; legacy (uid-less) props follow acceptLegacyGrant", async () => {
+test("userForGrantProps: uid must match; legacy (uid-less) props are rejected", async () => {
   const { db, users } = await setup();
   const a = users.a;
   assert.equal((await userForGrantProps(db, { userId: String(a.id), uid: a.uid }))?.id, a.id);
@@ -252,15 +243,12 @@ test("userForGrantProps: uid must match; legacy (uid-less) props follow acceptLe
   assert.equal(await userForGrantProps(db, { userId: String(a.id), uid: "0".repeat(32) }), null);
   assert.equal(await userForGrantProps(db, { userId: "999", uid: a.uid }), null);
 
-  // Legacy props, account created after 0015: rejected.
+  // Legacy props (no uid, or an empty one): always rejected.
   assert.equal(await userForGrantProps(db, { userId: String(a.id) }), null);
-  // Legacy props, account that predates 0015: decided by the policy.
-  await run(db, "UPDATE core_users SET uid_backfilled = 1 WHERE id = ?", a.id);
-  const row = await first(db, "SELECT * FROM core_users WHERE id = ?", a.id);
-  const legacy = await userForGrantProps(db, { userId: String(a.id) });
-  assert.equal(legacy?.id ?? null, acceptLegacyGrant(row) ? a.id : null);
+  assert.equal(await userForGrantProps(db, { userId: String(a.id), uid: "" }), null);
   // The resolved user has the authenticate() shape, nothing more.
-  if (legacy) assert.deepEqual(Object.keys(legacy).sort(), ["email", "id", "is_admin", "name"]);
+  const ok = await userForGrantProps(db, { userId: String(a.id), uid: a.uid });
+  assert.deepEqual(Object.keys(ok).sort(), ["email", "id", "is_admin", "name"]);
 });
 
 // ---------- OAuth: id reuse after deletion ----------
@@ -432,40 +420,9 @@ async function legacyGrantCode(h, client, user) {
   return { code: new URL(redirectTo).searchParams.get("code"), verifier };
 }
 
-test("legacy grant for an account that predates 0015 is accepted and upgraded to carry the uid", async (t) => {
+test("legacy grant (no uid) is rejected at the token endpoint and revoked, even for a pre-0015 account", async () => {
   const h = await harness();
   const user = await createUser(h.db, { name: "Early", email: "early@example.com" });
-  await run(h.db, "UPDATE core_users SET uid_backfilled = 1 WHERE id = ?", user.id);
-  const row = await first(h.db, "SELECT * FROM core_users WHERE id = ?", user.id);
-  if (!acceptLegacyGrant(row)) {
-    t.skip("legacy grants are rejected by the current policy");
-    return;
-  }
-  const client = await registerClient(h);
-  const { code, verifier } = await legacyGrantCode(h, client, user);
-  const tokens = await tokenRequest(h, {
-    grant_type: "authorization_code", code, redirect_uri: REDIRECT_URI,
-    client_id: client.client_id, code_verifier: verifier,
-  });
-  assert.equal(tokens.status, 200);
-  assert.equal(await mcpStatus(h, tokens.json.access_token), 200);
-  const summary = await getOAuthApi(oauthProviderOptions(h.env), h.env).unwrapToken(tokens.json.access_token);
-  assert.equal(summary.grant.props.uid, user.uid, "the token endpoint bound the legacy grant to the uid");
-
-  // Once bound, the grant behaves like any other: reuse of the id is rejected.
-  await deleteUserAccount(h.db, {}, user, registry);
-  const next = await createUser(h.db, { name: "Later", email: "later@example.com" });
-  assert.equal(next.id, user.id, "precondition: SQLite reused the deleted id");
-  const refreshed = await tokenRequest(h, {
-    grant_type: "refresh_token", refresh_token: tokens.json.refresh_token, client_id: client.client_id,
-  });
-  assert.equal(refreshed.status, 400);
-  assert.equal(await mcpStatus(h, tokens.json.access_token), 401);
-});
-
-test("legacy grant for an account created after 0015 is rejected (covers ids reused after the migration)", async () => {
-  const h = await harness();
-  const user = await createUser(h.db, { name: "Late", email: "late@example.com" });
   const client = await registerClient(h);
   const { code, verifier } = await legacyGrantCode(h, client, user);
   const tokens = await tokenRequest(h, {
@@ -474,6 +431,8 @@ test("legacy grant for an account created after 0015 is rejected (covers ids reu
   });
   assert.equal(tokens.status, 400);
   assert.equal(tokens.json.error, "invalid_grant");
+  const left = await h.env.OAUTH_KV.list({ prefix: `grant:${user.id}:` });
+  assert.equal(left.keys.length, 0, "the library revoked the uid-less grant");
 });
 
 test("tb_ tokens through the provider carry the uid and keep working on /mcp", async () => {

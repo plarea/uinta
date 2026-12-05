@@ -95,25 +95,14 @@ export async function ensureUserUid(db, userId) {
 // the token-refresh callback (src/oauth.js) and REST's
 // userFromOAuthToken (src/app.js).
 
-// Legacy grants were issued before grants carried a uid (migration
-// 0015). THE POLICY DECISION LIVES HERE (see the PR for #41).
-// Current choice: accept a uid-less grant only when the account
-// predates migration 0015 (uid_backfilled = 1). Every account created
-// after it, including one that is handed a previously used id, can
-// only hold uid-bound grants, so a stale legacy grant never resolves
-// to it. Accepted legacy grants are upgraded to carry the uid at their
-// next refresh (tokenExchangeCallback in src/oauth.js).
-//   Reject every legacy grant:  return false;
-//   Accept every legacy grant:  return true;
-export function acceptLegacyGrant(user) {
-  return user.uid_backfilled === 1;
-}
-
-// Does a grant (its props) belong to this user row?
+// Does a grant (its props) belong to this user row? The uid must be
+// present and match. Grants issued before migration 0015 carry no uid
+// and are rejected (owner decision on #124): with no uid there is no
+// way to tell the original account from a later holder of the same id,
+// so those connections re-authorize once.
 export function grantMatchesUser(props, user) {
   if (!user || !user.uid) return false;
-  if (typeof props?.uid === "string" && props.uid.length > 0) return props.uid === user.uid;
-  return acceptLegacyGrant(user);
+  return typeof props?.uid === "string" && props.uid.length > 0 && props.uid === user.uid;
 }
 
 // Grant props -> the full user row (including uid), or null when the
@@ -124,7 +113,7 @@ export async function userRowForGrantProps(db, props) {
   if (!Number.isInteger(id)) return null;
   const row = await first(
     db,
-    "SELECT id, uid, uid_backfilled, name, email, is_admin FROM core_users WHERE id = ?",
+    "SELECT id, uid, name, email, is_admin FROM core_users WHERE id = ?",
     id,
   );
   return grantMatchesUser(props, row) ? row : null;

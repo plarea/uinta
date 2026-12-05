@@ -66,8 +66,8 @@ async function loadUser(db, props) {
 // grant that no longer resolves to its user (account deleted, or the
 // id now belongs to someone else) answers invalid_grant, which makes
 // the library revoke the grant and its tokens: this also cleans up any
-// grant that survived account deletion. An accepted legacy grant (no
-// uid in its props) is upgraded to carry the uid from now on.
+// grant that survived account deletion, and any grant issued before
+// grants carried a uid (migration 0015).
 async function tokenExchangeCallback({ userId, props, env }) {
   const db = env?.DB;
   if (!db) return undefined;
@@ -75,7 +75,6 @@ async function tokenExchangeCallback({ userId, props, env }) {
   if (!row) {
     throw new OAuthError("invalid_grant", { description: "this authorization is no longer valid" });
   }
-  if (props?.uid !== row.uid) return { newProps: { ...props, uid: row.uid } };
   return undefined;
 }
 

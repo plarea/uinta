@@ -345,10 +345,10 @@ namespace (hashed tokens, encrypted props, managed by the library).
   handler, REST's OAuth path and the token-refresh callback). On a
   mismatch, `/mcp` and REST answer `401` and a refresh answers
   `invalid_grant`, which revokes the grant. Grants issued before
-  0015 carry no `uid`; `acceptLegacyGrant` decides whether they still
-  resolve (currently: only for accounts that existed before 0015,
-  `uid_backfilled = 1`), and an accepted one gains the `uid` at its
-  next refresh. The API handler then runs the app's post-auth
+  0015 carry no `uid` and are rejected the same way (owner decision on
+  #124): without a `uid` the original account cannot be told apart
+  from a later holder of the same id, so those connections
+  re-authorize once. The API handler then runs the app's post-auth
   surface; module enablement remains the permission layer.
 - **Scopes**: `toolbox` (required — it is the scope that opens the
   data plane; without it every data route and `/mcp` answer `403

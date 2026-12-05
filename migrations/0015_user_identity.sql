@@ -16,13 +16,11 @@
 --    Every existing row is backfilled here, so ids freed before this
 --    migration are covered as well.
 --
--- 2. core_users.uid_backfilled: 1 for accounts that existed before this
---    migration (their uid was assigned here), 0 for every account
---    created afterwards. OAuth grants issued before this change carry
---    no uid; the legacy-grant policy in src/core/auth.js uses this flag
---    to decide whether such a grant may still resolve.
+--    OAuth grants issued before this migration carry no uid and are
+--    rejected (owner decision on #124): those connections re-authorize
+--    once.
 --
--- 3. Unique email (case-insensitive). Find-or-create by email (magic
+-- 2. Unique email (case-insensitive). Find-or-create by email (magic
 --    link verify, invite accept) relies on it to be race-safe.
 --    This index FAILS to build if duplicates exist; check first with
 --      SELECT lower(email), COUNT(*) FROM core_users
@@ -30,10 +28,9 @@
 --    NULL emails (seed/dev users) are exempt.
 
 ALTER TABLE core_users ADD COLUMN uid TEXT;
-ALTER TABLE core_users ADD COLUMN uid_backfilled INTEGER NOT NULL DEFAULT 0;
 
 UPDATE core_users
-SET uid = lower(hex(randomblob(16))), uid_backfilled = 1
+SET uid = lower(hex(randomblob(16)))
 WHERE uid IS NULL;
 
 CREATE UNIQUE INDEX idx_core_users_uid ON core_users(uid);
