@@ -390,6 +390,36 @@ terraform plan
 terraform apply
 ```
 
+## Optional: Workers Rate Limiting binding
+
+`src/core/throttle.js` (issue #89) uses a Workers Rate Limiting binding
+named `AUTH_RATE_LIMIT` for the cross-isolate per-client limits on
+failed API auth and on the public `/auth/*` and `/invite/*` pages. It is
+optional: unbound, the code falls back to per-isolate counters (see
+"Failed-auth logging and throttling" in `docs/tenancy-and-auth.md`).
+To enable it, add this to `wrangler.toml.template` and
+`wrangler.staging.toml.template` (needs wrangler 4.36 or later; period
+must be 10 or 60; `namespace_id` is an integer, as a string, unique in
+the Cloudflare account, so staging needs its own):
+
+```toml
+[[ratelimits]]
+name = "AUTH_RATE_LIMIT"
+namespace_id = "1001"
+
+  [ratelimits.simple]
+  limit = 60
+  period = 60
+```
+
+The one limit applies to both keys the code uses (`fail:<client>` and
+`pub:<client>`). The in-code per-isolate limits (30 failed auths, 60
+public requests per minute) always apply as well, so the binding can
+only tighten them: with `limit = 60` it adds a cross-isolate cap at
+60 per minute for each key, and a lower limit would tighten the failed
+auth limit below 30. This is a wrangler config change and needs owner
+review.
+
 ## What Terraform does NOT do
 
 - **Deploy the Worker or run migrations.** Wrangler's job, in the

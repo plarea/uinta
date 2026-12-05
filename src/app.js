@@ -72,6 +72,7 @@ import { handleInviteAccept, handleInvitePage } from "./core/invites.js";
 import { handleDocsPage, handleLlmsTxt } from "./core/docs-page.js";
 import { handleTestOutbox } from "./core/test-outbox.js";
 import { parseConfig } from "./core/config.js";
+import { SUMMARY_MESSAGES, isBudgetedPublicPath, isThrottleableCredential, noteFailedAuth, publicOverBudget, rateLimitedError, rateLimitedPage, wantsRateLimitedPage } from "./core/throttle.js";
 import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
@@ -182,7 +183,8 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
         }
       } })),
     // Invites (issue #15): public landing + acceptance. The invite token
-    // is the credential (256-bit; no rate limit, see core/invites.js).
+    // is the credential (256-bit; the endpoints also share the per-client
+    // public budget, see core/throttle.js and core/invites.js).
     { method: "POST", path: "/invite/:token/accept", auth: PUBLIC,
       handler: async ({ request, match }) => {
         try {
@@ -343,6 +345,16 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     const match = found?.match ?? null;
 
     if (route.auth.includes(PUBLIC)) {
+      // The unauthenticated sign-in and invite pages get a per-client
+      // request budget (#89); everything else public is static.
+      if (isBudgetedPublicPath(url.pathname) && await publicOverBudget(env, request)) {
+        if (wantsRateLimitedPage(request)) {
+          const page = rateLimitedPage();
+          page.headers.set("x-request-id", requestId);
+          return page;
+        }
+        return tooManyRequests(requestId);
+      }
       if (preauth) return authFailure(request, new HttpError(403, "forbidden", "not available to this credential"), requestId);
       return route.handler({ request, url, match, requestId });
     }
@@ -402,32 +414,68 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     throw unauthorized();
   }
 
+  async function tooManyRequests(requestId) {
+    const res = await withRequestId(errorResponse(rateLimitedError()), requestId);
+    res.headers.set("retry-after", "60");
+    return res;
+  }
+
   // An authentication failure on the API surface: logged with a null
   // user (a rejected token at noon is exactly the kind of failure the
   // log exists to find), answered with the error plus its request_id.
   // Non-API paths just get the error.
   async function authFailure(request, err, requestId) {
+    const url = new URL(request.url);
+    const apiSurface = isApiSurface(url.pathname);
+    // Bounded logging and a per-client budget on failed API auth (#89):
+    // a client that keeps failing is answered 429, never 200-ing work,
+    // and the log gets a bounded number of rows however many it sends.
+    // Only a failed CREDENTIAL (401) counts toward the throttle. A valid
+    // token with the wrong scope (403 + challenge), a server fault, and a
+    // provider-shaped (userId:grantId:secret) OAuth access token keep
+    // their own response and are only subject to the log bound: an
+    // expired OAuth token needs its 401 to refresh, and connectors share
+    // egress IPs. Any other bearer string counts like a bad tb_ token; a request
+    // with no Authorization header at all does not count (it guesses
+    // nothing, and the /tools page makes one on every anonymous load).
+    const credential = err instanceof HttpError && err.status === 401
+      && isThrottleableCredential(request.headers.get("authorization"));
+    // Counted on every path (an unmatched route runs the same token lookup
+    // as /api/v1/*); logged only on the API surface.
+    const verdict = apiSurface || credential
+      ? await noteFailedAuth(env, request, { credential, logged: apiSurface })
+      : { throttled: false, log: null };
+    if (verdict.throttled) {
+      const throttled = await tooManyRequests(requestId);
+      if (apiSurface) await logFailedAuth(request, url, requestId, throttled.status, err, verdict.log);
+      return throttled;
+    }
     const response = await withRequestId(errorResponse(err), requestId);
     if (err instanceof HttpError && err.code === "insufficient_scope") {
       response.headers.set("www-authenticate", insufficientScopeChallenge(env));
     }
-    const url = new URL(request.url);
-    if (isApiSurface(url.pathname)) {
-      const httpErr = err instanceof HttpError ? err : null;
-      await scheduleLog({
-        request_id: requestId,
-        ts: new Date().toISOString(),
-        user_id: null,
-        surface: url.pathname === "/mcp" ? "mcp" : "rest",
-        name: `${request.method} ${routeTemplate(url.pathname)}`,
-        module: null,
-        status: response.status,
-        duration_ms: 0,
-        error_code: httpErr?.code ?? "internal_error",
-        error_message: httpErr?.message ?? "internal error",
-      });
-    }
+    if (apiSurface) await logFailedAuth(request, url, requestId, response.status, err, verdict.log);
     return response;
+  }
+
+  // `kind` is what noteFailedAuth admitted: null (drop), "log", or a
+  // summary row ("suppressed", "throttled").
+  async function logFailedAuth(request, url, requestId, status, err, kind) {
+    if (!kind) return;
+    const httpErr = err instanceof HttpError ? err : null;
+    const summary = SUMMARY_MESSAGES[kind];
+    await scheduleLog({
+      request_id: requestId,
+      ts: new Date().toISOString(),
+      user_id: null,
+      surface: url.pathname === "/mcp" ? "mcp" : "rest",
+      name: `${request.method} ${routeTemplate(url.pathname)}`,
+      module: null,
+      status,
+      duration_ms: 0,
+      error_code: summary ? `auth_${kind}` : (httpErr?.code ?? "internal_error"),
+      error_message: summary ?? httpErr?.message ?? "internal error",
+    });
   }
 
   // The observability pipeline around one authenticated request:
