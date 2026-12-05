@@ -161,6 +161,24 @@ export async function noteFailedAuth(env, request, { credential = true } = {}) {
   return { throttled: false, log: admitLog(client) };
 }
 
+// The public paths under the per-client request budget: the endpoints
+// that take or check a token, plus the invite pages. Not /auth/logout
+// (it guesses nothing, and a stale cookie must always be clearable).
+const BUDGETED_AUTH_PATHS = new Set(["/auth/magic-link", "/auth/verify"]);
+export function isBudgetedPublicPath(pathname) {
+  return BUDGETED_AUTH_PATHS.has(pathname) || pathname.startsWith("/invite/");
+}
+
+// Whether a failed credential counts toward the throttle: no credential
+// at all, or a tb_ token. An OAuth access token (any other bearer) that
+// is expired or revoked is NOT counted: its 401 is what makes a client
+// refresh, and hosted connectors share egress IPs.
+export function isThrottleableCredential(authorization) {
+  if (!authorization) return true;
+  const m = /^Bearer\s+(\S+)/i.exec(authorization);
+  return m === null || m[1].startsWith("tb_");
+}
+
 // Whether a public /auth/* or /invite/* request is over its budget.
 export async function publicOverBudget(env, request) {
   const client = clientKey(request);

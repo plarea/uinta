@@ -72,6 +72,32 @@ test("only failed credentials (401) count toward the throttle; a 403 keeps its s
   assert.equal((await bad(app, "203.0.113.25")).status, 401, "and the client's failed-credential budget is untouched");
 });
 
+test("an OAuth-shaped bearer's 401 is not counted, so its client can still refresh", async () => {
+  const { app } = await setup();
+  const oauthShaped = () => app.handle(new Request("http://test/api/v1/modules", {
+    headers: { authorization: "Bearer 1:grantid:expiredsecret", "cf-connecting-ip": "203.0.113.26" },
+  }));
+  for (let i = 0; i < FAILED_AUTH_LIMIT * 2; i++) assert.equal((await oauthShaped()).status, 401, `attempt ${i + 1}`);
+  assert.equal((await bad(app, "203.0.113.26")).status, 401, "and a tb_ failure from that client is still a plain 401");
+});
+
+test("logout is not budgeted: a signed-in user can always sign out from a busy address", async () => {
+  const { app, sessions } = await setup({ withSessions: true });
+  const ip = "203.0.113.27";
+  for (let i = 0; i < PUBLIC_LIMIT; i++) {
+    assert.equal((await app.handle(new Request("http://test/auth/verify?token=x", { headers: { "cf-connecting-ip": ip } }))).status, 400);
+  }
+  assert.equal((await app.handle(new Request("http://test/auth/verify?token=x", { headers: { "cf-connecting-ip": ip } }))).status, 429);
+  const out = await app.handle(new Request("http://test/auth/logout", {
+    method: "POST", headers: { cookie: sessions.a, "cf-connecting-ip": ip },
+  }));
+  assert.equal(out.status, 200);
+  assert.ok(out.headers.get("set-cookie"), "the cookie is cleared");
+  // The session is gone.
+  const after = await app.handle(new Request("http://test/api/v1/account", { headers: { cookie: sessions.a } }));
+  assert.equal(after.status, 401);
+});
+
 test("many distinct clients are bounded by the global log budget", async () => {
   const { app, db } = await setup();
   for (let i = 0; i < FAILED_AUTH_LOG_GLOBAL + 200; i++) {

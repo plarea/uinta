@@ -72,7 +72,7 @@ import { handleInviteAccept, handleInvitePage } from "./core/invites.js";
 import { handleDocsPage, handleLlmsTxt } from "./core/docs-page.js";
 import { handleTestOutbox } from "./core/test-outbox.js";
 import { parseConfig } from "./core/config.js";
-import { SUMMARY_MESSAGES, noteFailedAuth, publicOverBudget, rateLimitedError } from "./core/throttle.js";
+import { SUMMARY_MESSAGES, isBudgetedPublicPath, isThrottleableCredential, noteFailedAuth, publicOverBudget, rateLimitedError } from "./core/throttle.js";
 import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
@@ -346,8 +346,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     if (route.auth.includes(PUBLIC)) {
       // The unauthenticated sign-in and invite pages get a per-client
       // request budget (#89); everything else public is static.
-      if ((url.pathname.startsWith("/auth/") || url.pathname.startsWith("/invite/"))
-        && await publicOverBudget(env, request)) {
+      if (isBudgetedPublicPath(url.pathname) && await publicOverBudget(env, request)) {
         return tooManyRequests(requestId);
       }
       if (preauth) return authFailure(request, new HttpError(403, "forbidden", "not available to this credential"), requestId);
@@ -425,10 +424,13 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // Bounded logging and a per-client budget on failed API auth (#89):
     // a client that keeps failing is answered 429, never 200-ing work,
     // and the log gets a bounded number of rows however many it sends.
-    // Only a failed CREDENTIAL (401) counts toward the throttle; a valid
-    // token with the wrong scope (403 + challenge) or a server fault
-    // keeps its own response and is only subject to the log bound.
-    const credential = err instanceof HttpError && err.status === 401;
+    // Only a failed tb_ (or absent) CREDENTIAL (401) counts toward the
+    // throttle. A valid token with the wrong scope (403 + challenge), a
+    // server fault, and a non-tb_ (OAuth access) token keep their own
+    // response and are only subject to the log bound: an expired OAuth
+    // token needs its 401 to refresh, and connectors share egress IPs.
+    const credential = err instanceof HttpError && err.status === 401
+      && isThrottleableCredential(request.headers.get("authorization"));
     const verdict = apiSurface ? await noteFailedAuth(env, request, { credential }) : { throttled: false, log: null };
     if (verdict.throttled) {
       const throttled = await tooManyRequests(requestId);

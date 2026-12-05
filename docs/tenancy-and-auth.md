@@ -161,16 +161,18 @@ both; the numbers are constants at the top of that file.
   5 rows, then one `auth_suppressed` summary row, then none; and all
   clients together get at most 120 rows. 1,000 failures from one client
   write 7 rows (`tests/failed-auth-throttle.test.js`).
-- **Throttle.** After 30 failed API credentials (`401`s) from one client in a
-  minute, further failures are answered `429 rate_limited` with
+- **Throttle.** After 30 failed API credentials (`401`s on a `tb_` or missing
+  credential) from one client in a minute, further failures are answered `429 rate_limited` with
   `Retry-After: 60` instead of `401` (one `auth_throttled` summary row
   is written when it trips). A request that **authenticates** is never
   throttled, so a noisy client cannot lock its own valid token out. Only a
-  `401` counts: a valid token with the wrong scope or plane (`403`, with
-  its re-authorize challenge) and server faults keep their own response
-  and are only subject to the log bound.
-  The public `/auth/*` and `/invite/*` pages (the sign-in, verify and
-  invite endpoints) share a budget of 60 requests per client per
+  `401` on a `tb_` or missing credential counts. A valid token with the
+  wrong scope or plane (`403`, with its re-authorize challenge), a server
+  fault, and an expired or revoked OAuth access token (it needs its
+  `401` to refresh, and hosted connectors share egress IPs) keep their
+  own response and are only subject to the log bound.
+  `/auth/magic-link`, `/auth/verify` and `/invite/*` (not logout: it
+  guesses nothing, and a stale cookie must always be clearable) share a budget of 60 requests per client per
   minute, then `429`. Magic-link sending keeps its own per-email and
   per-IP limits (see above).
 - **Deployed entry.** The OAuth provider authenticates `/mcp` itself, so
