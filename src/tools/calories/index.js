@@ -1,3 +1,4 @@
+// @ts-nocheck — issue #63: module handlers receive untyped arg objects; JSDoc annotation of the module seam is the held-cleanup ratchet.
 // Calories module: spec-driven port of the calorie service v1 contracts
 // (~/workspace/proactivity/calorie-service-v1-api-contracts.md).
 // Differences from v1 are only the Toolbox tenancy changes: every query is

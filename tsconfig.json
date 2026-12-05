@@ -1,0 +1,51 @@
+{
+  // Type checking with no build step (issue #63, K4): plain ESM
+  // JavaScript checked in place via allowJs + checkJs, `tsc --noEmit`.
+  // strict is on; the individual flags below are the ratchet points —
+  // each one that is off names why, and the held cleanup half of #63
+  // turns them on as the code is annotated.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    // noImplicitAny is the one strict flag left off for this landing
+    // (measured 2026-12-04: 1,100+ implicit-any errors across the
+    // tree). The ratchet path is JSDoc typedefs at the core seams
+    // (issue #63 fix direction 2); the held cleanup turns this on
+    // directory by directory as annotations land.
+    "noImplicitAny": false,
+    // strictNullChecks also starts off (measured 2026-12-04: 62
+    // possibly-null errors, mostly handler code that narrows by
+    // convention). Same ratchet: on, directory by directory, in the
+    // held cleanup half of #63.
+    "strictNullChecks": false,
+    // useUnknownInCatchVariables also starts off: the codebase's
+    // catch blocks read err.message directly (6 sites in src/core
+    // alone at landing). Same ratchet as above.
+    "useUnknownInCatchVariables": false,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node", "@cloudflare/workers-types"],
+    "lib": ["ES2022"]
+  },
+  // Typecheck scope for this landing is the shipped code, src/**.
+  // tests/** and scripts/** are measured but not yet gated (counts in
+  // the #63 PR description; dominated by excess-property errors on
+  // test-harness object literals). They join the ratchet in the held
+  // cleanup half of #63. ESLint (eslint.config.js) already covers
+  // them today.
+  "include": ["src/**/*.js"],
+  // src/page-scripts/** are browser classic scripts (DOM globals,
+  // shared global scope by design); they belong in a separate
+  // DOM-lib tsconfig, which is part of the held cleanup ratchet.
+  "exclude": [
+    "node_modules",
+    "src/core/agents-guide-content.js",
+    "src/core/page-assets-content.js",
+    "src/page-scripts"
+  ]
+}
