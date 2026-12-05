@@ -182,8 +182,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
         }
       } })),
     // Invites (issue #15): public landing + acceptance. The invite token
-    // is the credential; both endpoints are rate-limited per IP inside
-    // core/invites.js.
+    // is the credential (256-bit; no rate limit, see core/invites.js).
     { method: "POST", path: "/invite/:token/accept", auth: PUBLIC,
       handler: async ({ request, match }) => {
         try {
