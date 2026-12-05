@@ -59,11 +59,56 @@ export function createLocalDb(path = ":memory:") {
   };
 }
 
-// Apply every migrations/*.sql file, in filename order.
+// Apply pending migrations/*.sql files, in filename order, tracking
+// applied files in a `_migrations` table (the local mirror of how D1 /
+// wrangler tracks them by name). Runs on every local dev start, so an
+// existing dev DB picks up migrations added since it was created
+// instead of silently keeping its old schema (#92). Each file applies
+// in a transaction together with its tracking row: a file that fails
+// is rolled back and not recorded, so the next start retries it.
+//
+// A database created before tracking existed has tables but no
+// `_migrations` table. Its exact state is unknowable (the old code
+// applied everything present at creation time and nothing after), so
+// guessing would risk silently marking unapplied migrations as done —
+// the very bug this fixes. Refuse with the remedy instead: dev DBs are
+// disposable and re-seedable.
 export async function applyMigrations(db, migrationsDir) {
   const { readdir, readFile } = await import("node:fs/promises");
   const files = (await readdir(migrationsDir)).filter((f) => f.endsWith(".sql")).sort();
+
+  const tracked = await db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_migrations'")
+    .first();
+  if (!tracked) {
+    const anyTable = await db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1")
+      .first();
+    if (anyTable) {
+      throw new Error(
+        "This database predates local migration tracking (it has tables but no _migrations table), " +
+          "so its applied-migration state is unknowable. Delete the database file and recreate it " +
+          "(`npm run seed` for the default dev DB) to pick up migration tracking.",
+      );
+    }
+    db.exec(
+      "CREATE TABLE _migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')))",
+    );
+  }
+
+  const { results } = await db.prepare("SELECT name FROM _migrations").all();
+  const applied = new Set(results.map((r) => r.name));
   for (const f of files) {
-    db.exec(await readFile(`${migrationsDir}/${f}`, "utf8"));
+    if (applied.has(f)) continue;
+    const sql = await readFile(`${migrationsDir}/${f}`, "utf8");
+    db.exec("BEGIN");
+    try {
+      db.exec(sql);
+      await db.prepare("INSERT INTO _migrations (name) VALUES (?)").bind(f).run();
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
   }
 }
