@@ -1,0 +1,155 @@
+// Same-origin defense in depth (issue #87, L13): a request that claims
+// another origin is refused on cookie-authenticated writes, logout,
+// invite accept and the OAuth consent decision.
+
+import { register } from "node:module";
+register("./cloudflare-workers-hook.mjs", import.meta.url);
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { setup } from "./helpers.js";
+import { isCrossOrigin } from "../src/core/origin.js";
+import { first } from "../src/core/db.js";
+import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
+import { createMemoryKv } from "../src/local/kv-stub.js";
+import { createSession } from "../src/core/sessions.js";
+import { createUser } from "../src/core/auth.js";
+import { setSetting } from "../src/core/observability.js";
+import { registry } from "../src/index.js";
+
+const SITE = "http://test"; // the origin the test requests are made to
+const EVIL = "https://evil.example";
+
+const req = (headers, url = `${SITE}/x`) => new Request(url, { headers });
+
+test("isCrossOrigin: Origin, then Referer; absent is allowed; null and junk are refused", () => {
+  const env = { APP_BASE_URL: "https://toolbox.txe.app" };
+  assert.equal(isCrossOrigin(req({}), env), false, "no signal");
+  assert.equal(isCrossOrigin(req({ origin: SITE }), env), false, "same as the request URL");
+  assert.equal(isCrossOrigin(req({ origin: "https://toolbox.txe.app" }), env), false, "configured origin");
+  assert.equal(isCrossOrigin(req({ origin: EVIL }), env), true);
+  assert.equal(isCrossOrigin(req({ origin: "null" }), env), true);
+  assert.equal(isCrossOrigin(req({ origin: "" }), env), true);
+  assert.equal(isCrossOrigin(req({ origin: "not a url" }), env), true);
+  // Origin wins over Referer when both are present.
+  assert.equal(isCrossOrigin(req({ origin: EVIL, referer: `${SITE}/page` }), env), true);
+  assert.equal(isCrossOrigin(req({ origin: SITE, referer: `${EVIL}/page` }), env), false);
+  // Referer is the fallback when Origin is absent.
+  assert.equal(isCrossOrigin(req({ referer: `${SITE}/account` }), env), false);
+  assert.equal(isCrossOrigin(req({ referer: `${EVIL}/page` }), env), true);
+  // A lookalike host is not the deployment.
+  assert.equal(isCrossOrigin(req({ origin: "https://toolbox.txe.app.evil.example" }), env), true);
+});
+
+async function sessionWrite(app, cookie, headers) {
+  return app.handle(new Request(`${SITE}/api/v1/modules`, {
+    method: "PATCH",
+    headers: { cookie, "x-toolbox-page": "1", "content-type": "application/json", ...headers },
+    body: JSON.stringify({ key: "tasks", enabled: true }),
+  }));
+}
+
+test("cookie-authenticated writes: cross-origin is 403 csrf_check_failed and changes nothing", async () => {
+  const { app, db, users, sessions } = await setup({ withSessions: true });
+  for (const headers of [{ origin: EVIL }, { origin: "null" }, { referer: `${EVIL}/p` }]) {
+    const res = await sessionWrite(app, sessions.a, headers);
+    assert.equal(res.status, 403, JSON.stringify(headers));
+    assert.equal((await res.json()).error.code, "csrf_check_failed");
+  }
+  const none = await first(db, "SELECT enabled FROM core_user_tools WHERE user_id = ? AND tool_key = 'tasks'", users.a.id);
+  assert.ok(!none || none.enabled === 0, "no module was enabled by the refused writes");
+
+  // Same-origin, and no Origin at all, still work.
+  assert.equal((await sessionWrite(app, sessions.a, { origin: SITE })).status, 200);
+  assert.equal((await sessionWrite(app, sessions.a, {})).status, 200);
+});
+
+test("logout: a cross-origin POST is refused and the session survives", async () => {
+  const { app, sessions } = await setup({ withSessions: true });
+  const logout = (headers) => app.handle(new Request(`${SITE}/auth/logout`, {
+    method: "POST", headers: { cookie: sessions.a, ...headers },
+  }));
+  const refused = await logout({ origin: EVIL });
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).error.code, "csrf_check_failed");
+  assert.equal(refused.headers.get("set-cookie"), null, "no cookie is cleared");
+  // The session still authenticates.
+  assert.equal((await sessionWrite(app, sessions.a, {})).status, 200);
+  // Same-origin logout works.
+  assert.equal((await logout({ origin: SITE })).status, 200);
+  assert.equal((await sessionWrite(app, sessions.a, {})).status, 401);
+});
+
+test("invite accept: a cross-origin POST is a 403 page and the invite stays pending", async () => {
+  const sent = [];
+  const env = { EMAIL: { send: async (m) => { sent.push(m); return {}; } } };
+  const { app, db, client } = await setup({ env, withSessions: true });
+  // An admin session issues the invite.
+  const admin = await createUser(db, { name: "Admin", email: "admin@example.com" });
+  await db.prepare("UPDATE core_users SET is_admin = 1 WHERE id = ?").bind(admin.id).run();
+  const { token } = await createSession(db, admin.id);
+  const inv = await client.req("POST", "/api/v1/admin/invites", { session: `tb_session=${token}`, body: { emails: ["new@example.com"] } });
+  assert.equal(inv.status, 200);
+  const inviteToken = /\/invite\/(inv_[0-9a-f]+)/.exec(sent.at(-1).text)[1];
+
+  const accept = (headers) => app.handle(new Request(`${SITE}/invite/${inviteToken}/accept`, { method: "POST", headers }));
+  const refused = await accept({ origin: EVIL });
+  assert.equal(refused.status, 403);
+  assert.equal(refused.headers.get("set-cookie"), null);
+  assert.equal(await first(db, "SELECT id FROM core_users WHERE email = ?", "new@example.com"), null, "no account created");
+  const row = await first(db, "SELECT accepted_at FROM core_invites WHERE email = ?", "new@example.com");
+  assert.equal(row.accepted_at, null);
+
+  assert.equal((await accept({ origin: SITE })).status, 302, "same-origin accept works");
+});
+
+// ---- OAuth consent decision (through the real provider) ----
+const BASE = "https://toolbox.txe.app";
+
+test("consent decision: a cross-origin POST is a 403 and the transaction is not consumed", async () => {
+  const { createOAuthProvider } = await import("../src/oauth.js");
+  globalThis.Cloudflare = { compatibilityFlags: { global_fetch_strictly_public: true } };
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, new URL("../migrations", import.meta.url).pathname);
+  await setSetting(db, "signups_enabled", "true");
+  const user = await createUser(db, { name: "T", email: "t@example.com" });
+  await registry.setEnabled(db, user.id, "calories", true);
+  const { token } = await createSession(db, user.id);
+  const cookie = `__Host-tb_session=${token}`;
+  const env = { DB: db, OAUTH_KV: createMemoryKv(), APP_BASE_URL: BASE, EMAIL: { async send() {} } };
+  const provider = createOAuthProvider(env);
+  const call = (r) => provider.fetch(r, env, { waitUntil() {}, passThroughOnException() {} });
+
+  const reg = await call(new Request(`${BASE}/oauth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Origin Test", redirect_uris: ["https://client.example.com/callback"],
+      grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none",
+    }),
+  }));
+  assert.equal(reg.status, 201);
+  const { client_id } = await reg.json();
+  const authorize = new URL(`${BASE}/oauth/authorize`);
+  authorize.search = new URLSearchParams({
+    response_type: "code", client_id, redirect_uri: "https://client.example.com/callback",
+    scope: "toolbox", state: "s", code_challenge: "x".repeat(43), code_challenge_method: "S256",
+    resource: BASE,
+  }).toString();
+  const page = await call(new Request(authorize, { headers: { cookie } }));
+  assert.equal(page.status, 200);
+  const handle = /name="handle" value="([^"]+)"/.exec(await page.text())[1];
+  const consentCookie = page.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+
+  const decide = (headers) => call(new Request(`${BASE}/oauth/authorize`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", cookie: `${cookie}; ${consentCookie}`, ...headers },
+    body: new URLSearchParams({ handle, decision: "deny" }).toString(),
+  }));
+  const refused = await decide({ origin: EVIL });
+  assert.equal(refused.status, 403);
+  // The same handle still works from the real origin: it was not consumed.
+  const denied = await decide({ origin: BASE });
+  assert.equal(denied.status, 302);
+  assert.equal(new URL(denied.headers.get("location")).searchParams.get("error"), "access_denied");
+});

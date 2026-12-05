@@ -42,6 +42,7 @@ import { baseUrl, EMAIL_RE, escapeHtml, mayLogSignInLinks } from "./magic-links.
 import { readAuthSenderEmail } from "./config.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { htmlPage, pageShell } from "./page-style.js";
+import { isCrossOrigin } from "./origin.js";
 
 export const INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const INVITE_BATCH_MAX = 100;
@@ -374,6 +375,16 @@ while and try again, or ask for a fresh invite.</p>`,
   }));
 }
 
+function crossOriginPage() {
+  return htmlPage(403, pageShell({
+    title: "Toolbox — Invite",
+    content: `
+<h1>Request refused</h1>
+<p>This request did not come from the Toolbox invite page. Open your
+invite link and use its button.</p>`,
+  }));
+}
+
 // The pending invite for a plaintext token, or null for every unusable
 // case (unknown, accepted, revoked, expired).
 async function pendingInviteForToken(db, token) {
@@ -411,6 +422,8 @@ used once.</p>`,
 // a second accept gets the generic error page (the user signs in with
 // a magic link instead).
 export async function handleInviteAccept(db, env, request, registry, token) {
+  // A form POST from another origin must not sign anyone in (#87).
+  if (isCrossOrigin(request, env)) return crossOriginPage();
   if (!attemptAllowed(requestIp(request))) return tooManyAttemptsPage();
   const row = await pendingInviteForToken(db, token);
   if (!row) return inviteErrorPage();

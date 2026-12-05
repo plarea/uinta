@@ -42,6 +42,7 @@
 // authorize request is carried through /connect and the magic-link
 // `next` continuation, landing back here after the email round trip.
 
+import { isCrossOrigin } from "./core/origin.js";
 import { OAuthProvider, AuthorizationError, CimdFetchError, OAuthError } from "@cloudflare/workers-oauth-provider";
 import { createApp, insufficientScopeChallenge, registry } from "./app.js";
 import { DATA_SCOPE, RESOURCE, SCOPES_SUPPORTED, resourceFromEnv, scopeList } from "./core/resource.js";
@@ -239,6 +240,11 @@ async function handleAuthorizeShow(request, env, helpers) {
 }
 
 async function handleAuthorizeDecision(request, env, helpers) {
+  // The consent transaction is already bound to the initiating browser
+  // by the provider's __Host- cookie; this adds the same-origin check (#87).
+  if (isCrossOrigin(request, env)) {
+    return authorizeErrorPage(403, "This request did not come from the Toolbox consent page. Start the connection again from your assistant.");
+  }
   const resolved = await resolveSession(env.DB, request);
   if (!resolved) {
     return authorizeErrorPage(400, "Your sign-in session has expired. Start the connection again from your assistant.");

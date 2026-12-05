@@ -275,6 +275,34 @@ session replaces the pasted token (`src/core/sessions.js`, migration
   on module routes or `/mcp` — those are API surfaces, not browser
   ones (and `GET /api/v1/modules` / `/api/v1/flags` take either).
 
+### Cross-origin checks (#87)
+
+CSRF protection has two independent layers, so one failing does not
+remove all protection:
+
+1. The session cookie is `SameSite=Lax`, and cookie-authenticated writes
+   need the `X-Toolbox-Page` header, which only same-origin script can
+   set because the app sends no CORS headers.
+2. `src/core/origin.js` (`isCrossOrigin`): a request whose `Origin`
+   (or, when that is absent, `Referer`) is not this deployment's origin
+   is refused with `403`. It runs on every cookie-authenticated
+   non-GET request (`403 csrf_check_failed`), `POST /auth/logout`,
+   `POST /invite/:token/accept` (a `403` page, nothing created) and the
+   OAuth consent decision `POST /oauth/authorize` (a `403` page, and the
+   consent transaction is left unconsumed). A request with neither
+   header is allowed: browsers always send `Origin` on a cross-origin
+   `POST`, so that is a non-browser client. `Origin: null` and
+   unparseable values are refused.
+
+The OAuth consent transaction is already bound to the browser that
+started it: the provider sets a per-transaction `__Host-` cookie in
+`beginConsent` and `approveConsent` requires it, so no extra nonce is
+needed.
+
+**Do not open CORS on the account, admin or session-authenticated APIs
+without revisiting this section.** With CORS open, layer 1 stops
+protecting anything and layer 2 becomes the only guard.
+
 ### Account endpoints: API token management
 
 `GET /api/v1/tokens` lists the caller's tokens as

@@ -1,0 +1,42 @@
+// Same-origin defense in depth for the cookie-authenticated writes and
+// the tokenless browser POSTs (issue #87, L13).
+//
+// The primary CSRF controls are unchanged: the session cookie is
+// SameSite=Lax, and session writes also need the X-Toolbox-Page header
+// (only same-origin script can set it, because the app sends no CORS
+// headers). This adds a second, independent check so that opening CORS
+// later, or an XSS that can set headers, does not silently remove all
+// protection: a request that says it came from another origin is
+// refused.
+//
+// Rule: take `Origin`; when it is absent, fall back to `Referer`.
+//   - neither header: allowed. Browsers always send Origin on a
+//     cross-origin POST, so this is a non-browser client or an old
+//     browser, not a cross-site request.
+//   - present: its origin must be this deployment's (the origin of the
+//     request URL, or the configured APP_BASE_URL). `Origin: null`
+//     (sandboxed frames, some redirects) and anything unparseable are
+//     refused.
+//
+// Do not open CORS on account or admin APIs without revisiting this
+// (docs/tenancy-and-auth.md, "Cross-origin checks").
+
+function originOf(value) {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+export function isCrossOrigin(request, env) {
+  const origin = request.headers.get("origin");
+  const source = origin ?? request.headers.get("referer");
+  if (source === null) return false;
+  const claimed = originOf(source);
+  if (claimed === null || claimed === "null") return true;
+  const allowed = new Set([new URL(request.url).origin]);
+  const configured = originOf(env?.APP_BASE_URL ?? "");
+  if (configured) allowed.add(configured);
+  return !allowed.has(claimed);
+}
