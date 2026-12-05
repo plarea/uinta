@@ -51,7 +51,7 @@ OAuth provider injects) are not config and stay raw on `env`.
 | `APP_BASE_URL` | **yes** | `https://toolbox.txe.app` (`[vars]` in `wrangler.toml.template`) | `https://staging.toolbox.txe.app` (`[vars]` in `wrangler.staging.toml.template`) | The deployment's own origin: absolute links in email, and the OAuth resource that tokens are bound to. A bare `https` origin (plain `http` only for localhost). No fallback. |
 | `ADMIN_EMAIL` | no | Worker secret | Worker secret | The owner's email; that account is promoted to admin at sign-in. Must be an email address when set. |
 | `AUTH_SENDER_EMAIL` | no | unset (`auth@txe.app`) | unset | From address for sign-in and invite mail. |
-| `USDA_API_KEY` | no | Worker secret | unset | Enables USDA FoodData Central in `search_food`. |
+| `USDA_API_KEY` | no | Worker secret, if set | Worker secret, if set | Enables USDA FoodData Central in `search_food`. |
 | `TEST_OUTBOX` | no | **never** (render guard) | `1` | Test outbox for the smoke suite; on only for exactly `1` on a staging or loopback origin (issue #55). |
 | `ALLOW_LOG_SIGNIN_LINKS` | no | **never** | unset | `1` allows logging sign-in links without an `EMAIL` binding on a non-local origin (issue #79). |
 
