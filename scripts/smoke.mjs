@@ -116,7 +116,13 @@ async function cleanup() {
   if (created.listId) await del(`/api/v1/tasks/lists/${created.listId}`);
   if (created.maintTaskId) await del(`/api/v1/maintenance/tasks/${created.maintTaskId}`);
   if (created.assetId) await del(`/api/v1/maintenance/assets/${created.assetId}`);
-  if (created.tokenId) await del(`/api/v1/tokens/${created.tokenId}`);
+  if (created.tokenId) {
+    try {
+      await request("DELETE", `/api/v1/tokens/${created.tokenId}`, {
+        cookie: sessionCookie, headers: { "X-Toolbox-Page": "1" },
+      });
+    } catch { /* best effort */ }
+  }
 }
 
 const steps = [];
@@ -192,7 +198,9 @@ step("modules: list, enable tasks + maintenance", async () => {
   const r = await request("GET", "/api/v1/modules", { token: apiToken });
   assert(r.status === 200 && Array.isArray(r.json?.modules), `modules list: got ${r.status}`);
   for (const key of ["tasks", "maintenance"]) {
-    const p = await request("PATCH", "/api/v1/modules", { token: apiToken, body: { key, enabled: true } });
+    const p = await request("PATCH", "/api/v1/modules", {
+      cookie: sessionCookie, headers: { "X-Toolbox-Page": "1" }, body: { key, enabled: true },
+    });
     assert(p.status === 200 && p.json?.module?.enabled === true, `enable ${key}: got ${p.status}`);
   }
 });
@@ -283,11 +291,13 @@ step("MCP: initialize carries instructions; tools/list + list_lists", async () =
   assert(lists.some((l) => l.id === created.listId), "list_lists does not include the smoke list");
 });
 
-step("negative: no-auth API call is 401; admin endpoint is 404 for the smoke token", async () => {
+step("negative: no-auth API call is 401; admin endpoint refuses the token (401) and a non-admin session (404)", async () => {
   const noAuth = await request("GET", "/api/v1/modules");
   assert(noAuth.status === 401, `no-auth modules: got ${noAuth.status}`);
   const admin = await request("GET", "/api/v1/admin/overview", { token: apiToken });
-  assert(admin.status === 404, `admin overview with non-admin token: got ${admin.status}`);
+  assert(admin.status === 401, `admin overview with a bearer token: got ${admin.status}`);
+  const adminSession = await request("GET", "/api/v1/admin/overview", { cookie: sessionCookie });
+  assert(adminSession.status === 404, `admin overview with non-admin session: got ${adminSession.status}`);
 });
 
 console.log(`smoke account for this run: ${SMOKE_EMAIL}`);

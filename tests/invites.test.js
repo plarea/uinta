@@ -18,7 +18,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { setup } from "./helpers.js";
+import { sessionCookie, setup } from "./helpers.js";
 import { createUser, issueToken, sha256Hex } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { all, first, run } from "../src/core/db.js";
@@ -41,7 +41,9 @@ async function makeAdmin(db, email = "admin@example.com") {
   const user = await createUser(db, { name: "Admin", email });
   await run(db, "UPDATE core_users SET is_admin = 1 WHERE id = ?", user.id);
   const token = await issueToken(db, user.id, "test");
-  return { user, token };
+  // Admin endpoints are session-only (issue #39): the cookie value is
+  // what the admin page's fetches send; the tb_ token is refused there.
+  return { user, token, session: await sessionCookie(db, user.id) };
 }
 
 function inviteEmails(stub) {
@@ -58,9 +60,9 @@ function inviteTokenFrom(msg) {
   return m[1];
 }
 
-async function inviteViaApi(client, adminToken, emails, note) {
+async function inviteViaApi(client, adminSession, emails, note) {
   const r = await client.req("POST", "/api/v1/admin/invites", {
-    token: adminToken,
+    session: adminSession,
     body: note === undefined ? { emails } : { emails, note },
   });
   assert.equal(r.status, 200);
@@ -81,13 +83,13 @@ async function magicLinkVerify(app, stub, email) {
 test("signup gate: signups off + pending invite creates the account at verify; no invite refuses", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
 
-  const results = await inviteViaApi(client, adminToken, ["invited@example.com"]);
+  const results = await inviteViaApi(client, adminSession, ["invited@example.com"]);
   assert.deepEqual(results, [{ email: "invited@example.com", outcome: "sent" }]);
 
   const off = await client.req("PATCH", "/api/v1/admin/settings", {
-    token: adminToken, body: { signups_enabled: false },
+    session: adminSession, body: { signups_enabled: false },
   });
   assert.equal(off.status, 200);
 
@@ -107,15 +109,15 @@ test("signup gate: signups off + pending invite creates the account at verify; n
 test("batch: mixed outcomes are per-email and independent", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
   await createUser(db, { name: "Member", email: "member@example.com" });
 
   // Pre-invite one address so the batch meets a pending invite.
-  await inviteViaApi(client, adminToken, ["pending@example.com"]);
+  await inviteViaApi(client, adminSession, ["pending@example.com"]);
   const sentBefore = inviteEmails(stub).length;
 
   const r = await client.req("POST", "/api/v1/admin/invites", {
-    token: adminToken,
+    session: adminSession,
     body: {
       emails: ["new@example.com", "PENDING@example.com", "member@example.com", "not-an-email"],
       note: "family",
@@ -141,9 +143,9 @@ test("batch: mixed outcomes are per-email and independent", async () => {
 test("batch: a duplicate email inside one batch takes the resent path", async () => {
   const stub = emailStub();
   const { db, client } = await setup({ env: stub });
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
 
-  const results = await inviteViaApi(client, adminToken, ["dup@example.com", "Dup@Example.com"]);
+  const results = await inviteViaApi(client, adminSession, ["dup@example.com", "Dup@Example.com"]);
   assert.deepEqual(results, [
     { email: "dup@example.com", outcome: "sent" },
     { email: "dup@example.com", outcome: "resent" },
@@ -158,26 +160,26 @@ test("batch: a duplicate email inside one batch takes the resent path", async ()
 test("batch: over 100 emails is a 400 for the whole request; malformed bodies are 400", async () => {
   const stub = emailStub();
   const { db, client } = await setup({ env: stub });
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
 
   const emails = Array.from({ length: 101 }, (_, i) => `user${i}@example.com`);
-  const tooBig = await client.req("POST", "/api/v1/admin/invites", { token: adminToken, body: { emails } });
+  const tooBig = await client.req("POST", "/api/v1/admin/invites", { session: adminSession, body: { emails } });
   assert.equal(tooBig.status, 400);
   assert.equal(tooBig.json.error.code, "validation_error");
   assert.equal((await all(db, "SELECT COUNT(*) AS n FROM core_invites"))[0].n, 0, "nothing was created");
 
-  const empty = await client.req("POST", "/api/v1/admin/invites", { token: adminToken, body: { emails: [] } });
+  const empty = await client.req("POST", "/api/v1/admin/invites", { session: adminSession, body: { emails: [] } });
   assert.equal(empty.status, 400);
-  const notArray = await client.req("POST", "/api/v1/admin/invites", { token: adminToken, body: { emails: "a@example.com" } });
+  const notArray = await client.req("POST", "/api/v1/admin/invites", { session: adminSession, body: { emails: "a@example.com" } });
   assert.equal(notArray.status, 400);
 });
 
 test("invite email: right link, subject, and expiry text; only the hash is stored", async () => {
   const stub = emailStub();
   const { db, client } = await setup({ env: stub });
-  const { token: adminToken, user: admin } = await makeAdmin(db);
+  const { session: adminSession, user: admin } = await makeAdmin(db);
 
-  await inviteViaApi(client, adminToken, ["friend@example.com"], "family");
+  await inviteViaApi(client, adminSession, ["friend@example.com"], "family");
   const msgs = inviteEmails(stub);
   assert.equal(msgs.length, 1);
   assert.equal(msgs[0].to, "friend@example.com");
@@ -200,8 +202,8 @@ test("invite email: right link, subject, and expiry text; only the hash is store
 test("accept: creates the account and session, marks the invite, enables calories", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });
-  const { token: adminToken } = await makeAdmin(db);
-  await inviteViaApi(client, adminToken, ["newbie@example.com"]);
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["newbie@example.com"]);
   const token = inviteTokenFrom(inviteEmails(stub)[0]);
 
   const landing = await raw(app, "GET", `/invite/${token}`);
@@ -242,14 +244,14 @@ test("accept: creates the account and session, marks the invite, enables calorie
 test("accept: an existing account is signed in and marked, never duplicated", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
   const existing = await createUser(db, { name: "Member", email: "member2@example.com" });
 
   // Inviting a registered email via the batch reports already_registered,
   // so issue this invite directly in the DB state the resend path would
   // leave: a pending invite created before the account existed is not
   // reachable that way — create the invite first, then the account.
-  const results = await inviteViaApi(client, adminToken, ["early@example.com"]);
+  const results = await inviteViaApi(client, adminSession, ["early@example.com"]);
   assert.equal(results[0].outcome, "sent");
   const early = await createUser(db, { name: "Early", email: "early@example.com" });
   const token = inviteTokenFrom(inviteEmails(stub)[0]);
@@ -267,17 +269,17 @@ test("accept: an existing account is signed in and marked, never duplicated", as
 test("expired, revoked, and unknown tokens get one identical error page at both endpoints", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });
-  const { token: adminToken } = await makeAdmin(db);
-  await inviteViaApi(client, adminToken, ["expired@example.com", "revoked@example.com"]);
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["expired@example.com", "revoked@example.com"]);
   const msgs = inviteEmails(stub);
   const expiredToken = inviteTokenFrom(msgs[0]);
   const revokedToken = inviteTokenFrom(msgs[1]);
 
   await run(db, "UPDATE core_invites SET expires_at = ? WHERE email = ?",
     new Date(Date.now() - 1000).toISOString(), "expired@example.com");
-  const list = await client.req("GET", "/api/v1/admin/invites", { token: adminToken });
+  const list = await client.req("GET", "/api/v1/admin/invites", { session: adminSession });
   const revokedRow = list.json.invites.find((i) => i.email === "revoked@example.com");
-  const del = await client.req("DELETE", `/api/v1/admin/invites/${revokedRow.id}`, { token: adminToken });
+  const del = await client.req("DELETE", `/api/v1/admin/invites/${revokedRow.id}`, { session: adminSession });
   assert.equal(del.status, 200);
 
   const pages = [];
@@ -296,18 +298,18 @@ test("expired, revoked, and unknown tokens get one identical error page at both 
 test("revoke: pending revokes and lists as revoked; accepted is a 409", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });
-  const { token: adminToken } = await makeAdmin(db);
-  await inviteViaApi(client, adminToken, ["gone@example.com", "joined@example.com"]);
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["gone@example.com", "joined@example.com"]);
   const msgs = inviteEmails(stub);
 
-  let list = await client.req("GET", "/api/v1/admin/invites", { token: adminToken });
+  let list = await client.req("GET", "/api/v1/admin/invites", { session: adminSession });
   assert.equal(list.status, 200);
   const gone = list.json.invites.find((i) => i.email === "gone@example.com");
   assert.equal(gone.status, "pending");
 
-  const del = await client.req("DELETE", `/api/v1/admin/invites/${gone.id}`, { token: adminToken });
+  const del = await client.req("DELETE", `/api/v1/admin/invites/${gone.id}`, { session: adminSession });
   assert.equal(del.status, 200);
-  list = await client.req("GET", "/api/v1/admin/invites", { token: adminToken });
+  list = await client.req("GET", "/api/v1/admin/invites", { session: adminSession });
   assert.equal(list.json.invites.find((i) => i.email === "gone@example.com").status, "revoked");
 
   // Accept the other invite, then revoking it must be a 409.
@@ -315,25 +317,25 @@ test("revoke: pending revokes and lists as revoked; accepted is a 409", async ()
   const accept = await raw(app, "POST", `/invite/${joinedToken}/accept`);
   assert.equal(accept.status, 302);
   const joined = list.json.invites.find((i) => i.email === "joined@example.com");
-  const delAccepted = await client.req("DELETE", `/api/v1/admin/invites/${joined.id}`, { token: adminToken });
+  const delAccepted = await client.req("DELETE", `/api/v1/admin/invites/${joined.id}`, { session: adminSession });
   assert.equal(delAccepted.status, 409);
   assert.equal(delAccepted.json.error.code, "invite_already_accepted");
 
-  const missing = await client.req("DELETE", "/api/v1/admin/invites/no-such-id", { token: adminToken });
+  const missing = await client.req("DELETE", "/api/v1/admin/invites/no-such-id", { session: adminSession });
   assert.equal(missing.status, 404);
 });
 
 test("resend: fresh token replaces the old one; resending an accepted invite is a 409", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });
-  const { token: adminToken } = await makeAdmin(db);
-  await inviteViaApi(client, adminToken, ["friend2@example.com"], "coworker");
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["friend2@example.com"], "coworker");
   const firstToken = inviteTokenFrom(inviteEmails(stub)[0]);
 
-  const list = await client.req("GET", "/api/v1/admin/invites", { token: adminToken });
+  const list = await client.req("GET", "/api/v1/admin/invites", { session: adminSession });
   const original = list.json.invites.find((i) => i.email === "friend2@example.com");
 
-  const resend = await client.req("POST", `/api/v1/admin/invites/${original.id}/resend`, { token: adminToken, body: {} });
+  const resend = await client.req("POST", `/api/v1/admin/invites/${original.id}/resend`, { session: adminSession, body: {} });
   assert.equal(resend.status, 200);
   assert.equal(resend.json.outcome, "resent");
   assert.notEqual(resend.json.invite.id, original.id);
@@ -349,16 +351,18 @@ test("resend: fresh token replaces the old one; resending an accepted invite is 
   const accept = await raw(app, "POST", `/invite/${secondToken}/accept`);
   assert.equal(accept.status, 302, "the fresh link works");
 
-  const resendAccepted = await client.req("POST", `/api/v1/admin/invites/${resend.json.invite.id}/resend`, { token: adminToken, body: {} });
+  const resendAccepted = await client.req("POST", `/api/v1/admin/invites/${resend.json.invite.id}/resend`, { session: adminSession, body: {} });
   assert.equal(resendAccepted.status, 409);
 });
 
 test("admin matrix: anonymous 401 and non-admin 404 on every invite endpoint", async () => {
   const stub = emailStub();
-  const { db, client, tokens } = await setup({ env: stub });
-  const { token: adminToken } = await makeAdmin(db);
-  await inviteViaApi(client, adminToken, ["someone@example.com"]);
-  const list = await client.req("GET", "/api/v1/admin/invites", { token: adminToken });
+  const { db, client, users } = await setup({ env: stub });
+  const admin = await makeAdmin(db);
+  const { session: adminSession } = admin;
+  const aSession = await sessionCookie(db, users.a.id);
+  await inviteViaApi(client, adminSession, ["someone@example.com"]);
+  const list = await client.req("GET", "/api/v1/admin/invites", { session: adminSession });
   const id = list.json.invites[0].id;
 
   const attempts = [
@@ -370,8 +374,10 @@ test("admin matrix: anonymous 401 and non-admin 404 on every invite endpoint", a
   for (const [method, path, body] of attempts) {
     const anon = await client.req(method, path, { body });
     assert.equal(anon.status, 401, `${method} ${path} anonymous`);
-    const nonAdmin = await client.req(method, path, { token: tokens.a, body });
+    const nonAdmin = await client.req(method, path, { session: aSession, body });
     assert.equal(nonAdmin.status, 404, `${method} ${path} non-admin`);
+    const viaBearer = await client.req(method, path, { token: admin.token, body });
+    assert.equal(viaBearer.status, 401, `${method} ${path} admin's bearer token is refused`);
   }
 });
 
@@ -393,8 +399,8 @@ test("rate limit: accept attempts from one IP are capped", async () => {
 test("admin page: the Invites section renders with the gating copy and batch form", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });
-  const { user: admin, token: adminToken } = await makeAdmin(db);
-  await inviteViaApi(client, adminToken, ["listed@example.com"], "family");
+  const { user: admin, session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["listed@example.com"], "family");
 
   const { token: sessionToken } = await createSession(db, admin.id);
   const page = await raw(app, "GET", "/admin", { headers: { cookie: `__Host-tb_session=${sessionToken}` } });

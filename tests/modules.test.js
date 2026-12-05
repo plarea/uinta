@@ -23,7 +23,10 @@ async function raw(app, method, path, { body, headers = {} } = {}) {
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* HTML pages */ }
-  return { status: res.status, text, json, contentType: res.headers.get("content-type") };
+  return {
+    status: res.status, text, json, contentType: res.headers.get("content-type"),
+    setCookie: res.headers.get("set-cookie") ?? "",
+  };
 }
 
 function magicTokenFromEmail(msg) {
@@ -37,7 +40,7 @@ function byKey(modules) {
 }
 
 test("GET and PATCH /api/v1/modules require auth (401, standard error shape)", async () => {
-  const { client } = await setup();
+  const { client, tokens } = await setup();
   for (const method of ["GET", "PATCH"]) {
     const opts = method === "PATCH" ? { body: { key: "calories", enabled: true } } : {};
     const noTok = await client.req(method, "/api/v1/modules", opts);
@@ -47,6 +50,12 @@ test("GET and PATCH /api/v1/modules require auth (401, standard error shape)", a
     assert.equal(badTok.status, 401, `${method} with bad token`);
     assert.equal(badTok.json.error.code, "unauthorized");
   }
+  // PATCH is session-only (issue #39): even a VALID tb_ token is refused.
+  const viaToken = await client.req("PATCH", "/api/v1/modules", {
+    token: tokens.a, body: { key: "tasks", enabled: true },
+  });
+  assert.equal(viaToken.status, 401, "a valid tb_ token cannot change module enablement");
+  assert.equal(viaToken.json.error.code, "unauthorized");
 });
 
 test("GET /api/v1/modules lists every module with metadata and per-user enabled flags", async () => {
@@ -74,9 +83,9 @@ test("GET /api/v1/modules lists every module with metadata and per-user enabled 
 });
 
 test("PATCH toggles a module, returns the updated entry, and GET reflects it", async () => {
-  const { client, tokens } = await setup();
+  const { client, tokens, sessions } = await setup({ withSessions: true });
   const r = await client.req("PATCH", "/api/v1/modules", {
-    token: tokens.a, body: { key: "tasks", enabled: true },
+    session: sessions.a, body: { key: "tasks", enabled: true },
   });
   assert.equal(r.status, 200);
   assert.equal(r.json.module.key, "tasks");
@@ -88,47 +97,47 @@ test("PATCH toggles a module, returns the updated entry, and GET reflects it", a
   assert.equal(byKey(after.json.modules).tasks.enabled, true);
 
   const off = await client.req("PATCH", "/api/v1/modules", {
-    token: tokens.a, body: { key: "tasks", enabled: false },
+    session: sessions.a, body: { key: "tasks", enabled: false },
   });
   assert.equal(off.status, 200);
   assert.equal(off.json.module.enabled, false);
 });
 
 test("PATCH is idempotent: repeating the same toggle returns the same state", async () => {
-  const { client, tokens } = await setup();
+  const { client, tokens, sessions } = await setup({ withSessions: true });
   const body = { key: "calories", enabled: false };
-  const first = await client.req("PATCH", "/api/v1/modules", { token: tokens.a, body });
-  const second = await client.req("PATCH", "/api/v1/modules", { token: tokens.a, body });
+  const first = await client.req("PATCH", "/api/v1/modules", { session: sessions.a, body });
+  const second = await client.req("PATCH", "/api/v1/modules", { session: sessions.a, body });
   assert.equal(first.status, 200);
   assert.equal(second.status, 200);
   assert.deepEqual(second.json, first.json);
 });
 
 test("PATCH toggles are reflected in MCP tools/list", async () => {
-  const { client, tokens } = await setup();
+  const { client, tokens, sessions } = await setup({ withSessions: true });
   assert.deepEqual(await client.mcpList(tokens.c), []);
   await client.req("PATCH", "/api/v1/modules", {
-    token: tokens.c, body: { key: "calories", enabled: true },
+    session: sessions.c, body: { key: "calories", enabled: true },
   });
   const tools = await client.mcpList(tokens.c);
   assert.equal(tools.length, 10, "calories module contributes its 10 tools once enabled");
   await client.req("PATCH", "/api/v1/modules", {
-    token: tokens.c, body: { key: "calories", enabled: false },
+    session: sessions.c, body: { key: "calories", enabled: false },
   });
   assert.deepEqual(await client.mcpList(tokens.c), []);
 });
 
 test("PATCH toggles are reflected in REST route availability", async () => {
-  const { client, tokens } = await setup();
+  const { client, tokens, sessions } = await setup({ withSessions: true });
   // C enables calories -> its REST routes open up.
   await client.req("PATCH", "/api/v1/modules", {
-    token: tokens.c, body: { key: "calories", enabled: true },
+    session: sessions.c, body: { key: "calories", enabled: true },
   });
   const ok = await client.req("GET", "/api/v1/today?date=2026-11-29", { token: tokens.c });
   assert.equal(ok.status, 200);
   // A disables calories -> its REST routes close again.
   await client.req("PATCH", "/api/v1/modules", {
-    token: tokens.a, body: { key: "calories", enabled: false },
+    session: sessions.a, body: { key: "calories", enabled: false },
   });
   const blocked = await client.req("GET", "/api/v1/today?date=2026-11-29", { token: tokens.a });
   assert.equal(blocked.status, 404);
@@ -136,13 +145,13 @@ test("PATCH toggles are reflected in REST route availability", async () => {
 });
 
 test("tenant isolation: one user's toggles never affect another user", async () => {
-  const { client, tokens } = await setup();
+  const { client, tokens, sessions } = await setup({ withSessions: true });
   // B turns calories OFF and tasks ON.
   await client.req("PATCH", "/api/v1/modules", {
-    token: tokens.b, body: { key: "calories", enabled: false },
+    session: sessions.b, body: { key: "calories", enabled: false },
   });
   await client.req("PATCH", "/api/v1/modules", {
-    token: tokens.b, body: { key: "tasks", enabled: true },
+    session: sessions.b, body: { key: "tasks", enabled: true },
   });
   // B's own view changed...
   const bView = byKey((await client.req("GET", "/api/v1/modules", { token: tokens.b })).json.modules);
@@ -163,9 +172,9 @@ test("tenant isolation: one user's toggles never affect another user", async () 
 });
 
 test("PATCH with an unknown module key is a 404 and changes nothing", async () => {
-  const { client, tokens } = await setup();
+  const { client, tokens, sessions } = await setup({ withSessions: true });
   const r = await client.req("PATCH", "/api/v1/modules", {
-    token: tokens.a, body: { key: "nope", enabled: true },
+    session: sessions.a, body: { key: "nope", enabled: true },
   });
   assert.equal(r.status, 404);
   assert.equal(r.json.error.code, "module_not_found");
@@ -174,7 +183,7 @@ test("PATCH with an unknown module key is a 404 and changes nothing", async () =
 });
 
 test("PATCH with a malformed body is a 400 validation_error", async () => {
-  const { app, client, tokens } = await setup();
+  const { app, client, tokens, sessions } = await setup({ withSessions: true });
   for (const body of [
     {},
     { key: "calories" },
@@ -182,14 +191,14 @@ test("PATCH with a malformed body is a 400 validation_error", async () => {
     { key: "calories", enabled: "yes" },
     { key: 42, enabled: true },
   ]) {
-    const r = await client.req("PATCH", "/api/v1/modules", { token: tokens.a, body });
+    const r = await client.req("PATCH", "/api/v1/modules", { session: sessions.a, body });
     assert.equal(r.status, 400, JSON.stringify(body));
     assert.equal(r.json.error.code, "validation_error");
   }
   // Not JSON at all.
   const rawBad = await raw(app, "PATCH", "/api/v1/modules", {
     body: "{not json",
-    headers: { authorization: `Bearer ${tokens.a}` },
+    headers: { cookie: sessions.a, "x-toolbox-page": "1" },
   });
   assert.equal(rawBad.status, 400);
   assert.equal(rawBad.json.error.code, "validation_error");
@@ -204,6 +213,7 @@ test("new magic-link user gets calories enabled by default, exactly once", async
   const page = await raw(app, "GET", `/auth/verify?token=${magicTokenFromEmail(stub.sent[0])}`);
   assert.equal(page.status, 200);
   const apiToken = /(tb_[0-9a-f]+)/.exec(page.text)[1];
+  const cookie = page.setCookie.split(";")[0];
 
   // The verify page links straight into tool selection with the token.
   assert.ok(page.text.includes(`/tools#token=${apiToken}`), "verify page links to /tools with the token");
@@ -215,8 +225,8 @@ test("new magic-link user gets calories enabled by default, exactly once", async
   assert.equal((await client.mcpList(apiToken)).length, 10);
 
   // The user changes their mind: calories off, tasks on.
-  await client.req("PATCH", "/api/v1/modules", { token: apiToken, body: { key: "calories", enabled: false } });
-  await client.req("PATCH", "/api/v1/modules", { token: apiToken, body: { key: "tasks", enabled: true } });
+  await client.req("PATCH", "/api/v1/modules", { session: cookie, body: { key: "calories", enabled: false } });
+  await client.req("PATCH", "/api/v1/modules", { session: cookie, body: { key: "tasks", enabled: true } });
 
   // Second sign-in for the same email: toggles must NOT be reset.
   await raw(app, "POST", "/auth/magic-link", { body: { email: "fresh@example.com" } });

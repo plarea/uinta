@@ -278,6 +278,7 @@ export async function getRecentErrors(db, { sinceHours = 24, name = null, userId
   const since = new Date(Date.now() - sinceHours * 60 * 60 * 1000).toISOString();
   let sql = `SELECT id, request_id, ts, user_id, surface, name, module, status, duration_ms, error_code, error_message
                FROM core_request_log WHERE ts >= ? AND ${ERROR_PREDICATE}`;
+  /** @type {Array<string | number>} */
   const args = [since];
   if (name) { sql += " AND name = ?"; args.push(name); }
   if (userId !== null && userId !== undefined) { sql += " AND user_id = ?"; args.push(userId); }
