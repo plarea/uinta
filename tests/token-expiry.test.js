@@ -19,6 +19,7 @@ import { MAGIC_LINK_TOKEN_TTL_DAYS } from "../src/core/magic-links.js";
 import { createSession } from "../src/core/sessions.js";
 import { createMemoryKv } from "../src/local/kv-stub.js";
 import { all, run } from "../src/core/db.js";
+import { setSetting } from "../src/core/observability.js";
 import { createApp, registry } from "../src/index.js";
 
 const { createOAuthProvider } = await import("../src/oauth.js");
@@ -32,6 +33,8 @@ const FUTURE = () => new Date(Date.now() + 60 * 60 * 1000).toISOString();
 async function harness() {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
+  // Signups are closed by default (#47); these tests create accounts.
+  await setSetting(db, "signups_enabled", "true");
   const sent = [];
   const env = {
     DB: db,

@@ -16,7 +16,10 @@ import { setup } from "./helpers.js";
 import { all } from "../src/core/db.js";
 import { sendMagicLinkEmail } from "../src/core/magic-links.js";
 import { sendInviteEmail } from "../src/core/invites.js";
+import { testOutboxEnabled } from "../src/core/test-outbox.js";
 import { renderTemplate } from "../scripts/render-wrangler.mjs";
+
+const STAGING = "https://staging.toolbox.txe.app";
 
 async function raw(app, method, path, { body, headers = {} } = {}) {
   const h = { ...headers };
@@ -54,7 +57,7 @@ test("mail senders store nothing without TEST_OUTBOX", async () => {
 
 test("with TEST_OUTBOX=1 both senders store a copy", async () => {
   const { db } = await setup();
-  const env = { TEST_OUTBOX: "1" };
+  const env = { TEST_OUTBOX: "1", APP_BASE_URL: STAGING };
   await sendMagicLinkEmail(env, "one@example.com", "https://staging.example/auth/verify?token=ml_abc", db);
   await sendInviteEmail(env, "two@example.com", "https://staging.example/invite/inv_abc", db);
   const rows = await all(db, "SELECT to_email, subject, body FROM core_test_outbox ORDER BY created_at ASC");
@@ -67,7 +70,7 @@ test("with TEST_OUTBOX=1 both senders store a copy", async () => {
 });
 
 test("outbox route serves the latest message per address, 404 when empty, 400 without email", async () => {
-  const { app } = await setup({ env: { TEST_OUTBOX: "1" } });
+  const { app } = await setup({ env: { TEST_OUTBOX: "1", APP_BASE_URL: STAGING } });
   const empty = await raw(app, "GET", "/__test__/outbox?email=none@example.com");
   assert.equal(empty.status, 404);
   const noEmail = await raw(app, "GET", "/__test__/outbox");
@@ -83,7 +86,7 @@ test("outbox route serves the latest message per address, 404 when empty, 400 wi
 });
 
 test("full login flow through the outbox: request, read, verify, session works", async () => {
-  const { app } = await setup({ env: { TEST_OUTBOX: "1", APP_BASE_URL: "http://test" } });
+  const { app } = await setup({ env: { TEST_OUTBOX: "1", APP_BASE_URL: "http://localhost:8791" } });
   const email = "smoke@toolbox.txe.app";
   const req = await raw(app, "POST", "/auth/magic-link", { body: { email } });
   assert.equal(req.status, 200);
@@ -115,6 +118,69 @@ test("full login flow through the outbox: request, read, verify, session works",
   assert.equal(account.json.email, email);
 });
 
+// ---------- runtime guard (issue #55) ----------
+// TEST_OUTBOX=1 alone is not enough: a dashboard var or `wrangler secret`
+// would bypass the production render guard. The outbox also requires a
+// staging/local APP_BASE_URL.
+
+test("testOutboxEnabled: requires TEST_OUTBOX=1 AND a staging/local APP_BASE_URL", () => {
+  const on = (env) => testOutboxEnabled(env);
+  // Allowed origins.
+  assert.equal(on({ TEST_OUTBOX: "1", APP_BASE_URL: STAGING }), true);
+  assert.equal(on({ TEST_OUTBOX: "1", APP_BASE_URL: `${STAGING}/` }), true);
+  assert.equal(on({ TEST_OUTBOX: "1", APP_BASE_URL: "http://localhost:8791" }), true);
+  assert.equal(on({ TEST_OUTBOX: "1", APP_BASE_URL: "http://127.0.0.1:8791/" }), true);
+  // Production, unset, empty, malformed and look-alike origins are refused.
+  for (const url of [
+    undefined, "", "   ", "not a url",
+    "https://toolbox.txe.app", "https://toolbox.txe.app/", "HTTPS://TOOLBOX.TXE.APP",
+    "http://staging.toolbox.txe.app", "https://staging.toolbox.txe.app.evil.com",
+    "https://evil.com/staging.toolbox.txe.app", "http://localhost.evil.com",
+    "https://localhost@toolbox.txe.app", "https://staging.toolbox.txe.app@evil.com",
+    "https://example.com",
+  ]) {
+    assert.equal(on({ TEST_OUTBOX: "1", APP_BASE_URL: url }), false, `APP_BASE_URL=${url}`);
+  }
+  // A good origin without TEST_OUTBOX=1 stays off.
+  assert.equal(on({ APP_BASE_URL: STAGING }), false);
+  assert.equal(on({ TEST_OUTBOX: "0", APP_BASE_URL: STAGING }), false);
+  assert.equal(on(undefined), false);
+});
+
+for (const [label, appBaseUrl] of [
+  ["no APP_BASE_URL", undefined],
+  ["the production APP_BASE_URL", "https://toolbox.txe.app"],
+  ["the production APP_BASE_URL with a trailing slash", "https://toolbox.txe.app/"],
+]) {
+  test(`TEST_OUTBOX=1 with ${label}: route 404s and nothing is recorded`, async () => {
+    const env = { TEST_OUTBOX: "1" };
+    if (appBaseUrl) env.APP_BASE_URL = appBaseUrl;
+    const { app, db, client, tokens } = await setup({ env });
+    const email = "victim@example.com";
+    const req = await raw(app, "POST", "/auth/magic-link", { body: { email } });
+    assert.equal(req.status, 200);
+    // Even authenticated, the route is not registered: plain 404.
+    const got = await client.req("GET", `/__test__/outbox?email=${encodeURIComponent(email)}`, { token: tokens.a });
+    assert.equal(got.status, 404);
+    assert.equal(got.json.error.code, "route_not_found");
+    assert.equal(await outboxCount(db), 0);
+    // The senders called directly record nothing either.
+    await sendMagicLinkEmail(env, "direct@example.com", "https://x.example/auth/verify?token=x", db);
+    await sendInviteEmail(env, "direct2@example.com", "https://x.example/invite/x", db);
+    assert.equal(await outboxCount(db), 0);
+  });
+}
+
+test("TEST_OUTBOX=1 with the staging origin: route serves the link and the sender records it", async () => {
+  const { app, db } = await setup({ env: { TEST_OUTBOX: "1", APP_BASE_URL: STAGING } });
+  const email = "stage@example.com";
+  await raw(app, "POST", "/auth/magic-link", { body: { email } });
+  assert.equal(await outboxCount(db), 1);
+  const got = await raw(app, "GET", `/__test__/outbox?email=${encodeURIComponent(email)}`);
+  assert.equal(got.status, 200);
+  assert.ok(got.json.body.includes(`${STAGING}/auth/verify?token=ml_`));
+});
+
 // ---------- the production-render guard ----------
 
 const prodTemplate = readFileSync(new URL("../wrangler.toml.template", import.meta.url), "utf8");
@@ -139,4 +205,33 @@ test("rendering production with the guard passes; the guard trips on the staging
 
 test("render fails on unresolved placeholders", () => {
   assert.throws(() => renderTemplate(prodTemplate, { D1_DATABASE_ID: "x" }), /unresolved placeholder/);
+});
+
+// ---------- workers.dev entry points (issue #54) ----------
+// The staging template has always set workers_dev = false; production
+// must too, or the Worker also serves at toolbox.<account>.workers.dev
+// — a second entry point where APP_BASE_URL and the OAuth resource
+// point at toolbox.txe.app. preview_urls = false closes the per-version
+// URLs the same way. These guards keep the settings from silently
+// disappearing from the templates again.
+
+const committedConfig = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+
+test("production template and committed wrangler.toml disable workers.dev and preview URLs", () => {
+  for (const [label, text] of [["wrangler.toml.template", prodTemplate], ["wrangler.toml", committedConfig]]) {
+    assert.ok(text.includes("workers_dev = false"), `${label} must set workers_dev = false`);
+    assert.ok(text.includes("preview_urls = false"), `${label} must set preview_urls = false`);
+  }
+  assert.ok(stagingTemplate.includes("workers_dev = false"),
+    "staging template must keep workers_dev = false");
+});
+
+test("rendered production and staging configs keep the workers.dev settings", () => {
+  const prod = renderTemplate(prodTemplate,
+    { D1_DATABASE_ID: "d1-id", KV_NAMESPACE_ID: "kv-id" }, { forbid: "TEST_OUTBOX" });
+  assert.ok(prod.includes("workers_dev = false"), "production render must keep workers_dev = false");
+  assert.ok(prod.includes("preview_urls = false"), "production render must keep preview_urls = false");
+  const staging = renderTemplate(stagingTemplate,
+    { STAGING_D1_DATABASE_ID: "d1-id", STAGING_KV_NAMESPACE_ID: "kv-id" });
+  assert.ok(staging.includes("workers_dev = false"), "staging render must keep workers_dev = false");
 });

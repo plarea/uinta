@@ -15,8 +15,37 @@
 //   4. the flag's default_enabled
 // Unknown flag keys evaluate to false.
 
-import { all, first, run } from "./db.js";
+import { all, batch, first, run } from "./db.js";
 import { badRequest, HttpError, jsonResponse, notFound } from "./errors.js";
+import { PAGE_LIMIT_MAX, pageParams, nextCursor } from "./pagination.js";
+
+// ---------- flag definitions (cached) ----------
+
+// Flag DEFINITIONS (the core_flags rows) are read on every
+// authenticated request through effectiveFlags(), so they are cached
+// per isolate with a short TTL (issue #51 / M8), keyed by the db
+// handle like the settings cache in observability.js. Only the
+// definitions are cached — never the per-user targets or group
+// memberships, which are read fresh on every evaluation, so a
+// targeting change for a user is never served stale. A definition
+// change made outside this isolate's admin paths can lag by at most
+// FLAG_DEFS_CACHE_TTL_MS; the admin write paths below invalidate the
+// entry immediately on flag create / update / delete.
+export const FLAG_DEFS_CACHE_TTL_MS = 30_000;
+const flagDefsCache = new WeakMap(); // db -> { value, expiresAt }
+
+export function invalidateFlagDefinitions(db) {
+  flagDefsCache.delete(db);
+}
+
+async function getFlagDefinitions(db) {
+  const now = Date.now();
+  const hit = flagDefsCache.get(db);
+  if (hit && hit.expiresAt > now) return hit.value;
+  const rows = await all(db, "SELECT * FROM core_flags ORDER BY key");
+  flagDefsCache.set(db, { value: rows, expiresAt: now + FLAG_DEFS_CACHE_TTL_MS });
+  return rows;
+}
 
 // ---------- evaluation ----------
 
@@ -70,6 +99,10 @@ const RELEVANT_WHERE = `
           (SELECT group_id FROM core_group_members WHERE user_id = ?))`;
 
 export async function isEnabled(db, flagKey, userId) {
+  // Deliberately NOT served from the definitions cache: isEnabled is
+  // a precise single-flag read used outside the request pipeline
+  // (tests, one-off checks), so it always reflects the database.
+  // The pipeline path is effectiveFlags() below.
   const flag = await first(db, "SELECT * FROM core_flags WHERE key = ?", flagKey);
   if (!flag) return false;
   const targets = await all(
@@ -83,7 +116,7 @@ export async function isEnabled(db, flagKey, userId) {
 
 // Every defined flag resolved for one user: { <key>: true|false }.
 export async function effectiveFlags(db, userId) {
-  const flags = await all(db, "SELECT * FROM core_flags ORDER BY key");
+  const flags = await getFlagDefinitions(db);
   if (flags.length === 0) return {};
   const targets = await all(
     db,
@@ -128,7 +161,18 @@ function targetShape(t) {
   };
 }
 
-export async function listFlagsWithTargets(db) {
+// Bounded like every list (A8, #78): the page window applies to
+// FLAGS (each returned whole, with all its targets), so the flag ids
+// are paged first and the join runs over just that page.
+export async function listFlagsWithTargets(db, page = {}) {
+  const { limit, offset } = pageParams(page);
+  const flagIds = await all(
+    db,
+    "SELECT id FROM core_flags ORDER BY key LIMIT ? OFFSET ?",
+    limit, offset,
+  );
+  if (flagIds.length === 0) return [];
+  const ids = flagIds.map((r) => r.id);
   const rows = await all(
     db,
     `SELECT f.id AS f_id, f.key, f.description, f.default_enabled,
@@ -139,7 +183,9 @@ export async function listFlagsWithTargets(db) {
        LEFT JOIN core_flag_targets t ON t.flag_id = f.id
        LEFT JOIN core_users u ON u.id = t.user_id
        LEFT JOIN core_groups g ON g.id = t.group_id
+      WHERE f.id IN (${ids.map(() => "?").join(",")})
       ORDER BY f.key, t.id`,
+    ...ids,
   );
   const flags = [];
   const byId = new Map();
@@ -250,7 +296,12 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
 
   // ----- flags -----
   if (path === "/api/v1/admin/flags" && request.method === "GET") {
-    return jsonResponse(200, { flags: await listFlagsWithTargets(db) });
+    const page = pageParams({
+      limit: url.searchParams.get("limit") ?? undefined,
+      cursor: url.searchParams.get("cursor") ?? undefined,
+    });
+    const flags = await listFlagsWithTargets(db, page);
+    return jsonResponse(200, { flags, next_cursor: nextCursor(flags.length, page) });
   }
   if (path === "/api/v1/admin/flags" && request.method === "POST") {
     const body = await readJson(request);
@@ -276,6 +327,7 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
       "INSERT INTO core_flags (key, description, default_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
       body.key, description, defaultEnabled ? 1 : 0, now, now,
     );
+    invalidateFlagDefinitions(db);
     const flag = await first(db, "SELECT * FROM core_flags WHERE id = ?", res.meta.last_row_id);
     return jsonResponse(201, { flag: { ...flagShape(flag), targets: [] } });
   }
@@ -351,7 +403,10 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
     } else {
       throw badRequest("target_type must be 'user', 'group', or 'percent'");
     }
-    const flags = await listFlagsWithTargets(db);
+    // Internal re-read after a mutation: it looks one flag up in the
+    // list, so it takes the widest page explicitly rather than the
+    // list default (A8, #78).
+    const flags = await listFlagsWithTargets(db, { limit: PAGE_LIMIT_MAX });
     return jsonResponse(200, { flag: flags.find((f) => f.id === flag.id) });
   }
 
@@ -392,14 +447,22 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
       "UPDATE core_flags SET description = ?, default_enabled = ?, updated_at = ? WHERE id = ?",
       description, defaultEnabled ? 1 : 0, new Date().toISOString(), flag.id,
     );
-    const flags = await listFlagsWithTargets(db);
+    invalidateFlagDefinitions(db);
+    // Internal re-read after a mutation: it looks one flag up in the
+    // list, so it takes the widest page explicitly rather than the
+    // list default (A8, #78).
+    const flags = await listFlagsWithTargets(db, { limit: PAGE_LIMIT_MAX });
     return jsonResponse(200, { flag: flags.find((f) => f.id === flag.id) });
   }
   if (flagIdMatch && request.method === "DELETE") {
     const flag = await flagById(db, decodeURIComponent(flagIdMatch[1]));
     if (!flag) throw notFound("flag_not_found", "flag not found");
-    await run(db, "DELETE FROM core_flag_targets WHERE flag_id = ?", flag.id);
-    await run(db, "DELETE FROM core_flags WHERE id = ?", flag.id);
+    // The flag and its targets are deleted together, atomically (A6, #59).
+    await batch(db, [
+      db.prepare("DELETE FROM core_flag_targets WHERE flag_id = ?").bind(flag.id),
+      db.prepare("DELETE FROM core_flags WHERE id = ?").bind(flag.id),
+    ]);
+    invalidateFlagDefinitions(db);
     return jsonResponse(200, { ok: true });
   }
 
@@ -469,10 +532,13 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
     const group = await groupById(db, decodeURIComponent(groupIdMatch[1]));
     if (!group) throw notFound("group_not_found", "group not found");
     // Deleting a group removes its memberships and every flag target
-    // that points at it (spec); the flags themselves survive.
-    await run(db, "DELETE FROM core_flag_targets WHERE target_type = 'group' AND group_id = ?", group.id);
-    await run(db, "DELETE FROM core_group_members WHERE group_id = ?", group.id);
-    await run(db, "DELETE FROM core_groups WHERE id = ?", group.id);
+    // that points at it (spec); the flags themselves survive. All
+    // three deletes commit together or not at all (A6, #59).
+    await batch(db, [
+      db.prepare("DELETE FROM core_flag_targets WHERE target_type = 'group' AND group_id = ?").bind(group.id),
+      db.prepare("DELETE FROM core_group_members WHERE group_id = ?").bind(group.id),
+      db.prepare("DELETE FROM core_groups WHERE id = ?").bind(group.id),
+    ]);
     return jsonResponse(200, { ok: true });
   }
 

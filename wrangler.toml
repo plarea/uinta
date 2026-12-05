@@ -5,6 +5,17 @@ compatibility_date = "2025-11-01"
 # (client ID metadata documents are fetched from public URLs only).
 compatibility_flags = ["global_fetch_strictly_public"]
 
+# The workers.dev subdomain is disabled for production: the custom
+# domain is the only way in. Without this, the Worker would also serve
+# at toolbox.<account>.workers.dev, where APP_BASE_URL and the OAuth
+# resource still point at toolbox.txe.app and cookies would be set for
+# the workers.dev host (issue #54). preview_urls = false closes the
+# per-version URLs (<version>-toolbox.<account>.workers.dev) the same
+# way; left unset, Wrangler keeps any existing Version URL setting
+# instead of following workers_dev.
+workers_dev = false
+preview_urls = false
+
 # Public route for the suite. The existing calorie service keeps its own
 # domain; Toolbox deploys in parallel and does not touch it.
 routes = [
@@ -12,23 +23,23 @@ routes = [
 ]
 
 # One D1 database for the whole suite. Tables are prefixed per tool module
-# (core_, cal_, task_, exp_, maint_). One-time setup: run
-#   npm run setup:infra
-# which creates the database if needed and replaces the placeholder below
-# with the real database_id (see docs/infrastructure.md). Migrations live
-# in migrations/ and are applied by the setup script and the deploy
-# workflow (or manually: wrangler d1 migrations apply toolbox --remote).
+# (core_, cal_, task_, exp_, maint_). The database is declared in Terraform
+# (infra/); the ids in this file are placeholders for local dev, and CI
+# renders the real config from wrangler.toml.template with the ids from
+# Terraform state (see docs/infrastructure.md). Migrations live in
+# migrations/ and are applied by the deploy workflow (or manually:
+# wrangler d1 migrations apply toolbox --remote).
 [[d1_databases]]
 binding = "DB"
 database_name = "toolbox"
-database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID" # <-- replace after `wrangler d1 create toolbox`
+database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID" # placeholder; local dev only
 migrations_dir = "migrations"
 
 # OAuth grant/token storage for @cloudflare/workers-oauth-provider
 # (src/oauth.js). Like database_id above, the id committed here is a
-# placeholder: the real namespace id is resolved at deploy time from
-# the namespace titled "toolbox-oauth" (scripts/setup-infra.sh creates
-# it; the deploy workflow patches this value in the runner's copy).
+# placeholder: the namespace "toolbox-oauth" is declared in Terraform and
+# its real id is rendered into the runner's copy of this file at deploy
+# time.
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "REPLACE_WITH_REAL_KV_NAMESPACE_ID"

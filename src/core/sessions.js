@@ -19,6 +19,7 @@
 
 import { all, first, run } from "./db.js";
 import { sha256Hex } from "./auth.js";
+import { pageParams } from "./pagination.js";
 
 export const SESSION_COOKIE = "tb_session";
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -111,14 +112,17 @@ export async function resolveSession(db, request) {
 
 // A user's live sessions (not revoked, not expired), newest first, for
 // the account page. Only id and timestamps are selected — the token
-// hash never leaves this module.
-export async function listUserSessions(db, userId) {
+// hash never leaves this module. Bounded like every list (A8, #78):
+// pageParams applies the shared default 50 / max 200 window.
+export async function listUserSessions(db, userId, page = {}) {
+  const { limit, offset } = pageParams(page);
   const rows = await all(
     db,
     `SELECT id, created_at, expires_at FROM core_sessions
       WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
-      ORDER BY created_at DESC, id DESC`,
-    userId, new Date().toISOString(),
+      ORDER BY created_at DESC, id DESC
+      LIMIT ? OFFSET ?`,
+    userId, new Date().toISOString(), limit, offset,
   );
   return rows.map((r) => ({ id: r.id, created_at: r.created_at, expires_at: r.expires_at }));
 }

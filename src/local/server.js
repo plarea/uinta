@@ -20,6 +20,7 @@ createServer(async (req, res) => {
   const body = chunks.length ? Buffer.concat(chunks) : undefined;
   const request = new Request(`http://localhost:${port}${req.url}`, {
     method: req.method,
+    // @ts-expect-error — issue #63: Node's IncomingHttpHeaders bridged to the Workers HeadersInit shape on purpose in the local dev server.
     headers: req.headers,
     body: ["GET", "HEAD"].includes(req.method) ? undefined : body,
   });

@@ -5,7 +5,10 @@
 //   1. The browser session, when the user is signed in (the session
 //      cookie rides along on same-origin fetches automatically; the
 //      page never reads or writes it directly).
-//   2. A bearer token pasted into the form.
+//   2. A bearer token pasted into the form. A token is READ-ONLY here
+//      (issue #39): the account endpoints that change things
+//      (PATCH /api/v1/modules, /api/v1/tokens) accept the browser
+//      session only.
 // A pasted token is kept in a JS variable only — never stored
 // anywhere, and never read from the URL (no token ever travels in a
 // URL or fragment: history and sync would keep it). Without a session
@@ -28,10 +31,12 @@ appear in your assistant's tool list and their data endpoints open up;
 disabled modules are completely hidden. You can change this at any
 time.</p>
 <div id="auth">
-<p>If you are signed in on this browser, your tools load automatically.
-Otherwise paste the access token from your sign-in page. It is kept in
-this page's memory only — never stored, never sent anywhere except the
-Toolbox API.</p>
+<p>If you are signed in on this browser, your tools load automatically
+and you can change them here. A pasted access token can only
+<em>view</em> your modules: turning modules on or off and creating or
+revoking tokens need a signed-in browser (<a href="/connect">sign in</a>).
+A pasted token is kept in this page's memory only — never stored, never
+sent anywhere except the Toolbox API.</p>
 <label class="field"><span>Access token</span>
 <input id="token" type="text" size="60" autocomplete="off" spellcheck="false" class="mono"></label>
 <p><button id="load" type="button">Load my tools</button></p>

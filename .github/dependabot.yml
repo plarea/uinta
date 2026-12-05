@@ -1,0 +1,15 @@
+# Dependabot (M6, #49): keep the SHA-pinned GitHub Actions and the
+# npm dependencies current. Dependabot's github-actions updates
+# rewrite the pinned commit SHAs and their version comments, which is
+# what makes SHA pinning maintainable instead of a one-time snapshot.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
