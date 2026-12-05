@@ -323,7 +323,7 @@ this file, this section is the correction.
   expired, revoked and accepted tokens all get the same generic error
   page.
 - **Admin.** `core_users.is_admin` is set when the signing-in email
-  matches the `ADMIN_EMAIL` var (at magic-link verify, and on invite
+  matches `ADMIN_EMAIL` (a Worker secret, never committed; at magic-link verify, and on invite
   acceptance). Non-admin users get `404` on every admin surface,
   anonymous callers `401`, and admin is never exposed over MCP. Admin
   settings (`signups_enabled`, `service_paused`, `daily_call_cap`) are

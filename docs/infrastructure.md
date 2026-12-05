@@ -184,7 +184,10 @@ production data and no production secrets.
   guard below meaningless.
 - **Vars.** `APP_BASE_URL` is the staging origin (each deployment is
   its own OAuth resource server; see `docs/tenancy-and-auth.md`),
-  `ADMIN_EMAIL` is the owner's email, and `TEST_OUTBOX=1`.
+  and `TEST_OUTBOX=1`. `ADMIN_EMAIL` (the owner's email) is a Worker
+  secret, set once with `wrangler secret put ADMIN_EMAIL --name
+  toolbox-staging`; it is never committed and never appears in deploy
+  logs.
 - **Test outbox.** With `TEST_OUTBOX=1`, outgoing mail (magic links,
   invites) is also stored in `core_test_outbox` and
   `GET /__test__/outbox?email=` is registered, so the smoke suite can
