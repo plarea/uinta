@@ -16,49 +16,16 @@
 import { all, batch, first, run } from "../../core/db.js";
 import { badRequest, notFound, HttpError } from "../../core/errors.js";
 import { sha256Hex } from "../../core/auth.js";
-import { addDays, addMonths, addYears, denverDate, isValidDateStr } from "../../core/time.js";
+import { addDays, addMonths, addYears, denverDate } from "../../core/time.js";
+import { validateArgs } from "../../core/validate.js";
 
 const INTERVAL_UNITS = ["day", "week", "month", "year"];
 
-// ---------- validation helpers ----------
-
-function requireText(v, field) {
-  if (typeof v !== "string" || v.trim() === "") throw badRequest(`${field} must be non-empty`);
-  return v;
-}
-
-function optionalText(v, field) {
-  if (v === undefined) return undefined;
-  if (v !== null && typeof v !== "string") throw badRequest(`${field} must be a string or null`);
-  return v;
-}
-
-function requireDate(v, field) {
-  if (!isValidDateStr(v)) throw badRequest(`${field} must be a YYYY-MM-DD date`);
-  return v;
-}
-
-function optionalDate(v, field) {
-  if (v === undefined) return undefined;
-  if (v !== null && !isValidDateStr(v)) throw badRequest(`${field} must be a YYYY-MM-DD date or null`);
-  return v;
-}
-
-function requireIntervalValue(v) {
-  if (!Number.isInteger(v) || v < 1) throw badRequest("interval_value must be an integer >= 1");
-  return v;
-}
-
-function requireIntervalUnit(v) {
-  if (!INTERVAL_UNITS.includes(v)) throw badRequest(`interval_unit must be one of ${INTERVAL_UNITS.join("|")}`);
-  return v;
-}
-
-function optionalCostCents(v) {
-  if (v === undefined) return undefined;
-  if (v !== null && (!Number.isInteger(v) || v < 0)) throw badRequest("cost_cents must be an integer >= 0 or null");
-  return v;
-}
+// Argument validation lives in the shared kernel (core/validate.js,
+// #82): MCP calls are checked against the schemas below in app.js,
+// and the REST wrappers at the bottom run the same schemas over the
+// arguments they build. Handlers only keep stateful rules (an
+// odometer running backwards, a record's task belonging to its asset).
 
 const has = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
@@ -204,9 +171,9 @@ async function createAsset(ctx, args = {}) {
   const idem = await idemLookup(db, user.id, "create_asset", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
-  const name = requireText(args.name, "name");
-  const type = args.type === undefined ? "other" : requireText(args.type, "type");
-  const details = optionalText(args.details, "details") ?? null;
+  const name = args.name;
+  const type = args.type === undefined ? "other" : args.type;
+  const details = args.details ?? null;
 
   const now = new Date().toISOString();
   const asset = { id: crypto.randomUUID(), name, type, details, created_at: now, updated_at: now, deleted_at: null };
@@ -242,9 +209,9 @@ async function updateAsset(ctx, args = {}) {
   const { db, user } = ctx;
   const row = await getAssetRow(db, user.id, args.id);
   const next = { name: row.name, type: row.type, details: row.details };
-  if (has(args, "name")) next.name = requireText(args.name, "name");
-  if (has(args, "type")) next.type = requireText(args.type, "type");
-  if (has(args, "details")) next.details = optionalText(args.details, "details");
+  if (has(args, "name")) next.name = args.name;
+  if (has(args, "type")) next.type = args.type;
+  if (has(args, "details")) next.details = args.details;
 
   const now = new Date().toISOString();
   await run(
@@ -284,11 +251,11 @@ async function createMaintTask(ctx, args = {}) {
   if (idem?.replay) return idem.replay;
 
   const asset = await getAssetRow(db, user.id, args.asset_id);
-  const title = requireText(args.title, "title");
-  const intervalValue = requireIntervalValue(args.interval_value);
-  const intervalUnit = requireIntervalUnit(args.interval_unit);
-  const firstDue = optionalDate(args.first_due_date, "first_due_date") ?? null;
-  const lastCompleted = optionalDate(args.last_completed_date, "last_completed_date") ?? null;
+  const title = args.title;
+  const intervalValue = args.interval_value;
+  const intervalUnit = args.interval_unit;
+  const firstDue = args.first_due_date ?? null;
+  const lastCompleted = args.last_completed_date ?? null;
 
   // Pineapple's next_due semantics: an explicit first due date wins (today
   // or past allowed, for already-due work); else last completed + interval;
@@ -333,12 +300,12 @@ async function updateMaintTask(ctx, args = {}) {
     interval_unit: row.interval_unit,
     next_due: row.next_due,
   };
-  if (has(args, "title")) next.title = requireText(args.title, "title");
-  if (has(args, "interval_value")) next.interval_value = requireIntervalValue(args.interval_value);
-  if (has(args, "interval_unit")) next.interval_unit = requireIntervalUnit(args.interval_unit);
+  if (has(args, "title")) next.title = args.title;
+  if (has(args, "interval_value")) next.interval_value = args.interval_value;
+  if (has(args, "interval_unit")) next.interval_unit = args.interval_unit;
   // Rescheduling is just setting next_due directly; changing the interval
   // alone does not move an existing next_due.
-  if (has(args, "next_due")) next.next_due = requireDate(args.next_due, "next_due");
+  if (has(args, "next_due")) next.next_due = args.next_due;
 
   const now = new Date().toISOString();
   await run(
@@ -390,10 +357,10 @@ async function createRecord(ctx, args = {}) {
   if (idem?.replay) return idem.replay;
 
   const asset = await getAssetRow(db, user.id, args.asset_id);
-  const title = requireText(args.title, "title");
-  const performedAt = requireDate(args.performed_at, "performed_at");
-  const costCents = optionalCostCents(args.cost_cents) ?? null;
-  const notes = optionalText(args.notes, "notes") ?? null;
+  const title = args.title;
+  const performedAt = args.performed_at;
+  const costCents = args.cost_cents ?? null;
+  const notes = args.notes ?? null;
 
   // A record may complete a scheduled task; the task must be the caller's
   // own and belong to the same asset (404 otherwise).
@@ -487,10 +454,7 @@ async function recordMileage(ctx, args = {}) {
   if (idem?.replay) return idem.replay;
 
   const asset = await getAssetRow(db, user.id, args.asset_id);
-  if (!Number.isInteger(args.reading) || args.reading < 0) {
-    throw badRequest("reading must be an integer >= 0");
-  }
-  const recordedOn = args.recorded_on === undefined ? denverDate() : requireDate(args.recorded_on, "recorded_on");
+  const recordedOn = args.recorded_on === undefined ? denverDate() : args.recorded_on;
 
   // Odometers do not run backwards: a new reading below the asset's
   // latest is rejected. (Editing a reading is out of scope for v1.)
@@ -550,10 +514,10 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          idempotency_key: { type: "string" },
-          name: { type: "string" },
-          type: { type: "string" },
-          details: { type: "string" },
+          idempotency_key: { type: "string", maxLength: 128 },
+          name: { type: "string", minLength: 1, maxLength: 200 },
+          type: { type: "string", minLength: 1, maxLength: 100 },
+          details: { type: ["string", "null"], maxLength: 5000 },
         },
         required: ["name"],
       },
@@ -565,7 +529,7 @@ const TOOLS = [
     handler: listAssets,
   },
   {
-    def: { name: "get_asset", description: "Get one asset by id.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+    def: { name: "get_asset", description: "Get one asset by id.", inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] } },
     handler: getAsset,
   },
   {
@@ -575,10 +539,10 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          id: { type: "string" },
-          name: { type: "string" },
-          type: { type: "string" },
-          details: { type: ["string", "null"] },
+          id: { type: "string", maxLength: 128 },
+          name: { type: "string", minLength: 1, maxLength: 200 },
+          type: { type: "string", minLength: 1, maxLength: 100 },
+          details: { type: ["string", "null"], maxLength: 5000 },
         },
         required: ["id"],
       },
@@ -586,7 +550,7 @@ const TOOLS = [
     handler: updateAsset,
   },
   {
-    def: { name: "delete_asset", description: "Soft-delete an asset and its tasks, records, and mileage readings.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+    def: { name: "delete_asset", description: "Soft-delete an asset and its tasks, records, and mileage readings.", inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] } },
     handler: deleteAsset,
   },
   {
@@ -596,13 +560,13 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          idempotency_key: { type: "string" },
-          asset_id: { type: "string" },
-          title: { type: "string" },
-          interval_value: { type: "integer" },
+          idempotency_key: { type: "string", maxLength: 128 },
+          asset_id: { type: "string", maxLength: 128 },
+          title: { type: "string", minLength: 1, maxLength: 200 },
+          interval_value: { type: "integer", minimum: 1 },
           interval_unit: { type: "string", enum: INTERVAL_UNITS },
-          first_due_date: { type: "string" },
-          last_completed_date: { type: "string" },
+          first_due_date: { type: ["string", "null"], format: "date" },
+          last_completed_date: { type: ["string", "null"], format: "date" },
         },
         required: ["asset_id", "title", "interval_value", "interval_unit"],
       },
@@ -616,11 +580,11 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          id: { type: "string" },
-          title: { type: "string" },
-          interval_value: { type: "integer" },
+          id: { type: "string", maxLength: 128 },
+          title: { type: "string", minLength: 1, maxLength: 200 },
+          interval_value: { type: "integer", minimum: 1 },
           interval_unit: { type: "string", enum: INTERVAL_UNITS },
-          next_due: { type: "string" },
+          next_due: { type: "string", format: "date" },
         },
         required: ["id"],
       },
@@ -628,14 +592,14 @@ const TOOLS = [
     handler: updateMaintTask,
   },
   {
-    def: { name: "delete_maintenance_task", description: "Soft-delete a maintenance schedule by id.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+    def: { name: "delete_maintenance_task", description: "Soft-delete a maintenance schedule by id.", inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] } },
     handler: deleteMaintTask,
   },
   {
     def: {
       name: "get_asset_maintenance",
       description: "An asset's maintenance schedules (by next due) and service records (newest first).",
-      inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] },
     },
     handler: getAssetMaintenance,
   },
@@ -646,13 +610,13 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          idempotency_key: { type: "string" },
-          asset_id: { type: "string" },
-          task_id: { type: "string" },
-          title: { type: "string" },
-          performed_at: { type: "string" },
-          cost_cents: { type: "integer" },
-          notes: { type: "string" },
+          idempotency_key: { type: "string", maxLength: 128 },
+          asset_id: { type: "string", maxLength: 128 },
+          task_id: { type: ["string", "null"], maxLength: 128 },
+          title: { type: "string", minLength: 1, maxLength: 200 },
+          performed_at: { type: "string", format: "date" },
+          cost_cents: { type: ["integer", "null"], minimum: 0 },
+          notes: { type: ["string", "null"], maxLength: 5000 },
         },
         required: ["asset_id", "title", "performed_at"],
       },
@@ -670,10 +634,10 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          idempotency_key: { type: "string" },
-          asset_id: { type: "string" },
-          reading: { type: "integer" },
-          recorded_on: { type: "string" },
+          idempotency_key: { type: "string", maxLength: 128 },
+          asset_id: { type: "string", maxLength: 128 },
+          reading: { type: "integer", minimum: 0 },
+          recorded_on: { type: "string", format: "date" },
         },
         required: ["asset_id", "reading"],
       },
@@ -684,7 +648,7 @@ const TOOLS = [
     def: {
       name: "get_mileage",
       description: "An asset's latest mileage reading and reading history, recent first.",
-      inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] },
     },
     handler: getMileage,
   },
@@ -692,20 +656,25 @@ const TOOLS = [
 
 // ---------- REST routes (same operations, same shapes) ----------
 
+// Every wrapper validates the arguments it builds against the same
+// schema the MCP surface enforces (#82), so REST and MCP reject
+// identically.
+const S = (name) => TOOLS.find((t) => t.def.name === name).def.inputSchema;
+
 const ROUTES = [
-  { method: "POST", pattern: /^\/api\/v1\/maintenance\/assets$/, run: (ctx, m, body) => createAsset(ctx, body ?? {}) },
+  { method: "POST", pattern: /^\/api\/v1\/maintenance\/assets$/, run: (ctx, m, body) => createAsset(ctx, validateArgs(S("create_asset"), body ?? {})) },
   { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets$/, run: (ctx) => listAssets(ctx) },
-  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m) => getAsset(ctx, { id: decodeURIComponent(m[1]) }) },
-  { method: "PATCH", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m, body) => updateAsset(ctx, { ...(body ?? {}), id: decodeURIComponent(m[1]) }) },
-  { method: "DELETE", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m) => deleteAsset(ctx, { id: decodeURIComponent(m[1]) }) },
-  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)\/maintenance$/, run: (ctx, m) => getAssetMaintenance(ctx, { id: decodeURIComponent(m[1]) }) },
-  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)\/mileage$/, run: (ctx, m) => getMileage(ctx, { id: decodeURIComponent(m[1]) }) },
+  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m) => getAsset(ctx, validateArgs(S("get_asset"), { id: decodeURIComponent(m[1]) })) },
+  { method: "PATCH", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m, body) => updateAsset(ctx, validateArgs(S("update_asset"), { ...(body ?? {}), id: decodeURIComponent(m[1]) })) },
+  { method: "DELETE", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m) => deleteAsset(ctx, validateArgs(S("delete_asset"), { id: decodeURIComponent(m[1]) })) },
+  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)\/maintenance$/, run: (ctx, m) => getAssetMaintenance(ctx, validateArgs(S("get_asset_maintenance"), { id: decodeURIComponent(m[1]) })) },
+  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)\/mileage$/, run: (ctx, m) => getMileage(ctx, validateArgs(S("get_mileage"), { id: decodeURIComponent(m[1]) })) },
   { method: "GET", pattern: /^\/api\/v1\/maintenance\/due$/, run: (ctx) => getDueMaintenance(ctx) },
-  { method: "POST", pattern: /^\/api\/v1\/maintenance\/tasks$/, run: (ctx, m, body) => createMaintTask(ctx, body ?? {}) },
-  { method: "PATCH", pattern: /^\/api\/v1\/maintenance\/tasks\/([^/]+)$/, run: (ctx, m, body) => updateMaintTask(ctx, { ...(body ?? {}), id: decodeURIComponent(m[1]) }) },
-  { method: "DELETE", pattern: /^\/api\/v1\/maintenance\/tasks\/([^/]+)$/, run: (ctx, m) => deleteMaintTask(ctx, { id: decodeURIComponent(m[1]) }) },
-  { method: "POST", pattern: /^\/api\/v1\/maintenance\/records$/, run: (ctx, m, body) => createRecord(ctx, body ?? {}) },
-  { method: "POST", pattern: /^\/api\/v1\/maintenance\/mileage$/, run: (ctx, m, body) => recordMileage(ctx, body ?? {}) },
+  { method: "POST", pattern: /^\/api\/v1\/maintenance\/tasks$/, run: (ctx, m, body) => createMaintTask(ctx, validateArgs(S("create_maintenance_task"), body ?? {})) },
+  { method: "PATCH", pattern: /^\/api\/v1\/maintenance\/tasks\/([^/]+)$/, run: (ctx, m, body) => updateMaintTask(ctx, validateArgs(S("update_maintenance_task"), { ...(body ?? {}), id: decodeURIComponent(m[1]) })) },
+  { method: "DELETE", pattern: /^\/api\/v1\/maintenance\/tasks\/([^/]+)$/, run: (ctx, m) => deleteMaintTask(ctx, validateArgs(S("delete_maintenance_task"), { id: decodeURIComponent(m[1]) })) },
+  { method: "POST", pattern: /^\/api\/v1\/maintenance\/records$/, run: (ctx, m, body) => createRecord(ctx, validateArgs(S("record_maintenance"), body ?? {})) },
+  { method: "POST", pattern: /^\/api\/v1\/maintenance\/mileage$/, run: (ctx, m, body) => recordMileage(ctx, validateArgs(S("record_mileage"), body ?? {})) },
 ];
 
 export const maintenanceModule = {

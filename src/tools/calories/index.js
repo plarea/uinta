@@ -7,28 +7,19 @@
 import { all, batch, first, run } from "../../core/db.js";
 import { badRequest, notFound, HttpError } from "../../core/errors.js";
 import { sha256Hex } from "../../core/auth.js";
-import { addDays, daysBetween, denverDate, isValidDateStr } from "../../core/time.js";
+import { addDays, daysBetween, denverDate } from "../../core/time.js";
+import { validateArgs } from "../../core/validate.js";
 
 const MEALS = ["breakfast", "lunch", "dinner", "snack"];
 const SOURCES = ["usda", "openfoodfacts", "estimate", "manual", "cache"];
 const GOALS = ["lose", "maintain", "gain"];
 
-// ---------- validation helpers ----------
+// Argument validation lives in the shared kernel (core/validate.js,
+// #82): MCP calls are checked against the schemas below in app.js,
+// and the REST wrappers at the bottom run the same schemas over the
+// arguments they build. Handlers only keep cross-field and stateful
+// rules (range order/span, exactly-one-of q/upc, occurred_at parsing).
 
-function isNum(v) {
-  return typeof v === "number" && Number.isFinite(v);
-}
-function is1dp(v) {
-  return isNum(v) && Math.abs(v * 10 - Math.round(v * 10)) < 1e-9;
-}
-function nutrition(v) {
-  if (!v || typeof v !== "object") throw badRequest("nutrition is required");
-  if (!Number.isInteger(v.kcal) || v.kcal < 0) throw badRequest("kcal must be an integer >= 0");
-  for (const k of ["protein_g", "carbs_g", "fat_g"]) {
-    if (!is1dp(v[k]) || v[k] < 0) throw badRequest(`${k} must be a number >= 0 with max 1 decimal place`);
-  }
-  return { kcal: v.kcal, protein_g: v.protein_g, carbs_g: v.carbs_g, fat_g: v.fat_g };
-}
 function round1(v) {
   return Math.round(v * 10) / 10;
 }
@@ -115,8 +106,9 @@ async function entriesForDate(db, userId, date) {
   return rows.map(entryFromRow);
 }
 
+// Cross-field range rules only; the kernel has already established
+// that from/to are real YYYY-MM-DD dates.
 function validateRange(from, to) {
-  if (!isValidDateStr(from) || !isValidDateStr(to)) throw badRequest("from and to must be YYYY-MM-DD dates");
   if (from > to) throw badRequest("from must be <= to");
   if (daysBetween(from, to) > 365) throw badRequest("range span must be <= 366 days");
 }
@@ -171,23 +163,15 @@ async function logEntry(ctx, args) {
   const idem = await idemLookup(db, user.id, "log_entry", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
-  if (typeof args.description !== "string" || args.description.trim() === "") {
-    throw badRequest("description must be non-empty");
-  }
-  if (!MEALS.includes(args.meal)) throw badRequest(`meal must be one of ${MEALS.join("|")}`);
-  if (!SOURCES.includes(args.source)) throw badRequest(`source must be one of ${SOURCES.join("|")}`);
-  if (!isNum(args.quantity) || args.quantity <= 0) throw badRequest("quantity must be a number > 0");
-  if (typeof args.serving_label !== "string" || args.serving_label.trim() === "") {
-    throw badRequest("serving_label must be non-empty");
-  }
-  const nut = nutrition(args.nutrition);
+  const nut = args.nutrition;
 
+  // occurred_at is a timestamp, not a schema-expressible date: it is
+  // parsed (and normalized) here.
   let occurredAt = args.occurred_at ?? new Date().toISOString();
   if (Number.isNaN(new Date(occurredAt).getTime())) throw badRequest("occurred_at must be RFC 3339");
   occurredAt = new Date(occurredAt).toISOString();
 
   let date = args.date;
-  if (date !== undefined && !isValidDateStr(date)) throw badRequest("date must be YYYY-MM-DD");
   if (date === undefined) date = denverDate(new Date(occurredAt));
 
   const now = new Date().toISOString();
@@ -238,7 +222,6 @@ async function logEntry(ctx, args) {
 async function getToday(ctx, args = {}) {
   const { db, user } = ctx;
   const date = args.date ?? denverDate();
-  if (!isValidDateStr(date)) throw badRequest("date must be YYYY-MM-DD");
   return {
     status: 200,
     body: { day: await dayTotals(db, user.id, date), entries: await entriesForDate(db, user.id, date) },
@@ -298,11 +281,7 @@ async function logWeight(ctx, args = {}) {
   const idem = await idemLookup(db, user.id, "log_weight", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
-  if (!is1dp(args.weight_lb) || args.weight_lb <= 0) {
-    throw badRequest("weight_lb must be a number > 0 with max 1 decimal place");
-  }
   const date = args.date ?? denverDate();
-  if (!isValidDateStr(date)) throw badRequest("date must be YYYY-MM-DD");
 
   const existing = await first(db, "SELECT * FROM cal_weights WHERE user_id = ? AND date = ?", user.id, date);
   const now = new Date().toISOString();
@@ -351,17 +330,6 @@ async function getSettings(ctx) {
 async function updateTarget(ctx, args = {}) {
   const { db, user } = ctx;
   const has = (k) => Object.prototype.hasOwnProperty.call(args, k);
-  if (has("target_kcal") && args.target_kcal !== null &&
-      (!Number.isInteger(args.target_kcal) || args.target_kcal <= 0)) {
-    throw badRequest("target_kcal must be an integer > 0 or null");
-  }
-  if (has("target_protein_g") && args.target_protein_g !== null &&
-      (!is1dp(args.target_protein_g) || args.target_protein_g < 0)) {
-    throw badRequest("target_protein_g must be a number >= 0 or null");
-  }
-  if (has("goal") && args.goal !== null && !GOALS.includes(args.goal)) {
-    throw badRequest(`goal must be one of ${GOALS.join("|")} or null`);
-  }
   const cur = await getSettingsRow(db, user.id);
   const next = {
     target_kcal: has("target_kcal") ? args.target_kcal : cur.target_kcal,
@@ -417,9 +385,9 @@ async function searchFood(ctx, args = {}) {
   const hasQ = typeof args.q === "string" && args.q.trim() !== "";
   const hasUpc = typeof args.upc === "string" && args.upc.trim() !== "";
   if (hasQ === hasUpc) throw badRequest("exactly one of q or upc is required");
-  let limit = args.limit ?? 5;
-  if (!Number.isInteger(limit) || limit < 1) throw badRequest("limit must be a positive integer");
-  limit = Math.min(limit, 10);
+  // The kernel has established limit is an integer >= 1; the cap is a
+  // result-size policy, not a validation failure, so it stays here.
+  const limit = Math.min(args.limit ?? 5, 10);
 
   // 1) foods_cache first.
   let cacheRows;
@@ -464,9 +432,9 @@ const NUT_SCHEMA = {
   type: "object",
   properties: {
     kcal: { type: "integer", minimum: 0 },
-    protein_g: { type: "number", minimum: 0 },
-    carbs_g: { type: "number", minimum: 0 },
-    fat_g: { type: "number", minimum: 0 },
+    protein_g: { type: "number", minimum: 0, multipleOf: 0.1 },
+    carbs_g: { type: "number", minimum: 0, multipleOf: 0.1 },
+    fat_g: { type: "number", minimum: 0, multipleOf: 0.1 },
   },
   required: ["kcal", "protein_g", "carbs_g", "fat_g"],
 };
@@ -479,18 +447,18 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          idempotency_key: { type: "string" },
-          date: { type: "string" },
-          occurred_at: { type: "string" },
+          idempotency_key: { type: "string", maxLength: 128 },
+          date: { type: "string", format: "date" },
+          occurred_at: { type: "string", maxLength: 64 },
           meal: { type: "string", enum: MEALS },
-          description: { type: "string" },
+          description: { type: "string", minLength: 1, maxLength: 500 },
           quantity: { type: "number", exclusiveMinimum: 0 },
-          serving_label: { type: "string" },
+          serving_label: { type: "string", minLength: 1, maxLength: 200 },
           nutrition: NUT_SCHEMA,
           source: { type: "string", enum: SOURCES },
-          upc: { type: "string" },
-          food_ref: { type: "string" },
-          note: { type: "string" },
+          upc: { type: ["string", "null"], maxLength: 64 },
+          food_ref: { type: ["string", "null"], maxLength: 256 },
+          note: { type: ["string", "null"], maxLength: 1000 },
         },
         required: ["meal", "description", "quantity", "serving_label", "nutrition", "source"],
       },
@@ -498,23 +466,23 @@ const TOOLS = [
     handler: logEntry,
   },
   {
-    def: { name: "get_today", description: "Day totals + entries. Optional date override.", inputSchema: { type: "object", properties: { date: { type: "string" } } } },
+    def: { name: "get_today", description: "Day totals + entries. Optional date override.", inputSchema: { type: "object", properties: { date: { type: "string", format: "date" } } } },
     handler: getToday,
   },
   {
-    def: { name: "get_range", description: "Totals per day + entries for an inclusive date range (max 366d).", inputSchema: { type: "object", properties: { from: { type: "string" }, to: { type: "string" } }, required: ["from", "to"] } },
+    def: { name: "get_range", description: "Totals per day + entries for an inclusive date range (max 366d).", inputSchema: { type: "object", properties: { from: { type: "string", format: "date" }, to: { type: "string", format: "date" } }, required: ["from", "to"] } },
     handler: getRange,
   },
   {
-    def: { name: "search_food", description: "Find food candidates by q or upc. Never logs anything.", inputSchema: { type: "object", properties: { q: { type: "string" }, upc: { type: "string" }, limit: { type: "integer" } } } },
+    def: { name: "search_food", description: "Find food candidates by q or upc. Never logs anything.", inputSchema: { type: "object", properties: { q: { type: "string", maxLength: 500 }, upc: { type: "string", maxLength: 64 }, limit: { type: "integer", minimum: 1 } } } },
     handler: searchFood,
   },
   {
-    def: { name: "log_weight", description: "Log weight for a date (upsert).", inputSchema: { type: "object", properties: { idempotency_key: { type: "string" }, date: { type: "string" }, weight_lb: { type: "number", exclusiveMinimum: 0 } }, required: ["weight_lb"] } },
+    def: { name: "log_weight", description: "Log weight for a date (upsert).", inputSchema: { type: "object", properties: { idempotency_key: { type: "string", maxLength: 128 }, date: { type: "string", format: "date" }, weight_lb: { type: "number", exclusiveMinimum: 0, multipleOf: 0.1 } }, required: ["weight_lb"] } },
     handler: logWeight,
   },
   {
-    def: { name: "get_weights", description: "List logged weights for an inclusive date range (max 366d).", inputSchema: { type: "object", properties: { from: { type: "string" }, to: { type: "string" } }, required: ["from", "to"] } },
+    def: { name: "get_weights", description: "List logged weights for an inclusive date range (max 366d).", inputSchema: { type: "object", properties: { from: { type: "string", format: "date" }, to: { type: "string", format: "date" } }, required: ["from", "to"] } },
     handler: getWeights,
   },
   {
@@ -522,7 +490,7 @@ const TOOLS = [
     handler: undoLast,
   },
   {
-    def: { name: "delete_entry", description: "Soft-delete an entry by id.", inputSchema: { type: "object", properties: { entry_id: { type: "string" } }, required: ["entry_id"] } },
+    def: { name: "delete_entry", description: "Soft-delete an entry by id.", inputSchema: { type: "object", properties: { entry_id: { type: "string", maxLength: 128 } }, required: ["entry_id"] } },
     handler: deleteEntry,
   },
   {
@@ -530,24 +498,32 @@ const TOOLS = [
     handler: getSettings,
   },
   {
-    def: { name: "update_target", description: "Partially update target_kcal, target_protein_g, goal. Null clears.", inputSchema: { type: "object", properties: { target_kcal: { type: ["integer", "null"] }, target_protein_g: { type: ["number", "null"] }, goal: { type: ["string", "null"], enum: [...GOALS, null] } } } },
+    def: { name: "update_target", description: "Partially update target_kcal, target_protein_g, goal. Null clears.", inputSchema: { type: "object", properties: { target_kcal: { type: ["integer", "null"], exclusiveMinimum: 0 }, target_protein_g: { type: ["number", "null"], minimum: 0, multipleOf: 0.1 }, goal: { type: ["string", "null"], enum: [...GOALS, null] } } } },
     handler: updateTarget,
   },
 ];
 
 // ---------- REST routes (same operations, same shapes) ----------
 
+// Every wrapper validates the arguments it builds against the same
+// schema the MCP surface enforces (#82), so REST and MCP reject
+// identically. Query values arrive as strings; the one numeric query
+// field (search limit) is coerced with Number(...) here, after which
+// the kernel applies the same integer rule an MCP caller faces (a
+// non-numeric limit becomes NaN and is rejected, as before).
+const S = (name) => TOOLS.find((t) => t.def.name === name).def.inputSchema;
+
 const ROUTES = [
-  { method: "POST", pattern: /^\/api\/v1\/entries$/, run: (ctx, m, body) => logEntry(ctx, body ?? {}) },
+  { method: "POST", pattern: /^\/api\/v1\/entries$/, run: (ctx, m, body) => logEntry(ctx, validateArgs(S("log_entry"), body ?? {})) },
   { method: "POST", pattern: /^\/api\/v1\/entries\/undo-last$/, run: (ctx) => undoLast(ctx) },
-  { method: "DELETE", pattern: /^\/api\/v1\/entries\/([^/]+)$/, run: (ctx, m) => deleteEntry(ctx, { entry_id: decodeURIComponent(m[1]) }) },
-  { method: "GET", pattern: /^\/api\/v1\/today$/, run: (ctx, m, body, url) => getToday(ctx, { date: url.searchParams.get("date") ?? undefined }) },
-  { method: "GET", pattern: /^\/api\/v1\/range$/, run: (ctx, m, body, url) => getRange(ctx, { from: url.searchParams.get("from"), to: url.searchParams.get("to") }) },
-  { method: "GET", pattern: /^\/api\/v1\/foods\/search$/, run: (ctx, m, body, url) => searchFood(ctx, { q: url.searchParams.get("q") ?? undefined, upc: url.searchParams.get("upc") ?? undefined, limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined }) },
-  { method: "POST", pattern: /^\/api\/v1\/weights$/, run: (ctx, m, body) => logWeight(ctx, body ?? {}) },
-  { method: "GET", pattern: /^\/api\/v1\/weights$/, run: (ctx, m, body, url) => getWeights(ctx, { from: url.searchParams.get("from"), to: url.searchParams.get("to") }) },
+  { method: "DELETE", pattern: /^\/api\/v1\/entries\/([^/]+)$/, run: (ctx, m) => deleteEntry(ctx, validateArgs(S("delete_entry"), { entry_id: decodeURIComponent(m[1]) })) },
+  { method: "GET", pattern: /^\/api\/v1\/today$/, run: (ctx, m, body, url) => getToday(ctx, validateArgs(S("get_today"), { date: url.searchParams.get("date") ?? undefined })) },
+  { method: "GET", pattern: /^\/api\/v1\/range$/, run: (ctx, m, body, url) => getRange(ctx, validateArgs(S("get_range"), { from: url.searchParams.get("from"), to: url.searchParams.get("to") })) },
+  { method: "GET", pattern: /^\/api\/v1\/foods\/search$/, run: (ctx, m, body, url) => searchFood(ctx, validateArgs(S("search_food"), { q: url.searchParams.get("q") ?? undefined, upc: url.searchParams.get("upc") ?? undefined, limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined })) },
+  { method: "POST", pattern: /^\/api\/v1\/weights$/, run: (ctx, m, body) => logWeight(ctx, validateArgs(S("log_weight"), body ?? {})) },
+  { method: "GET", pattern: /^\/api\/v1\/weights$/, run: (ctx, m, body, url) => getWeights(ctx, validateArgs(S("get_weights"), { from: url.searchParams.get("from"), to: url.searchParams.get("to") })) },
   { method: "GET", pattern: /^\/api\/v1\/settings$/, run: (ctx) => getSettings(ctx) },
-  { method: "PATCH", pattern: /^\/api\/v1\/settings$/, run: (ctx, m, body) => updateTarget(ctx, body ?? {}) },
+  { method: "PATCH", pattern: /^\/api\/v1\/settings$/, run: (ctx, m, body) => updateTarget(ctx, validateArgs(S("update_target"), body ?? {})) },
 ];
 
 export const caloriesModule = {
