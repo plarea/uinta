@@ -18,6 +18,7 @@ import { badRequest, notFound } from "../../core/errors.js";
 import { createIdempotency } from "../../core/idempotency.js";
 import { addDays, addMonths, addYears, denverDate } from "../../core/time.js";
 import { validateArgs } from "../../core/validate.js";
+import { PAGE_SCHEMA_PROPS, pageParams, nextCursor } from "../../core/pagination.js";
 
 const INTERVAL_UNITS = ["day", "week", "month", "year"];
 
@@ -152,15 +153,17 @@ async function createAsset(ctx, args = {}) {
   return { status: 201, body };
 }
 
-async function listAssets(ctx) {
+async function listAssets(ctx, args = {}) {
   const { db, user } = ctx;
+  const page = pageParams(args);
   const rows = await all(
     db,
     `SELECT * FROM maint_assets WHERE user_id = ? AND deleted_at IS NULL
-      ORDER BY name ASC, created_at ASC, rowid ASC`,
-    user.id,
+      ORDER BY name ASC, created_at ASC, rowid ASC
+      LIMIT ? OFFSET ?`,
+    user.id, page.limit, page.offset,
   );
-  return { status: 200, body: { assets: rows.map(assetFromRow) } };
+  return { status: 200, body: { assets: rows.map(assetFromRow), next_cursor: nextCursor(rows.length, page) } };
 }
 
 async function getAsset(ctx, args = {}) {
@@ -294,21 +297,30 @@ async function deleteMaintTask(ctx, args = {}) {
 async function getAssetMaintenance(ctx, args = {}) {
   const { db, user } = ctx;
   const asset = await getAssetRow(db, user.id, args.id);
+  // One page window applied to both lists (A8, #78): next_cursor is
+  // non-null when EITHER list filled its page.
+  const page = pageParams(args);
   const tasks = await all(
     db,
     `SELECT * FROM maint_tasks WHERE user_id = ? AND asset_id = ? AND deleted_at IS NULL
-      ORDER BY next_due ASC, created_at ASC`,
-    user.id, asset.id,
+      ORDER BY next_due ASC, created_at ASC
+      LIMIT ? OFFSET ?`,
+    user.id, asset.id, page.limit, page.offset,
   );
   const records = await all(
     db,
     `SELECT * FROM maint_records WHERE user_id = ? AND asset_id = ? AND deleted_at IS NULL
-      ORDER BY performed_at DESC, created_at DESC`,
-    user.id, asset.id,
+      ORDER BY performed_at DESC, created_at DESC
+      LIMIT ? OFFSET ?`,
+    user.id, asset.id, page.limit, page.offset,
   );
   return {
     status: 200,
-    body: { tasks: tasks.map(maintTaskFromRow), records: records.map(recordFromRow) },
+    body: {
+      tasks: tasks.map(maintTaskFromRow),
+      records: records.map(recordFromRow),
+      next_cursor: nextCursor(Math.max(tasks.length, records.length), page),
+    },
   };
 }
 
@@ -492,7 +504,7 @@ const TOOLS = [
     handler: createAsset,
   },
   {
-    def: { name: "list_assets", description: "List the user's assets.", inputSchema: { type: "object", properties: {} } },
+    def: { name: "list_assets", description: "List the user's assets (paginated: limit/cursor, see next_cursor).", inputSchema: { type: "object", properties: { ...PAGE_SCHEMA_PROPS } } },
     handler: listAssets,
   },
   {
@@ -565,8 +577,8 @@ const TOOLS = [
   {
     def: {
       name: "get_asset_maintenance",
-      description: "An asset's maintenance schedules (by next due) and service records (newest first).",
-      inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] },
+      description: "An asset's maintenance schedules (by next due) and service records (newest first). Both lists share one pagination window (limit/cursor, see next_cursor).",
+      inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 }, ...PAGE_SCHEMA_PROPS }, required: ["id"] },
     },
     handler: getAssetMaintenance,
   },
@@ -628,13 +640,21 @@ const TOOLS = [
 // identically.
 const S = (name) => TOOLS.find((t) => t.def.name === name).def.inputSchema;
 
+// List endpoints take limit/cursor as query parameters; limit is
+// coerced with Number(...) and the kernel then applies the same
+// integer rule an MCP caller faces (the calories search precedent).
+const pageQuery = (url) => ({
+  limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+  cursor: url.searchParams.get("cursor") ?? undefined,
+});
+
 const ROUTES = [
   { method: "POST", pattern: /^\/api\/v1\/maintenance\/assets$/, run: (ctx, m, body) => createAsset(ctx, validateArgs(S("create_asset"), body ?? {})) },
-  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets$/, run: (ctx) => listAssets(ctx) },
+  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets$/, run: (ctx, m, body, url) => listAssets(ctx, validateArgs(S("list_assets"), pageQuery(url))) },
   { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m) => getAsset(ctx, validateArgs(S("get_asset"), { id: decodeURIComponent(m[1]) })) },
   { method: "PATCH", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m, body) => updateAsset(ctx, validateArgs(S("update_asset"), { ...(body ?? {}), id: decodeURIComponent(m[1]) })) },
   { method: "DELETE", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m) => deleteAsset(ctx, validateArgs(S("delete_asset"), { id: decodeURIComponent(m[1]) })) },
-  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)\/maintenance$/, run: (ctx, m) => getAssetMaintenance(ctx, validateArgs(S("get_asset_maintenance"), { id: decodeURIComponent(m[1]) })) },
+  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)\/maintenance$/, run: (ctx, m, body, url) => getAssetMaintenance(ctx, validateArgs(S("get_asset_maintenance"), { id: decodeURIComponent(m[1]), ...pageQuery(url) })) },
   { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)\/mileage$/, run: (ctx, m) => getMileage(ctx, validateArgs(S("get_mileage"), { id: decodeURIComponent(m[1]) })) },
   { method: "GET", pattern: /^\/api\/v1\/maintenance\/due$/, run: (ctx) => getDueMaintenance(ctx) },
   { method: "POST", pattern: /^\/api\/v1\/maintenance\/tasks$/, run: (ctx, m, body) => createMaintTask(ctx, validateArgs(S("create_maintenance_task"), body ?? {})) },

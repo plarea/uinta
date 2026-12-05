@@ -195,9 +195,26 @@ async function getToday(ctx, args = {}) {
 async function getRange(ctx, args = {}) {
   const { db, user } = ctx;
   validateRange(args.from, args.to);
+  // Constant-query (A8, #78): ONE grouped aggregate over the whole
+  // range plus ONE settings read, where the old implementation ran
+  // dayTotals per day (an aggregate + a settings read each, ~730
+  // queries for a 366-day range). Days with no entries are filled
+  // with the same zero aggregate dayTotals would have derived.
+  const settings = await getSettingsRow(db, user.id);
+  const aggRows = await all(
+    db,
+    `SELECT date, COALESCE(SUM(kcal),0) AS kcal, COALESCE(SUM(protein_g),0) AS protein_g,
+            COALESCE(SUM(carbs_g),0) AS carbs_g, COALESCE(SUM(fat_g),0) AS fat_g,
+            COUNT(*) AS entry_count
+       FROM cal_entries WHERE user_id = ? AND date >= ? AND date <= ? AND deleted_at IS NULL
+      GROUP BY date`,
+    user.id, args.from, args.to,
+  );
+  const byDate = new Map(aggRows.map((r) => [r.date, r]));
+  const emptyDay = { kcal: 0, protein_g: 0, carbs_g: 0, fat_g: 0, entry_count: 0 };
   const days = [];
   for (let d = args.from; ; d = addDays(d, 1)) {
-    days.push(await dayTotals(db, user.id, d));
+    days.push(shapeDayTotals(byDate.get(d) ?? emptyDay, settings, d));
     if (d === args.to) break;
   }
   const rows = await all(
