@@ -396,6 +396,39 @@ test("rate limit: accept attempts from one IP are capped", async () => {
   assert.equal(other.status, 400);
 });
 
+test("token URLs (#66): the app's own logs never contain an invite or magic-link token", async () => {
+  const stub = emailStub();
+  const { app, db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["logs@example.com"]);
+  const inviteToken = inviteTokenFrom(inviteEmails(stub)[0]);
+
+  const lines = [];
+  const orig = { log: console.log, info: console.info, warn: console.warn, error: console.error };
+  for (const k of Object.keys(orig)) console[k] = (...a) => lines.push(a.map(String).join(" "));
+  let landing;
+  let magicToken;
+  try {
+    landing = await raw(app, "GET", `/invite/${inviteToken}`);
+    await raw(app, "POST", `/invite/${inviteToken}/accept`);
+    await raw(app, "GET", `/invite/${inviteToken}`); // now dead: error path
+    await raw(app, "POST", "/auth/magic-link", { body: { email: "logs@example.com" } });
+    magicToken = /token=(ml_[0-9a-f]+)/.exec(magicLinkEmails(stub).at(-1).text)[1];
+    await raw(app, "GET", `/auth/verify?token=${magicToken}`);
+    await raw(app, "POST", "/auth/verify", { body: { token: magicToken }, headers: { accept: "application/json" } });
+    await raw(app, "POST", "/auth/verify", { body: { token: magicToken }, headers: { accept: "application/json" } });
+  } finally {
+    Object.assign(console, orig);
+  }
+
+  assert.equal(landing.status, 200, "the landing page rendered for a live token");
+  for (const token of [inviteToken, magicToken]) {
+    assert.ok(!lines.some((l) => l.includes(token)), "no console output carries the token");
+    const rows = await all(db, "SELECT * FROM core_request_log");
+    assert.ok(!JSON.stringify(rows).includes(token), "core_request_log carries no token");
+  }
+});
+
 test("admin page: the Invites section renders with the gating copy and batch form", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });

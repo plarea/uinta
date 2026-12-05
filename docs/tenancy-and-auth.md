@@ -508,6 +508,39 @@ this file, this section is the correction.
   the admin endpoints and `/health`; the daily cap (per user, Denver
   day, admins exempt) returns `429 daily_cap_exceeded`.
 
+### Tokens in URLs (decision, #66)
+
+Two single-purpose credentials travel in a URL because an email link
+has to: the magic-link token (`/auth/verify?token=ml_...`) and the
+invite token (`/invite/inv_...`). Workers Logs records request URLs,
+so a token can sit in Cloudflare's log store. Decision:
+
+- **The app never stores or logs them.** Only authenticated and
+  API-auth-failure requests are written to `core_request_log`, and
+  those store the route template (`POST /api/v1/tokens/:id`), not the
+  URL. No console line includes a token or its link (the one local-dev
+  exception, a link logged when `EMAIL` is unbound, is gated to local
+  origins; see issue #79). `tests/invites.test.js` guards this.
+- **Magic links are low exposure.** 15-minute expiry, single use, and
+  redeemed by `POST` with the token in the body (#44), so a logged
+  link is dead long before anyone could use it.
+- **Invites are the residual risk, accepted.** An invite is valid for
+  30 days and, until accepted, a logged URL could be used by whoever
+  can read Workers Logs (the account owner and Cloudflare). No
+  exchange step is added: a landing `GET` that swapped or burned the
+  token would break mail-scanner prefetch (the reason `GET` never
+  claims anything) and would break a user clicking the email twice,
+  and it would not remove the first logged `GET` anyway. The token is
+  also personal to one email address and is shown only to its owner.
+- **Leakage beyond the logs is closed.** Every response carries
+  `Referrer-Policy: no-referrer`, and the verify and invite flows are
+  `Cache-Control: no-store` (`src/core/security-headers.js`, #46).
+- **Follow-up (platform config, not app code):** have Workers Logs
+  redact query strings (the observability redact-query-string
+  option) and shorten invite lifetime if the owner wants less
+  exposure; both are Cloudflare or product settings, tracked outside
+  this change.
+
 ### Account deletion
 
 `DELETE /api/v1/account` removes every user-data table keyed by
