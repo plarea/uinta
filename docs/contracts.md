@@ -82,7 +82,7 @@ Lists all modules with the caller's state (`implemented: false` is a
 placeholder module with no tools yet; the `enabled` flags below are what
 a user who has switched on calories, tasks and maintenance sees):
 
-<!-- example: core/tools.response -->
+<!-- example: core/tools.response 200 -->
 ```json
 { "tools": [
   { "key": "calories", "name": "Calories", "implemented": true, "enabled": true },
@@ -96,7 +96,7 @@ a user who has switched on calories, tasks and maintenance sees):
 
 Lists all modules with catalogue metadata and the caller's state:
 
-<!-- example: core/modules.response -->
+<!-- example: core/modules.response 200 -->
 ```json
 { "modules": [
   { "key": "calories", "name": "Calories", "description": "Log meals, search foods, and track calories and weight against daily targets.", "implemented": true, "enabled": true },
@@ -322,7 +322,7 @@ with a different payload is `409 idempotency_conflict`.
 ```json
 { "name": "Errands" }
 ```
-<!-- example: tasks/create_list.response -->
+<!-- example: tasks/create_list.response 201 -->
 ```json
 {
   "list": {
@@ -338,7 +338,7 @@ with a different payload is `409 idempotency_conflict`.
 
 A replay (`200`):
 
-<!-- example: tasks/replay.response -->
+<!-- example: tasks/replay.response 200 -->
 ```json
 {
   "list": {
@@ -354,7 +354,7 @@ A replay (`200`):
 
 A reused key with a different payload (`409`):
 
-<!-- example: tasks/error_idempotency_conflict.response -->
+<!-- example: tasks/error_idempotency_conflict.response 409 -->
 ```json
 {
   "error": {
@@ -374,7 +374,7 @@ always sees at least one list. (If the Inbox is renamed, a fresh Inbox
 appears on the next call; the renamed list keeps its tasks.) Other lists
 follow in creation order.
 
-<!-- example: tasks/list_lists.response -->
+<!-- example: tasks/list_lists.response 200 -->
 ```json
 {
   "lists": [
@@ -399,7 +399,7 @@ Body: `{ "name": "..." }` (required, 1-200). Response `200`:
 ```json
 { "name": "Errands and chores" }
 ```
-<!-- example: tasks/rename_list.response -->
+<!-- example: tasks/rename_list.response 200 -->
 ```json
 {
   "list": {
@@ -421,7 +421,7 @@ list (`400 validation_error`, "cannot delete the last remaining
 list"). Response `200`: `{ "deleted": TaskList }`. Unknown or foreign
 list: `404 list_not_found`.
 
-<!-- example: tasks/delete_list.response -->
+<!-- example: tasks/delete_list.response 200 -->
 ```json
 {
   "deleted": {
@@ -454,7 +454,7 @@ unknown or another user's: `404 list_not_found`.
   "priority": "high"
 }
 ```
-<!-- example: tasks/create_task.response -->
+<!-- example: tasks/create_task.response 201 -->
 ```json
 {
   "task": {
@@ -477,7 +477,7 @@ unknown or another user's: `404 list_not_found`.
 
 A validation failure (`400`):
 
-<!-- example: tasks/error_validation.response -->
+<!-- example: tasks/error_validation.response 400 -->
 ```json
 {
   "error": {
@@ -499,7 +499,7 @@ then `position`, then `created_at`. Without `status`, open and done
 tasks are both returned; soft-deleted tasks never are. Response `200`:
 `{ "tasks": Task[], "next_cursor": string | null }`.
 
-<!-- example: tasks/list_tasks.response -->
+<!-- example: tasks/list_tasks.response 200 -->
 ```json
 {
   "tasks": [
@@ -537,7 +537,7 @@ foreign or deleted task: `404 task_not_found`.
 ```json
 { "status": "done" }
 ```
-<!-- example: tasks/update_task.response -->
+<!-- example: tasks/update_task.response 200 -->
 ```json
 {
   "task": {
@@ -563,7 +563,7 @@ Soft-deletes the task. Response `200`: `{ "deleted": Task }` with
 `deleted_at` set. A task that is unknown, foreign, or already deleted:
 `404 task_not_found`.
 
-<!-- example: tasks/delete_task.response -->
+<!-- example: tasks/delete_task.response 200 -->
 ```json
 {
   "deleted": {
@@ -583,7 +583,7 @@ Soft-deletes the task. Response `200`: `{ "deleted": Task }` with
 }
 ```
 
-<!-- example: tasks/error_not_found.response -->
+<!-- example: tasks/error_not_found.response 404 -->
 ```json
 {
   "error": {
@@ -603,7 +603,7 @@ today + 7). Each bucket is sorted by due date, then `position`, then
 `created_at`. Response `200`:
 `{ "overdue": Task[], "today": Task[], "next_7_days": Task[] }`.
 
-<!-- example: tasks/get_due.response -->
+<!-- example: tasks/get_due.response 200 -->
 ```json
 {
   "overdue": [
@@ -729,7 +729,7 @@ Response `201`: `{ "asset": Asset, "idempotent_replay": false }`
 ```json
 { "name": "Subaru Outback", "type": "vehicle", "details": "2019, VIN ending 4821" }
 ```
-<!-- example: maintenance/create_asset.response -->
+<!-- example: maintenance/create_asset.response 201 -->
 ```json
 {
   "asset": {
@@ -750,7 +750,7 @@ Response `201`: `{ "asset": Asset, "idempotent_replay": false }`
 Paginated; sorted by name, then creation. Response `200`:
 `{ "assets": Asset[], "next_cursor": string | null }`.
 
-<!-- example: maintenance/list_assets.response -->
+<!-- example: maintenance/list_assets.response 200 -->
 ```json
 {
   "assets": [
@@ -772,7 +772,7 @@ Paginated; sorted by name, then creation. Response `200`:
 
 Response `200`: `{ "asset": Asset }`. Unknown or foreign: `404 asset_not_found`.
 
-<!-- example: maintenance/get_asset.response -->
+<!-- example: maintenance/get_asset.response 200 -->
 ```json
 {
   "asset": {
@@ -796,7 +796,7 @@ Partial update of `name`, `type`, `details` (`null` clears). Response
 ```json
 { "details": "2019, 62k miles" }
 ```
-<!-- example: maintenance/update_asset.response -->
+<!-- example: maintenance/update_asset.response 200 -->
 ```json
 {
   "asset": {
@@ -818,7 +818,7 @@ records and mileage readings, atomically. Response `200`:
 `{ "deleted": Asset }`. `404 asset_not_found` afterwards (and for an
 unknown or foreign id).
 
-<!-- example: maintenance/delete_asset.response -->
+<!-- example: maintenance/delete_asset.response 200 -->
 ```json
 {
   "deleted": {
@@ -833,7 +833,7 @@ unknown or foreign id).
 }
 ```
 
-<!-- example: maintenance/error_not_found.response -->
+<!-- example: maintenance/error_not_found.response 404 -->
 ```json
 {
   "error": {
@@ -865,7 +865,7 @@ Unknown or foreign asset: `404 asset_not_found`.
   "last_completed_date": "2098-06-01"
 }
 ```
-<!-- example: maintenance/create_maintenance_task.response -->
+<!-- example: maintenance/create_maintenance_task.response 201 -->
 ```json
 {
   "task": {
@@ -895,7 +895,7 @@ alone does **not** move an existing `next_due`. Response `200`:
 ```json
 { "next_due": "2098-12-15" }
 ```
-<!-- example: maintenance/update_maintenance_task.response -->
+<!-- example: maintenance/update_maintenance_task.response 200 -->
 ```json
 {
   "task": {
@@ -918,7 +918,7 @@ alone does **not** move an existing `next_due`. Response `200`:
 Soft-deletes the schedule. Response `200`: `{ "deleted": MaintenanceTask }`.
 `404 maintenance_task_not_found`.
 
-<!-- example: maintenance/delete_maintenance_task.response -->
+<!-- example: maintenance/delete_maintenance_task.response 200 -->
 ```json
 {
   "deleted": {
@@ -945,7 +945,7 @@ filled its page. Response `200`:
 `{ "tasks": MaintenanceTask[], "records": ServiceRecord[], "next_cursor": string | null }`.
 `404 asset_not_found`.
 
-<!-- example: maintenance/get_asset_maintenance.response -->
+<!-- example: maintenance/get_asset_maintenance.response 200 -->
 ```json
 {
   "tasks": [
@@ -1005,7 +1005,7 @@ given.
   "notes": "Synthetic 0W-20"
 }
 ```
-<!-- example: maintenance/record_maintenance.response -->
+<!-- example: maintenance/record_maintenance.response 201 -->
 ```json
 {
   "record": {
@@ -1045,7 +1045,7 @@ today + 30). Each bucket is sorted by `next_due`, then creation. Every
 item also carries `asset_name`. Response `200`:
 `{ "overdue": MaintenanceTask[], "next_30_days": MaintenanceTask[] }`.
 
-<!-- example: maintenance/get_due_maintenance.response -->
+<!-- example: maintenance/get_due_maintenance.response 200 -->
 ```json
 {
   "overdue": [
@@ -1094,7 +1094,7 @@ latest is rejected with `400 validation_error`. Response `201`:
 ```json
 { "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8", "reading": 62000, "recorded_on": "2098-12-10" }
 ```
-<!-- example: maintenance/record_mileage.response -->
+<!-- example: maintenance/record_mileage.response 201 -->
 ```json
 {
   "reading": {
@@ -1111,7 +1111,7 @@ latest is rejected with `400 validation_error`. Response `201`:
 
 A backwards reading (`400`):
 
-<!-- example: maintenance/error_mileage_backwards.response -->
+<!-- example: maintenance/error_mileage_backwards.response 400 -->
 ```json
 {
   "error": {
@@ -1130,7 +1130,7 @@ newest recorded). Response `200`:
 `{ "asset_id": string, "latest": MileageReading | null, "readings": MileageReading[] }`.
 `404 asset_not_found`.
 
-<!-- example: maintenance/get_mileage.response -->
+<!-- example: maintenance/get_mileage.response 200 -->
 ```json
 {
   "asset_id": "e95d0f6e-2af5-4f26-a704-cfbb74d12ca8",

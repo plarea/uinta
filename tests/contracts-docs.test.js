@@ -14,13 +14,14 @@ import { maintenanceModule } from "../src/tools/maintenance/index.js";
 
 const DOC = readFileSync(new URL("../docs/contracts.md", import.meta.url), "utf8");
 
-// `<!-- example: <step>.request|response -->` followed by a ```json fence.
+// `<!-- example: <step>.request -->` or `<!-- example: <step>.response <status> -->`
+// followed by a ```json fence. Returns key -> { example, status }.
 function docExamples() {
   const out = new Map();
-  const re = /<!-- example: (\S+) -->\s*```json\n([\s\S]*?)\n```/g;
+  const re = /<!-- example: (\S+?)(?: (\d{3}))? -->\s*```json\n([\s\S]*?)\n```/g;
   for (const m of DOC.matchAll(re)) {
     assert.ok(!out.has(m[1]), `duplicate example ${m[1]}`);
-    out.set(m[1], JSON.parse(m[2]));
+    out.set(m[1], { example: JSON.parse(m[3]), status: m[2] ? Number(m[2]) : null });
   }
   return out;
 }
@@ -52,6 +53,13 @@ function matches(example, real, path = "$") {
   if (typeof example !== typeof real) fail(`type ${typeof example} vs ${typeof real}`);
 }
 
+// The status is part of the contract: it is written in the marker
+// (`<!-- example: <step>.response <status> -->`) and must be the real one.
+function checkStatus(key, docStatus, realStatus) {
+  assert.notEqual(docStatus, null, `${key}: the marker must carry the HTTP status`);
+  assert.equal(realStatus, docStatus, `${key}: documented status ${docStatus}, real ${realStatus}`);
+}
+
 // The core catalogue responses carry no ids or timestamps, so they are
 // compared exactly: the stale `tools` example (#104) must fail.
 const EXACT = new Set(["core/tools.response", "core/modules.response"]);
@@ -59,22 +67,6 @@ function checkExample(key, example, real) {
   if (EXACT.has(key)) assert.deepEqual(example, real, key);
   else matches(example, real, key);
 }
-
-const EXPECTED_STATUS = {
-  "core/tools": 200, "core/modules": 200,
-  "tasks/create_list": 201, "tasks/replay": 200, "tasks/error_idempotency_conflict": 409,
-  "tasks/list_lists": 200, "tasks/rename_list": 200, "tasks/create_task": 201,
-  "tasks/list_tasks": 200, "tasks/update_task": 200, "tasks/get_due": 200,
-  "tasks/delete_task": 200, "tasks/delete_list": 200, "tasks/error_not_found": 404,
-  "tasks/error_validation": 400,
-  "maintenance/create_asset": 201, "maintenance/list_assets": 200, "maintenance/get_asset": 200,
-  "maintenance/update_asset": 200, "maintenance/create_maintenance_task": 201,
-  "maintenance/update_maintenance_task": 200, "maintenance/record_maintenance": 201,
-  "maintenance/get_asset_maintenance": 200, "maintenance/get_due_maintenance": 200,
-  "maintenance/record_mileage": 201, "maintenance/get_mileage": 200,
-  "maintenance/error_mileage_backwards": 400, "maintenance/delete_maintenance_task": 200,
-  "maintenance/delete_asset": 200, "maintenance/error_not_found": 404,
-};
 
 // The due buckets depend on today's Denver date, which the handlers read
 // themselves; if midnight passes mid-scenario, run it again.
@@ -94,20 +86,31 @@ test("every documented example has the shape of the real request and response", 
 
   for (const [name, step] of Object.entries(real)) {
     if (name.includes("/_")) continue; // setup steps with no example
-    assert.equal(step.status, EXPECTED_STATUS[name], `${name}: status`);
     const response = docs.get(`${name}.response`);
     assert.ok(response !== undefined, `docs/contracts.md has no example for ${name}.response`);
-    checkExample(`${name}.response`, response, step.response);
+    checkExample(`${name}.response`, response.example, step.response);
   }
-  for (const [key, example] of docs) {
+  for (const [key, { example, status }] of docs) {
     const [name, part] = key.split(".");
     const step = real[name];
     assert.ok(step, `documented example ${key} has no scenario step`);
-    if (part === "request") matches(example, step.request, key);
-    else assert.equal(part, "response", `bad example key ${key}`);
+    if (part === "request") {
+      assert.equal(status, null, `${key}: a request example carries no status`);
+      matches(example, step.request, key);
+    } else {
+      assert.equal(part, "response", `bad example key ${key}`);
+      checkStatus(key, status, step.status);
+    }
   }
-  assert.deepEqual(Object.keys(EXPECTED_STATUS).sort(),
-    Object.keys(real).filter((n) => !n.includes("/_")).sort(), "EXPECTED_STATUS covers exactly the scenario");
+});
+
+test("the guard catches a wrong or missing documented status", () => {
+  const docs = docExamples();
+  const created = docs.get("tasks/create_list.response");
+  assert.equal(created.status, 201);
+  checkStatus("tasks/create_list.response", created.status, 201);
+  assert.throws(() => checkStatus("tasks/create_list.response", 200, 201), /documented status 200, real 201/);
+  assert.throws(() => checkStatus("tasks/create_list.response", null, 201), /must carry the HTTP status/);
 });
 
 test("every tasks and maintenance tool, and REST-only route, has a section in docs/contracts.md", () => {
