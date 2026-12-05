@@ -396,19 +396,27 @@ test("rate limit: accept attempts from one IP are capped", async () => {
   assert.equal(other.status, 400);
 });
 
+async function inviteViaApiStatus(client, adminSession, emails) {
+  const r = await client.req("POST", "/api/v1/admin/invites", { session: adminSession, body: { emails } });
+  return r.status;
+}
+
 test("token URLs (#66): the app's own logs never contain an invite or magic-link token", async () => {
   const stub = emailStub();
   const { app, db, client } = await setup({ env: stub });
   const { session: adminSession } = await makeAdmin(db);
-  await inviteViaApi(client, adminSession, ["logs@example.com"]);
-  const inviteToken = inviteTokenFrom(inviteEmails(stub)[0]);
 
+  // Capture starts before invite issuance: the send path is the only
+  // code that prints links, so it must be inside the window.
   const lines = [];
   const orig = { log: console.log, info: console.info, warn: console.warn, error: console.error };
   for (const k of Object.keys(orig)) console[k] = (...a) => lines.push(a.map(String).join(" "));
   const statuses = [];
+  let inviteToken;
   let magicToken;
   try {
+    statuses.push(["invite issue", (await inviteViaApiStatus(client, adminSession, ["logs@example.com"])), 200]);
+    inviteToken = inviteTokenFrom(inviteEmails(stub)[0]);
     statuses.push(["landing", (await raw(app, "GET", `/invite/${inviteToken}`)).status, 200]);
     statuses.push(["accept", (await raw(app, "POST", `/invite/${inviteToken}/accept`)).status, 302]);
     statuses.push(["landing after accept", (await raw(app, "GET", `/invite/${inviteToken}`)).status, 400]);
@@ -429,6 +437,7 @@ test("token URLs (#66): the app's own logs never contain an invite or magic-link
 
   for (const token of [inviteToken, magicToken]) {
     assert.ok(!lines.some((l) => l.includes(token)), "no console output carries the token");
+    assert.ok(!lines.some((l) => /\b(inv|ml)_[0-9a-f]{16,}/.test(l)), "no console output carries any token");
     // Page routes are not request-logged today; this only trips if that
     // is widened to log URLs.
     const rows = await all(db, "SELECT * FROM core_request_log");

@@ -518,10 +518,13 @@ so a token can sit in Cloudflare's log store. Decision:
 - **The app never stores or logs them.** Only authenticated and
   API-auth-failure requests are written to `core_request_log`, and
   those store the route template (`POST /api/v1/tokens/:id`), not the
-  URL. No console line includes a token or its link (the one local-dev
-  exception, a link logged when `EMAIL` is unbound, is gated to local
-  origins; see issue #79). `tests/invites.test.js` runs both flows and
-  asserts no console line or `core_request_log` row contains a token.
+  URL. No console line includes a token or its link, except the
+  deliberate fallback when `EMAIL` is unbound, which logs the link only
+  for a local `APP_BASE_URL` or with the explicit `ALLOW_LOG_SIGNIN_LINKS=1`
+  opt-in (never set it in production; issue #79, `tests/link-logging.test.js`).
+  With the binding present, `tests/invites.test.js` runs issuance and both
+  flows and asserts no console line or `core_request_log` row contains a
+  token.
 - **Magic links are low exposure.** 15-minute expiry, single use, and
   redeemed by `POST` with the token in the body (#44), so a logged
   link is dead long before anyone could use it.
