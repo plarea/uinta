@@ -63,3 +63,26 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit $status
+
+  # Bundle the real deployed entry point (issue #57, A2): tests import
+  # src/index.js and stub `cloudflare:workers`, so without this job a
+  # bundling or wrangler-config error in src/worker.js would only
+  # surface in the deploy job, after merge. The script renders both
+  # wrangler templates with placeholder ids and runs
+  # `wrangler deploy --dry-run` against each. The deploy pipeline's
+  # verify job runs the same script (#64), so CI and deploy check the
+  # bundle identically.
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci --ignore-scripts
+
+      - name: Bundle src/worker.js (dry run, both templates)
+        run: bash scripts/bundle-check.sh
