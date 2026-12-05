@@ -283,16 +283,21 @@ remove all protection:
 1. The session cookie is `SameSite=Lax`, and cookie-authenticated writes
    need the `X-Toolbox-Page` header, which only same-origin script can
    set because the app sends no CORS headers.
-2. `src/core/origin.js` (`isCrossOrigin`): a request whose `Origin`
-   (or, when that is absent, `Referer`) is not this deployment's origin
-   is refused with `403`. It runs on every cookie-authenticated
-   non-GET request (`403 csrf_check_failed`), `POST /auth/logout`,
+2. `src/core/origin.js` (`isCrossOrigin`): a request that did not come
+   from this deployment's own origin is refused with `403`. The browser's
+   `Sec-Fetch-Site` decides when present (`same-origin` and `none`
+   pass; `same-site` and `cross-site` are refused). It goes first because
+   the app serves `Referrer-Policy: no-referrer`, under which browsers
+   send `Origin: null` on every non-CORS POST, same-origin ones
+   included. Without that header, the request's `Origin` (or, when that
+   is absent, `Referer`) must be this deployment's origin. It runs on every
+   cookie-authenticated non-GET request (`403 csrf_check_failed`), `POST /auth/logout`,
    `POST /invite/:token/accept` (a `403` page, nothing created) and the
    OAuth consent decision `POST /oauth/authorize` (a `403` page, and the
-   consent transaction is left unconsumed). A request with neither
-   header is allowed: browsers always send `Origin` on a cross-origin
-   `POST`, so that is a non-browser client. `Origin: null` and
-   unparseable values are refused.
+   consent transaction is left unconsumed). A request with no
+   `Sec-Fetch-Site`, `Origin` or `Referer` is allowed: browsers always send `Origin` on a cross-origin
+   `POST`, so that is a non-browser client. Without `Sec-Fetch-Site`,
+   `Origin: null` and unparseable values are refused.
 
 The OAuth consent transaction is already bound to the browser that
 started it: the provider sets a per-transaction `__Host-` cookie in

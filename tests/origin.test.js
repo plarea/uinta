@@ -41,6 +41,25 @@ test("isCrossOrigin: Origin, then Referer; absent is allowed; null and junk are 
   assert.equal(isCrossOrigin(req({ origin: "https://toolbox.txe.app.evil.example" }), env), true);
 });
 
+test("isCrossOrigin: Sec-Fetch-Site decides when present (the no-referrer policy sends Origin: null)", () => {
+  const env = { APP_BASE_URL: "https://toolbox.txe.app" };
+  // What a browser really sends for a same-origin POST under Referrer-Policy: no-referrer.
+  assert.equal(isCrossOrigin(req({ origin: "null", "sec-fetch-site": "same-origin" }), env), false);
+  assert.equal(isCrossOrigin(req({ "sec-fetch-site": "none" }), env), false, "user-initiated");
+  assert.equal(isCrossOrigin(req({ origin: "null", "sec-fetch-site": "cross-site" }), env), true);
+  assert.equal(isCrossOrigin(req({ origin: SITE, "sec-fetch-site": "cross-site" }), env), true, "the header wins");
+  assert.equal(isCrossOrigin(req({ origin: SITE, "sec-fetch-site": "same-site" }), env), true, "sibling subdomain");
+  assert.equal(isCrossOrigin(req({ origin: EVIL, "sec-fetch-site": "same-origin" }), env), false, "browser-set header is trusted over Origin");
+  assert.equal(isCrossOrigin(req({ "sec-fetch-site": "bogus" }), env), true);
+  // Without the header (old browsers, other clients) Origin: null is still refused.
+  assert.equal(isCrossOrigin(req({ origin: "null" }), env), true);
+});
+
+// The headers a real browser sends for a same-origin POST to this app:
+// the app serves no-referrer, so Origin is the string "null".
+const BROWSER_SAME_ORIGIN = { origin: "null", "sec-fetch-site": "same-origin" };
+const BROWSER_CROSS_SITE = { origin: EVIL, "sec-fetch-site": "cross-site" };
+
 async function sessionWrite(app, cookie, headers) {
   return app.handle(new Request(`${SITE}/api/v1/modules`, {
     method: "PATCH",
@@ -59,8 +78,10 @@ test("cookie-authenticated writes: cross-origin is 403 csrf_check_failed and cha
   const none = await first(db, "SELECT enabled FROM core_user_tools WHERE user_id = ? AND tool_key = 'tasks'", users.a.id);
   assert.ok(!none || none.enabled === 0, "no module was enabled by the refused writes");
 
-  // Same-origin, and no Origin at all, still work.
+  // Same-origin, a real browser's same-origin headers, and no Origin at all, still work.
   assert.equal((await sessionWrite(app, sessions.a, { origin: SITE })).status, 200);
+  assert.equal((await sessionWrite(app, sessions.a, BROWSER_SAME_ORIGIN)).status, 200);
+  assert.equal((await sessionWrite(app, sessions.a, BROWSER_CROSS_SITE)).status, 403);
   assert.equal((await sessionWrite(app, sessions.a, {})).status, 200);
 });
 
@@ -75,8 +96,9 @@ test("logout: a cross-origin POST is refused and the session survives", async ()
   assert.equal(refused.headers.get("set-cookie"), null, "no cookie is cleared");
   // The session still authenticates.
   assert.equal((await sessionWrite(app, sessions.a, {})).status, 200);
-  // Same-origin logout works.
-  assert.equal((await logout({ origin: SITE })).status, 200);
+  // Same-origin logout works, including with a real browser's headers.
+  assert.equal((await logout(BROWSER_CROSS_SITE)).status, 403);
+  assert.equal((await logout(BROWSER_SAME_ORIGIN)).status, 200);
   assert.equal((await sessionWrite(app, sessions.a, {})).status, 401);
 });
 
@@ -100,7 +122,8 @@ test("invite accept: a cross-origin POST is a 403 page and the invite stays pend
   const row = await first(db, "SELECT accepted_at FROM core_invites WHERE email = ?", "new@example.com");
   assert.equal(row.accepted_at, null);
 
-  assert.equal((await accept({ origin: SITE })).status, 302, "same-origin accept works");
+  assert.equal((await accept(BROWSER_CROSS_SITE)).status, 403);
+  assert.equal((await accept(BROWSER_SAME_ORIGIN)).status, 302, "a real browser's same-origin accept works");
 });
 
 // ---- OAuth consent decision (through the real provider) ----
@@ -149,7 +172,33 @@ test("consent decision: a cross-origin POST is a 403 and the transaction is not 
   const refused = await decide({ origin: EVIL });
   assert.equal(refused.status, 403);
   // The same handle still works from the real origin: it was not consumed.
-  const denied = await decide({ origin: BASE });
+  assert.equal((await decide(BROWSER_CROSS_SITE)).status, 403);
+  const denied = await decide(BROWSER_SAME_ORIGIN);
   assert.equal(denied.status, 302);
   assert.equal(new URL(denied.headers.get("location")).searchParams.get("error"), "access_denied");
+});
+
+// The deployed entry serves Referrer-Policy: no-referrer. That is WHY a
+// browser's same-origin POST carries Origin: null, so this pins the
+// pair: if the policy ever changes, revisit isCrossOrigin's rule 1.
+test("deployed entry: no-referrer is served, and a browser same-origin write passes through it", async () => {
+  globalThis.Cloudflare = { compatibilityFlags: { global_fetch_strictly_public: true } };
+  const worker = (await import("../src/worker.js")).default;
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, new URL("../migrations", import.meta.url).pathname);
+  await setSetting(db, "signups_enabled", "true");
+  const user = await createUser(db, { name: "T", email: "t@example.com" });
+  const { token } = await createSession(db, user.id);
+  const env = { DB: db, OAUTH_KV: createMemoryKv(), APP_BASE_URL: BASE, EMAIL: { async send() {} } };
+  const ctx = { waitUntil() {}, passThroughOnException() {} };
+  const write = (headers) => worker.fetch(new Request(`${BASE}/api/v1/modules`, {
+    method: "PATCH",
+    headers: { cookie: `__Host-tb_session=${token}`, "x-toolbox-page": "1", "content-type": "application/json", ...headers },
+    body: JSON.stringify({ key: "tasks", enabled: true }),
+  }), env, ctx);
+  const ok = await write(BROWSER_SAME_ORIGIN);
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get("referrer-policy"), "no-referrer");
+  assert.equal((await write(BROWSER_CROSS_SITE)).status, 403);
+  assert.equal((await write({ origin: "null", "sec-fetch-site": "cross-site" })).status, 403);
 });

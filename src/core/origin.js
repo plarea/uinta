@@ -9,7 +9,17 @@
 // protection: a request that says it came from another origin is
 // refused.
 //
-// Rule: take `Origin`; when it is absent, fall back to `Referer`.
+// Rule, in order:
+//   1. `Sec-Fetch-Site`, when present (every current browser sends it
+//      and page script cannot forge it): `same-origin` and `none`
+//      (a user-initiated navigation) are allowed; `same-site` (a
+//      sibling subdomain) and `cross-site` are refused. It decides
+//      first because the app serves `Referrer-Policy: no-referrer`
+//      (security-headers.js), and under that policy browsers send
+//      `Origin: null` on EVERY non-CORS POST, same-origin ones too
+//      (Fetch spec, "append a request Origin header"). Judging those by
+//      Origin alone would refuse the app's own writes.
+//   2. Otherwise take `Origin`; when it is absent, fall back to `Referer`.
 //   - neither header: allowed. Browsers always send Origin on a
 //     cross-origin POST, so this is a non-browser client or an old
 //     browser, not a cross-site request.
@@ -30,6 +40,11 @@ function originOf(value) {
 }
 
 export function isCrossOrigin(request, env) {
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (fetchSite !== null) {
+    const site = fetchSite.trim().toLowerCase();
+    return site !== "same-origin" && site !== "none";
+  }
   const origin = request.headers.get("origin");
   const source = origin ?? request.headers.get("referer");
   if (source === null) return false;
