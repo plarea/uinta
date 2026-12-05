@@ -1,48 +1,27 @@
+// @ts-nocheck — issue #63: module handlers receive untyped arg objects; JSDoc annotation of the module seam is the held-cleanup ratchet.
 // Tasks module: to-do lists and tasks (uinta issue #12).
 // Follows the calories module's patterns exactly: every query scoped by
 // user_id with cross-tenant access returning 404, soft deletes via
 // deleted_at, the shared idempotency convention on creates, and REST/MCP
 // parity over one set of operations.
 
-import { all, first, run } from "../../core/db.js";
-import { badRequest, notFound, HttpError } from "../../core/errors.js";
-import { sha256Hex } from "../../core/auth.js";
-import { addDays, denverDate, isValidDateStr } from "../../core/time.js";
+import { all, batch, first, run } from "../../core/db.js";
+import { badRequest, notFound } from "../../core/errors.js";
+import { createIdempotency } from "../../core/idempotency.js";
+import { addDays, denverDate } from "../../core/time.js";
+import { validateArgs } from "../../core/validate.js";
+import { PAGE_SCHEMA_PROPS, pageParams, nextCursor } from "../../core/pagination.js";
 
 const PRIORITIES = ["low", "normal", "high"];
 const STATUSES = ["open", "done"];
 const DEFAULT_LIST_NAME = "Inbox";
 
-// ---------- validation helpers ----------
-
-function requireName(v, field) {
-  if (typeof v !== "string" || v.trim() === "") throw badRequest(`${field} must be non-empty`);
-  return v;
-}
-
-function optionalNotes(v) {
-  if (v === undefined) return undefined;
-  if (v !== null && typeof v !== "string") throw badRequest("notes must be a string or null");
-  return v;
-}
-
-function optionalDueDate(v) {
-  if (v === undefined) return undefined;
-  if (v !== null && !isValidDateStr(v)) throw badRequest("due_date must be a YYYY-MM-DD date or null");
-  return v;
-}
-
-function optionalPriority(v) {
-  if (v === undefined) return undefined;
-  if (!PRIORITIES.includes(v)) throw badRequest(`priority must be one of ${PRIORITIES.join("|")}`);
-  return v;
-}
-
-function optionalStatus(v) {
-  if (v === undefined) return undefined;
-  if (!STATUSES.includes(v)) throw badRequest(`status must be one of ${STATUSES.join("|")}`);
-  return v;
-}
+// Argument validation lives in the shared kernel (core/validate.js,
+// #82): MCP calls are checked against the schemas below in app.js,
+// and the REST wrappers at the bottom run the same schemas over the
+// arguments they build. Handlers therefore receive arguments that are
+// already type/length/enum/date checked and only apply defaults and
+// semantic rules.
 
 const has = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
@@ -126,40 +105,9 @@ async function nextPosition(db, userId, listId) {
   return row.pos;
 }
 
-// ---------- idempotency (same convention as calories) ----------
+// ---------- idempotency (shared helper, A7 #77) ----------
 
-function stableStringify(v) {
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
-  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(v[k])}`).join(",")}}`;
-}
-
-async function idemLookup(db, userId, operation, key, payload) {
-  if (!key) return null;
-  const hash = await sha256Hex(stableStringify(payload));
-  const row = await first(
-    db,
-    "SELECT * FROM task_idempotency WHERE user_id = ? AND operation = ? AND idem_key = ?",
-    userId, operation, key,
-  );
-  if (!row) return { hash, replay: null };
-  if (row.payload_hash !== hash) {
-    throw new HttpError(409, "idempotency_conflict", "idempotency_key was already used with a different payload");
-  }
-  const body = JSON.parse(row.response_json);
-  body.idempotent_replay = true;
-  return { hash, replay: { status: 200, body } };
-}
-
-async function idemStore(db, userId, operation, key, hash, status, body) {
-  if (!key) return;
-  await run(
-    db,
-    `INSERT INTO task_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    userId, operation, key, hash, status, JSON.stringify(body), new Date().toISOString(),
-  );
-}
+const idempotency = createIdempotency("task_idempotency");
 
 // ---------- operations (shared by REST and MCP) ----------
 
@@ -167,38 +115,41 @@ async function createList(ctx, args = {}) {
   const { db, user } = ctx;
   const payload = { ...args };
   delete payload.idempotency_key;
-  const idem = await idemLookup(db, user.id, "create_list", args.idempotency_key, payload);
+  const idem = await idempotency.lookup(db, user.id, "create_list", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
-  const name = requireName(args.name, "name");
+  const name = args.name;
   const now = new Date().toISOString();
   const list = { id: crypto.randomUUID(), name, created_at: now, updated_at: now, deleted_at: null };
-  await run(
-    db,
-    "INSERT INTO task_lists (id, user_id, name, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, NULL)",
-    list.id, user.id, list.name, list.created_at, list.updated_at,
-  );
   const body = { list, idempotent_replay: false };
-  await idemStore(db, user.id, "create_list", args.idempotency_key, idem?.hash, 201, body);
+  const replay = await idempotency.commit(db, [
+    db.prepare(
+      "INSERT INTO task_lists (id, user_id, name, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, NULL)",
+    ).bind(list.id, user.id, list.name, list.created_at, list.updated_at),
+    idempotency.statement(db, user.id, "create_list", args.idempotency_key, idem?.hash, 201, body),
+  ], idem?.claim);
+  if (replay) return replay;
   return { status: 201, body };
 }
 
-async function listLists(ctx) {
+async function listLists(ctx, args = {}) {
   const { db, user } = ctx;
   await ensureInbox(db, user.id);
+  const page = pageParams(args);
   const rows = await all(
     db,
     `SELECT * FROM task_lists WHERE user_id = ? AND deleted_at IS NULL
-      ORDER BY (name = ?) DESC, created_at ASC, rowid ASC`,
-    user.id, DEFAULT_LIST_NAME,
+      ORDER BY (name = ?) DESC, created_at ASC, rowid ASC
+      LIMIT ? OFFSET ?`,
+    user.id, DEFAULT_LIST_NAME, page.limit, page.offset,
   );
-  return { status: 200, body: { lists: rows.map(listFromRow) } };
+  return { status: 200, body: { lists: rows.map(listFromRow), next_cursor: nextCursor(rows.length, page) } };
 }
 
 async function renameList(ctx, args = {}) {
   const { db, user } = ctx;
   const row = await getListRow(db, user.id, args.list_id);
-  const name = requireName(args.name, "name");
+  const name = args.name;
   const now = new Date().toISOString();
   await run(db, "UPDATE task_lists SET name = ?, updated_at = ? WHERE id = ? AND user_id = ?",
     name, now, row.id, user.id);
@@ -219,16 +170,17 @@ async function deleteList(ctx, args = {}) {
     throw badRequest("cannot delete the last remaining list");
   }
   const now = new Date().toISOString();
-  await run(db, "UPDATE task_lists SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-    now, now, row.id, user.id);
-  // The list's open items are soft-deleted with it. Done items keep
-  // deleted_at NULL: they stay readable (and patchable) by id as history.
-  await run(
-    db,
-    `UPDATE task_items SET deleted_at = ?, updated_at = ?
-      WHERE list_id = ? AND user_id = ? AND status = 'open' AND deleted_at IS NULL`,
-    now, now, row.id, user.id,
-  );
+  // The list and its open items are soft-deleted together, atomically
+  // (A6, #59). Done items keep deleted_at NULL: they stay readable
+  // (and patchable) by id as history.
+  await batch(db, [
+    db.prepare("UPDATE task_lists SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?")
+      .bind(now, now, row.id, user.id),
+    db.prepare(
+      `UPDATE task_items SET deleted_at = ?, updated_at = ?
+        WHERE list_id = ? AND user_id = ? AND status = 'open' AND deleted_at IS NULL`,
+    ).bind(now, now, row.id, user.id),
+  ]);
   return { status: 200, body: { deleted: listFromRow({ ...row, deleted_at: now, updated_at: now }) } };
 }
 
@@ -236,13 +188,13 @@ async function createTask(ctx, args = {}) {
   const { db, user } = ctx;
   const payload = { ...args };
   delete payload.idempotency_key;
-  const idem = await idemLookup(db, user.id, "create_task", args.idempotency_key, payload);
+  const idem = await idempotency.lookup(db, user.id, "create_task", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
-  const title = requireName(args.title, "title");
-  const notes = optionalNotes(args.notes) ?? null;
-  const dueDate = optionalDueDate(args.due_date) ?? null;
-  const priority = optionalPriority(args.priority) ?? "normal";
+  const title = args.title;
+  const notes = args.notes ?? null;
+  const dueDate = args.due_date ?? null;
+  const priority = args.priority ?? "normal";
 
   let list;
   if (args.list_id !== undefined && args.list_id !== null) {
@@ -266,16 +218,17 @@ async function createTask(ctx, args = {}) {
     updated_at: now,
     deleted_at: null,
   };
-  await run(
-    db,
-    `INSERT INTO task_items (id, user_id, list_id, title, notes, due_date, priority, status,
-       completed_at, position, created_at, updated_at, deleted_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?, ?, NULL)`,
-    task.id, user.id, task.list_id, task.title, task.notes, task.due_date,
-    task.priority, task.position, task.created_at, task.updated_at,
-  );
   const body = { task, idempotent_replay: false };
-  await idemStore(db, user.id, "create_task", args.idempotency_key, idem?.hash, 201, body);
+  const replay = await idempotency.commit(db, [
+    db.prepare(
+      `INSERT INTO task_items (id, user_id, list_id, title, notes, due_date, priority, status,
+         completed_at, position, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?, ?, NULL)`,
+    ).bind(task.id, user.id, task.list_id, task.title, task.notes, task.due_date,
+      task.priority, task.position, task.created_at, task.updated_at),
+    idempotency.statement(db, user.id, "create_task", args.idempotency_key, idem?.hash, 201, body),
+  ], idem?.claim);
+  if (replay) return replay;
   return { status: 201, body };
 }
 
@@ -292,9 +245,8 @@ async function getTaskRow(db, userId, taskId) {
 
 async function listTasks(ctx, args = {}) {
   const { db, user } = ctx;
-  const status = optionalStatus(args.status);
-  const dueBefore = optionalDueDate(args.due_before);
-  if (dueBefore === null) throw badRequest("due_before must be a YYYY-MM-DD date");
+  const status = args.status;
+  const dueBefore = args.due_before;
   const overdueOnly = args.overdue === true;
 
   const clauses = ["user_id = ?", "deleted_at IS NULL"];
@@ -315,13 +267,15 @@ async function listTasks(ctx, args = {}) {
     clauses.push("status = 'open' AND due_date IS NOT NULL AND due_date < ?");
     binds.push(denverDate());
   }
+  const page = pageParams(args);
   const rows = await all(
     db,
     `SELECT * FROM task_items WHERE ${clauses.join(" AND ")}
-      ORDER BY (due_date IS NULL), due_date ASC, position ASC, created_at ASC`,
-    ...binds,
+      ORDER BY (due_date IS NULL), due_date ASC, position ASC, created_at ASC
+      LIMIT ? OFFSET ?`,
+    ...binds, page.limit, page.offset,
   );
-  return { status: 200, body: { tasks: rows.map(taskFromRow) } };
+  return { status: 200, body: { tasks: rows.map(taskFromRow), next_cursor: nextCursor(rows.length, page) } };
 }
 
 async function updateTask(ctx, args = {}) {
@@ -338,12 +292,12 @@ async function updateTask(ctx, args = {}) {
     list_id: row.list_id,
     position: row.position,
   };
-  if (has(args, "title")) next.title = requireName(args.title, "title");
-  if (has(args, "notes")) next.notes = optionalNotes(args.notes);
-  if (has(args, "due_date")) next.due_date = optionalDueDate(args.due_date);
-  if (has(args, "priority")) next.priority = optionalPriority(args.priority);
+  if (has(args, "title")) next.title = args.title;
+  if (has(args, "notes")) next.notes = args.notes;
+  if (has(args, "due_date")) next.due_date = args.due_date;
+  if (has(args, "priority")) next.priority = args.priority;
   if (has(args, "status")) {
-    next.status = optionalStatus(args.status);
+    next.status = args.status;
     if (next.status === "done" && row.status !== "done") {
       next.completed_at = new Date().toISOString();
     } else if (next.status === "open") {
@@ -411,14 +365,14 @@ const TOOLS = [
       description: "Create a task list.",
       inputSchema: {
         type: "object",
-        properties: { idempotency_key: { type: "string" }, name: { type: "string" } },
+        properties: { idempotency_key: { type: "string", maxLength: 128 }, name: { type: "string", minLength: 1, maxLength: 200 } },
         required: ["name"],
       },
     },
     handler: createList,
   },
   {
-    def: { name: "list_lists", description: "List task lists. Creates the default Inbox on first use.", inputSchema: { type: "object", properties: {} } },
+    def: { name: "list_lists", description: "List task lists (paginated: limit/cursor, see next_cursor). Creates the default Inbox on first use.", inputSchema: { type: "object", properties: { ...PAGE_SCHEMA_PROPS } } },
     handler: listLists,
   },
   {
@@ -428,11 +382,11 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          idempotency_key: { type: "string" },
-          title: { type: "string" },
-          list_id: { type: "string" },
-          notes: { type: "string" },
-          due_date: { type: "string" },
+          idempotency_key: { type: "string", maxLength: 128 },
+          title: { type: "string", minLength: 1, maxLength: 200 },
+          list_id: { type: ["string", "null"], maxLength: 128 },
+          notes: { type: ["string", "null"], maxLength: 5000 },
+          due_date: { type: ["string", "null"], format: "date" },
           priority: { type: "string", enum: PRIORITIES },
         },
         required: ["title"],
@@ -443,14 +397,15 @@ const TOOLS = [
   {
     def: {
       name: "list_tasks",
-      description: "List tasks. Filters: list_id, status, due_before (exclusive), overdue (open and past due).",
+      description: "List tasks (paginated: limit/cursor, see next_cursor). Filters: list_id, status, due_before (exclusive), overdue (open and past due).",
       inputSchema: {
         type: "object",
         properties: {
-          list_id: { type: "string" },
+          list_id: { type: "string", maxLength: 128 },
           status: { type: "string", enum: STATUSES },
-          due_before: { type: "string" },
+          due_before: { type: "string", format: "date" },
           overdue: { type: "boolean" },
+          ...PAGE_SCHEMA_PROPS,
         },
       },
     },
@@ -463,13 +418,13 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          id: { type: "string" },
-          title: { type: "string" },
-          notes: { type: ["string", "null"] },
-          due_date: { type: ["string", "null"] },
+          id: { type: "string", maxLength: 128 },
+          title: { type: "string", minLength: 1, maxLength: 200 },
+          notes: { type: ["string", "null"], maxLength: 5000 },
+          due_date: { type: ["string", "null"], format: "date" },
           priority: { type: "string", enum: PRIORITIES },
           status: { type: "string", enum: STATUSES },
-          list_id: { type: "string" },
+          list_id: { type: "string", maxLength: 128 },
         },
         required: ["id"],
       },
@@ -477,7 +432,7 @@ const TOOLS = [
     handler: updateTask,
   },
   {
-    def: { name: "delete_task", description: "Soft-delete a task by id.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+    def: { name: "delete_task", description: "Soft-delete a task by id.", inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] } },
     handler: deleteTask,
   },
   {
@@ -488,24 +443,49 @@ const TOOLS = [
 
 // ---------- REST routes (same operations, same shapes) ----------
 
+// Every wrapper validates the arguments it builds against the same
+// schema the MCP surface enforces (#82), so REST and MCP reject
+// identically. rename_list / delete_list are REST-only operations and
+// carry their own schemas here.
+const S = (name) => TOOLS.find((t) => t.def.name === name).def.inputSchema;
+const RENAME_LIST_SCHEMA = {
+  type: "object",
+  properties: { list_id: { type: "string", maxLength: 128 }, name: { type: "string", minLength: 1, maxLength: 200 } },
+  required: ["list_id", "name"],
+};
+const DELETE_LIST_SCHEMA = {
+  type: "object",
+  properties: { list_id: { type: "string", maxLength: 128 } },
+  required: ["list_id"],
+};
+
+// List endpoints take limit/cursor as query parameters; limit is
+// coerced with Number(...) and the kernel then applies the same
+// integer rule an MCP caller faces (the calories search precedent).
+const pageQuery = (url) => ({
+  limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+  cursor: url.searchParams.get("cursor") ?? undefined,
+});
+
 const ROUTES = [
-  { method: "GET", pattern: /^\/api\/v1\/tasks\/lists$/, run: (ctx) => listLists(ctx) },
-  { method: "POST", pattern: /^\/api\/v1\/tasks\/lists$/, run: (ctx, m, body) => createList(ctx, body ?? {}) },
-  { method: "PATCH", pattern: /^\/api\/v1\/tasks\/lists\/([^/]+)$/, run: (ctx, m, body) => renameList(ctx, { ...(body ?? {}), list_id: decodeURIComponent(m[1]) }) },
-  { method: "DELETE", pattern: /^\/api\/v1\/tasks\/lists\/([^/]+)$/, run: (ctx, m) => deleteList(ctx, { list_id: decodeURIComponent(m[1]) }) },
+  { method: "GET", pattern: /^\/api\/v1\/tasks\/lists$/, run: (ctx, m, body, url) => listLists(ctx, validateArgs(S("list_lists"), pageQuery(url))) },
+  { method: "POST", pattern: /^\/api\/v1\/tasks\/lists$/, run: (ctx, m, body) => createList(ctx, validateArgs(S("create_list"), body ?? {})) },
+  { method: "PATCH", pattern: /^\/api\/v1\/tasks\/lists\/([^/]+)$/, run: (ctx, m, body) => renameList(ctx, validateArgs(RENAME_LIST_SCHEMA, { ...(body ?? {}), list_id: decodeURIComponent(m[1]) })) },
+  { method: "DELETE", pattern: /^\/api\/v1\/tasks\/lists\/([^/]+)$/, run: (ctx, m) => deleteList(ctx, validateArgs(DELETE_LIST_SCHEMA, { list_id: decodeURIComponent(m[1]) })) },
   { method: "GET", pattern: /^\/api\/v1\/tasks\/due$/, run: (ctx) => getDue(ctx) },
   {
     method: "GET", pattern: /^\/api\/v1\/tasks$/,
-    run: (ctx, m, body, url) => listTasks(ctx, {
+    run: (ctx, m, body, url) => listTasks(ctx, validateArgs(S("list_tasks"), {
       list_id: url.searchParams.get("list_id") ?? undefined,
       status: url.searchParams.get("status") ?? undefined,
       due_before: url.searchParams.get("due_before") ?? undefined,
       overdue: url.searchParams.get("overdue") === "true" ? true : undefined,
-    }),
+      ...pageQuery(url),
+    })),
   },
-  { method: "POST", pattern: /^\/api\/v1\/tasks$/, run: (ctx, m, body) => createTask(ctx, body ?? {}) },
-  { method: "PATCH", pattern: /^\/api\/v1\/tasks\/([^/]+)$/, run: (ctx, m, body) => updateTask(ctx, { ...(body ?? {}), id: decodeURIComponent(m[1]) }) },
-  { method: "DELETE", pattern: /^\/api\/v1\/tasks\/([^/]+)$/, run: (ctx, m) => deleteTask(ctx, { id: decodeURIComponent(m[1]) }) },
+  { method: "POST", pattern: /^\/api\/v1\/tasks$/, run: (ctx, m, body) => createTask(ctx, validateArgs(S("create_task"), body ?? {})) },
+  { method: "PATCH", pattern: /^\/api\/v1\/tasks\/([^/]+)$/, run: (ctx, m, body) => updateTask(ctx, validateArgs(S("update_task"), { ...(body ?? {}), id: decodeURIComponent(m[1]) })) },
+  { method: "DELETE", pattern: /^\/api\/v1\/tasks\/([^/]+)$/, run: (ctx, m) => deleteTask(ctx, validateArgs(S("delete_task"), { id: decodeURIComponent(m[1]) })) },
 ];
 
 export const tasksModule = {
@@ -513,6 +493,9 @@ export const tasksModule = {
   name: "Tasks",
   description: "To-do lists and task tracking.",
   implemented: true,
+  // User-data tables this module owns (A5, #58), CHILD-FIRST:
+  // task_items reference task_lists and foreign keys are enforced.
+  userTables: ["task_items", "task_lists", "task_idempotency"],
   mcpTools: TOOLS,
   routes: ROUTES,
 };

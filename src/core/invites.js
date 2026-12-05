@@ -32,11 +32,12 @@
 // this is defense in depth against scanning, not the primary control;
 // magic-link verify, the closest existing surface, is token-only too).
 
-import { all, first, run } from "./db.js";
+import { all, batch, first, run } from "./db.js";
 import { createUser, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader } from "./sessions.js";
 import { promoteAdminIfMatches } from "./observability.js";
 import { badRequest, HttpError, jsonResponse, notFound } from "./errors.js";
+import { pageParams, nextCursor } from "./pagination.js";
 import { baseUrl, EMAIL_RE, escapeHtml, FROM_EMAIL } from "./magic-links.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { htmlPage, pageShell } from "./page-style.js";
@@ -69,10 +70,14 @@ function inviteShape(row) {
   };
 }
 
-export async function listInvites(db) {
+// Bounded like every list (A8, #78): pageParams applies the shared
+// default 50 / max 200 window.
+export async function listInvites(db, page = {}) {
+  const { limit, offset } = pageParams(page);
   const rows = await all(
     db,
-    "SELECT * FROM core_invites ORDER BY created_at DESC, id DESC",
+    "SELECT * FROM core_invites ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+    limit, offset,
   );
   return rows.map(inviteShape);
 }
@@ -149,7 +154,12 @@ If you weren't expecting it, you can ignore this email.</p>
 
 // ---------- issuance ----------
 
-async function createInvite(db, env, { email, note, createdBy }) {
+// Build a fresh invite row plus its INSERT as a prepared statement
+// (A6, #59), so callers can commit the insert in the same atomic
+// batch as the revocations it replaces. `deliver` sends the invite
+// email; it runs only after the batch commits, and a delivery failure
+// never fails the request (the admin can resend; the row stands).
+async function prepareInvite(db, env, { email, note, createdBy }) {
   const token = `inv_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
   const now = new Date();
   const row = {
@@ -163,33 +173,32 @@ async function createInvite(db, env, { email, note, createdBy }) {
     accepted_user_id: null,
     revoked_at: null,
   };
-  await run(
-    db,
+  const statement = db.prepare(
     `INSERT INTO core_invites
        (id, email, token_hash, note, created_by, created_at, expires_at, accepted_at, accepted_user_id, revoked_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
-    row.id, email, await sha256Hex(token), row.note, row.created_by, row.created_at, row.expires_at,
-  );
-  const link = `${baseUrl(env)}/invite/${token}`;
-  try {
-    await sendInviteEmail(env, email, link, db);
-  } catch (err) {
-    // Same rule as magic links: a delivery failure must not fail the
-    // request; the admin can resend. The invite row stands.
-    console.error(`[invite] failed to send invite email: ${err?.message ?? err}`);
-  }
-  return row;
+  ).bind(row.id, email, await sha256Hex(token), row.note, row.created_by, row.created_at, row.expires_at);
+  const deliver = async () => {
+    const link = `${baseUrl(env)}/invite/${token}`;
+    try {
+      await sendInviteEmail(env, email, link, db);
+    } catch (err) {
+      // Same rule as magic links: a delivery failure must not fail the
+      // request; the admin can resend. The invite row stands.
+      console.error(`[invite] failed to send invite email: ${err?.message ?? err}`);
+    }
+  };
+  return { row, statement, deliver };
 }
 
 // Revoke every pending invite for an email (normally at most one can
-// exist, but the invariant is enforced here rather than assumed).
-async function revokePendingInvites(db, email) {
-  await run(
-    db,
+// exist, but the invariant is enforced here rather than assumed), as
+// a prepared statement for batching (A6, #59).
+function revokePendingStatement(db, email) {
+  return db.prepare(
     `UPDATE core_invites SET revoked_at = ?
       WHERE email = ? AND accepted_at IS NULL AND revoked_at IS NULL`,
-    new Date().toISOString(), email,
-  );
+  ).bind(new Date().toISOString(), email);
 }
 
 // Issue an invite for an email that has no account: "sent" for a fresh
@@ -198,8 +207,15 @@ async function revokePendingInvites(db, email) {
 // dies). Returns the new row alongside the outcome.
 export async function issueInvite(db, env, { email, note, createdBy }) {
   const pending = await findPendingInviteForEmail(db, email);
-  if (pending) await revokePendingInvites(db, email);
-  const row = await createInvite(db, env, { email, note, createdBy });
+  const { row, statement, deliver } = await prepareInvite(db, env, { email, note, createdBy });
+  // Revoke-then-replace commits atomically (A6, #59): a failure can
+  // no longer leave the email with no live invite (or two).
+  if (pending) {
+    await batch(db, [revokePendingStatement(db, email), statement]);
+  } else {
+    await statement.run();
+  }
+  await deliver();
   return { outcome: pending ? "resent" : "sent", invite: inviteShape(row) };
 }
 
@@ -240,7 +256,12 @@ export async function handleAdminInvitesApi(db, env, request, url, user, readJso
   }
 
   if (url.pathname === "/api/v1/admin/invites" && request.method === "GET") {
-    return jsonResponse(200, { invites: await listInvites(db) });
+    const page = pageParams({
+      limit: url.searchParams.get("limit") ?? undefined,
+      cursor: url.searchParams.get("cursor") ?? undefined,
+    });
+    const invites = await listInvites(db, page);
+    return jsonResponse(200, { invites, next_cursor: nextCursor(invites.length, page) });
   }
 
   const resendMatch = INVITE_RESEND_PATH.exec(url.pathname);
@@ -254,11 +275,18 @@ export async function handleAdminInvitesApi(db, env, request, url, user, readJso
     if (account) {
       throw new HttpError(409, "already_registered", "that email already has an account");
     }
-    await revokePendingInvites(db, row.email);
+    // Revoke the pending invites (including this row when it is still
+    // live) and issue the replacement in ONE atomic batch (A6, #59).
+    const { row: fresh, statement, deliver } = await prepareInvite(db, env,
+      { email: row.email, note: row.note, createdBy: user.id });
+    const statements = [revokePendingStatement(db, row.email)];
     if (!row.revoked_at) {
-      await run(db, "UPDATE core_invites SET revoked_at = ? WHERE id = ?", new Date().toISOString(), row.id);
+      statements.push(db.prepare("UPDATE core_invites SET revoked_at = ? WHERE id = ?")
+        .bind(new Date().toISOString(), row.id));
     }
-    const fresh = await createInvite(db, env, { email: row.email, note: row.note, createdBy: user.id });
+    statements.push(statement);
+    await batch(db, statements);
+    await deliver();
     return jsonResponse(200, { ok: true, outcome: "resent", invite: inviteShape(fresh) });
   }
 

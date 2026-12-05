@@ -9,7 +9,7 @@ import { addDays, denverDate } from "../src/core/time.js";
 import { first } from "../src/core/db.js";
 
 async function setupTasks() {
-  const s = await setup();
+  const s = await setup({ withSessions: true });
   await registry.setEnabled(s.db, s.users.a.id, "tasks", true);
   await registry.setEnabled(s.db, s.users.b.id, "tasks", true);
   // C: nothing enabled.
@@ -352,7 +352,7 @@ test("isolation: B cannot read, patch, or delete A's lists or tasks (404)", asyn
 // ---------- registry gating ----------
 
 test("registry: tasks tools and routes appear only when the module is enabled", async () => {
-  const { client, tokens } = await setupTasks();
+  const { client, tokens, sessions } = await setupTasks();
   // C has nothing enabled: no tools, routes blocked.
   assert.deepEqual(await client.mcpList(tokens.c), []);
   const blocked = await client.req("GET", "/api/v1/tasks/lists", { token: tokens.c });
@@ -360,7 +360,7 @@ test("registry: tasks tools and routes appear only when the module is enabled", 
   assert.equal(blocked.json.error.code, "tool_not_enabled");
 
   // Enable tasks for C: exactly the 7 tasks tools appear, routes open.
-  await client.req("PATCH", "/api/v1/modules", { token: tokens.c, body: { key: "tasks", enabled: true } });
+  await client.req("PATCH", "/api/v1/modules", { session: sessions.c, body: { key: "tasks", enabled: true } });
   assert.deepEqual((await client.mcpList(tokens.c)).map((t) => t.name).sort(), [...TASK_TOOLS].sort());
   const open = await client.req("GET", "/api/v1/tasks/lists", { token: tokens.c });
   assert.equal(open.status, 200);
@@ -369,4 +369,37 @@ test("registry: tasks tools and routes appear only when the module is enabled", 
   const aNames = (await client.mcpList(tokens.a)).map((t) => t.name);
   assert.equal(aNames.length, 17);
   for (const name of TASK_TOOLS) assert.ok(aNames.includes(name), `A sees ${name}`);
+});
+
+test("A6 (#59): a module create is atomic — an injected mid-batch failure writes neither row", async () => {
+  const { createLocalDb, applyMigrations } = await import("../src/local/d1-adapter.js");
+  const { createUser, issueToken } = await import("../src/core/auth.js");
+  const { createApp, registry } = await import("../src/index.js");
+  const { all } = await import("../src/core/db.js");
+  const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, MIGRATIONS);
+  const user = await createUser(db, { name: "Atomic" });
+  await registry.setEnabled(db, user.id, "tasks", true);
+  const token = await issueToken(db, user.id, "test");
+  // Wrap the db so every batch gains a failing final statement.
+  const failingDb = {
+    prepare: (sql) => db.prepare(sql),
+    exec: (sql) => db.exec(sql),
+    batch: (statements) => db.batch([
+      ...statements,
+      db.prepare("INSERT INTO table_that_does_not_exist (id) VALUES (1)").bind(),
+    ]),
+  };
+  const app = createApp({ db: failingDb, env: {} });
+  const res = await app.handle(new Request("http://test/api/v1/tasks/lists", {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ name: "Doomed list", idempotency_key: "atomic-1" }),
+  }));
+  assert.equal(res.status, 500);
+  assert.equal((await all(db, "SELECT COUNT(*) AS n FROM task_lists WHERE user_id = ?", user.id))[0].n, 0,
+    "the list insert rolled back with the batch");
+  assert.equal((await all(db, "SELECT COUNT(*) AS n FROM task_idempotency WHERE user_id = ?", user.id))[0].n, 0,
+    "no idempotency record survived either");
 });

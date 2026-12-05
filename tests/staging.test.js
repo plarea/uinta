@@ -206,3 +206,32 @@ test("rendering production with the guard passes; the guard trips on the staging
 test("render fails on unresolved placeholders", () => {
   assert.throws(() => renderTemplate(prodTemplate, { D1_DATABASE_ID: "x" }), /unresolved placeholder/);
 });
+
+// ---------- workers.dev entry points (issue #54) ----------
+// The staging template has always set workers_dev = false; production
+// must too, or the Worker also serves at toolbox.<account>.workers.dev
+// — a second entry point where APP_BASE_URL and the OAuth resource
+// point at toolbox.txe.app. preview_urls = false closes the per-version
+// URLs the same way. These guards keep the settings from silently
+// disappearing from the templates again.
+
+const committedConfig = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+
+test("production template and committed wrangler.toml disable workers.dev and preview URLs", () => {
+  for (const [label, text] of [["wrangler.toml.template", prodTemplate], ["wrangler.toml", committedConfig]]) {
+    assert.ok(text.includes("workers_dev = false"), `${label} must set workers_dev = false`);
+    assert.ok(text.includes("preview_urls = false"), `${label} must set preview_urls = false`);
+  }
+  assert.ok(stagingTemplate.includes("workers_dev = false"),
+    "staging template must keep workers_dev = false");
+});
+
+test("rendered production and staging configs keep the workers.dev settings", () => {
+  const prod = renderTemplate(prodTemplate,
+    { D1_DATABASE_ID: "d1-id", KV_NAMESPACE_ID: "kv-id" }, { forbid: "TEST_OUTBOX" });
+  assert.ok(prod.includes("workers_dev = false"), "production render must keep workers_dev = false");
+  assert.ok(prod.includes("preview_urls = false"), "production render must keep preview_urls = false");
+  const staging = renderTemplate(stagingTemplate,
+    { STAGING_D1_DATABASE_ID: "d1-id", STAGING_KV_NAMESPACE_ID: "kv-id" });
+  assert.ok(staging.includes("workers_dev = false"), "staging render must keep workers_dev = false");
+});

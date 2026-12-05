@@ -15,3 +15,11 @@ export async function all(db, sql, ...args) {
   const res = await db.prepare(sql).bind(...args).all();
   return res.results ?? res;
 }
+
+// Run prepared statements (db.prepare(sql).bind(...args)) as one
+// atomic batch: D1 batches are a single transaction, and the local
+// adapter wraps BEGIN/COMMIT/ROLLBACK to match. If any statement
+// fails, none of them take effect.
+export async function batch(db, statements) {
+  return db.batch(statements);
+}
