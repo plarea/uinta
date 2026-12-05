@@ -437,3 +437,45 @@ test("H2: schema guard — every table with a user_id column is deleted or allow
     assert.ok(tables.includes(name), `deletion set names missing table ${name}`);
   }
 });
+
+test("L4 (#53): deletion removes the user's invites and anonymizes invites they sent", async () => {
+  const { db, users } = await setup();
+  const A = users.a.id;
+  const B = users.b.id;
+  await run(db, "UPDATE core_users SET email = 'a@example.com' WHERE id = ?", A);
+  await run(db, "UPDATE core_users SET email = 'b@example.com' WHERE id = ?", B);
+  const now = new Date().toISOString();
+  const invite = async (id, email, createdBy, acceptedUserId) => {
+    await run(db, `INSERT INTO core_invites
+      (id, email, token_hash, note, created_by, created_at, expires_at, accepted_at, accepted_user_id, revoked_at)
+      VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL)`,
+      id, email, `th-${id}`, createdBy, now, now, acceptedUserId ? now : null, acceptedUserId);
+  };
+  await invite("inv-a-pending", "a@example.com", B, null);        // A as invitee (pending)
+  await invite("inv-a-accepted", "a@example.com", B, A);          // A as invitee (accepted)
+  await invite("inv-a-sent", "third@example.com", A, null);       // A as sender, third party
+  await invite("inv-a-sent-accepted", "b@example.com", A, B);     // A as sender, B accepted
+  await invite("inv-b-sent", "third@example.com", B, null);       // B as sender (untouched)
+
+  const userRow = await first(db, "SELECT id, email FROM core_users WHERE id = ?", A);
+  await deleteUserAccount(db, {}, userRow, registry);
+
+  const rows = await all(db, "SELECT id, email, created_by, accepted_user_id FROM core_invites ORDER BY id");
+  // No row anywhere contains A's email or id in any of the three columns.
+  for (const r of rows) {
+    assert.notEqual(r.email, "a@example.com");
+    assert.notEqual(r.accepted_user_id, A);
+    assert.notEqual(r.created_by, A);
+  }
+  const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+  assert.equal(byId["inv-a-pending"], undefined, "invitee row deleted");
+  assert.equal(byId["inv-a-accepted"], undefined, "accepted invitee row deleted");
+  // Invites A sent survive for their recipients, anonymized.
+  assert.equal(byId["inv-a-sent"].email, "third@example.com");
+  assert.equal(byId["inv-a-sent"].created_by, null);
+  assert.equal(byId["inv-a-sent-accepted"].email, "b@example.com");
+  assert.equal(byId["inv-a-sent-accepted"].created_by, null);
+  assert.equal(byId["inv-a-sent-accepted"].accepted_user_id, B, "the recipient's acceptance is untouched");
+  // B's own sent invite is fully untouched.
+  assert.equal(byId["inv-b-sent"].created_by, B);
+});
