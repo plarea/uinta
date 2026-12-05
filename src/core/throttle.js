@@ -138,27 +138,31 @@ async function overBudget(env, counter, prefix, client, limit) {
 //                        written when the throttle first trips)
 //   { throttled: false, log: null | "log" | "suppressed" | "throttled" }
 //                        what to write: nothing, the row, or a summary.
-// `credential: false` is for errors that are not a failed credential
+// `logged: false` counts a failure on a path outside the API surface
+// without writing a row. `credential: false` is for errors that are not a failed credential
 // (a valid token with the wrong scope, a 500): they get the bounded
 // log but are never counted toward the throttle, and keep their own
 // status and challenge headers.
-export async function noteFailedAuth(env, request, { credential = true } = {}) {
+export async function noteFailedAuth(env, request, { credential = true, logged = true } = {}) {
   const client = clientKey(request);
-  if (!credential) return { throttled: false, log: client === null ? "log" : admitLog(client) };
+  // `logged: false` is for a path outside the API surface: the failure is
+  // still counted (it costs the same token lookup), but writes no row.
+  const admit = (kind) => (logged ? admitLog(client, kind) : null);
+  if (!credential) return { throttled: false, log: !logged ? null : client === null ? "log" : admitLog(client) };
   if (client === null) {
     // No IP: not behind Cloudflare (local dev, tests; in production the
     // header is always set and cannot be removed by the caller). Nothing
     // to count by, so nothing is throttled or sampled.
-    return { throttled: false, log: "log" };
+    return { throttled: false, log: logged ? "log" : null };
   }
   const { over } = await overBudget(env, failedByClient, "fail", client, FAILED_AUTH_LIMIT);
   if (over) {
     // One summary row per client per window, whichever of the in-isolate
     // count or the bound limiter tripped first.
     const first = throttledSummaries.hit(client, clock()) === 1;
-    return { throttled: true, log: first ? admitLog(client, "throttled") : null };
+    return { throttled: true, log: first ? admit("throttled") : null };
   }
-  return { throttled: false, log: admitLog(client) };
+  return { throttled: false, log: admit(null) };
 }
 
 // The public paths under the per-client request budget: the endpoints

@@ -435,10 +435,14 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // nothing, and the /tools page makes one on every anonymous load).
     const credential = err instanceof HttpError && err.status === 401
       && isThrottleableCredential(request.headers.get("authorization"));
-    const verdict = apiSurface ? await noteFailedAuth(env, request, { credential }) : { throttled: false, log: null };
+    // Counted on every path (an unmatched route runs the same token lookup
+    // as /api/v1/*); logged only on the API surface.
+    const verdict = apiSurface || credential
+      ? await noteFailedAuth(env, request, { credential, logged: apiSurface })
+      : { throttled: false, log: null };
     if (verdict.throttled) {
       const throttled = await tooManyRequests(requestId);
-      await logFailedAuth(request, url, requestId, throttled.status, err, verdict.log);
+      if (apiSurface) await logFailedAuth(request, url, requestId, throttled.status, err, verdict.log);
       return throttled;
     }
     const response = await withRequestId(errorResponse(err), requestId);

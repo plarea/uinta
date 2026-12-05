@@ -99,6 +99,22 @@ test("requests with no Authorization header are never throttled, only log-bounde
   assert.ok((await logRows(db)).length <= FAILED_AUTH_LOG_PER_CLIENT + 2, "log rows stay bounded");
 });
 
+test("a failed token on a path outside the API surface is counted and throttled, but writes no log row", async () => {
+  const { app, db } = await setup();
+  const ip = "203.0.113.34";
+  for (const path of ["/nope", "/api/v1"]) {
+    resetThrottleState();
+    const guess = () => bad(app, ip, path);
+    for (let i = 0; i < FAILED_AUTH_LIMIT; i++) assert.equal((await guess()).status, 401, `${path} attempt ${i + 1}`);
+    assert.equal((await guess()).status, 429, path);
+  }
+  assert.equal((await logRows(db)).length, 0, "nothing is logged for non-API paths");
+  // The count is shared with the API surface.
+  resetThrottleState();
+  for (let i = 0; i < FAILED_AUTH_LIMIT; i++) await bad(app, ip, "/nope");
+  assert.equal((await bad(app, ip)).status, 429);
+});
+
 test("logout is not budgeted: a signed-in user can always sign out from a busy address", async () => {
   const { app, sessions } = await setup({ withSessions: true });
   const ip = "203.0.113.27";

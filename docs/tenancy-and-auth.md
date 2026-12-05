@@ -168,7 +168,9 @@ both; the numbers are constants at the top of that file.
   throttled, so a noisy client cannot lock its own valid token out. Only a
   failed credential (`401`) counts: a `tb_` token (including a valid one
   sent to a session-only route, which is a client bug), or any bearer that
-  is not shaped like a provider-issued token. A request with no
+  is not shaped like a provider-issued token. The count applies to every path
+  (an unmatched route runs the same token lookup as `/api/v1/*`); only the
+  log rows are limited to `/api/v1/*` and `/mcp`. A request with no
   `Authorization` header does not count (it guesses nothing, and the
   `/tools` page makes one on every anonymous load); it is still bounded by
   the log bound. A valid token with the
