@@ -224,7 +224,11 @@ test("concurrent magic-link verify and invite accept for one email yield exactly
     raw(app, "POST", `/invite/${inviteToken}/accept`),
   ]);
   assert.equal(v.status, 200, v.text);
-  assert.equal(a.status, 302, a.text);
+  // Verify now spends a pending invite (#147), so whichever claims the
+  // invite first wins: accept either signs in (302) or finds the invite
+  // already spent (400). The account-identity invariants below hold
+  // either way.
+  assert.ok([302, 400].includes(a.status), `accept ${a.status}: ${a.text}`);
 
   const users = await all(db, "SELECT id FROM core_users WHERE email = ?", "both@example.com");
   assert.equal(users.length, 1);
