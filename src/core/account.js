@@ -3,16 +3,23 @@
 //   GET    /api/v1/account                    { id, email, created_at, is_admin }
 //   GET    /api/v1/account/sessions           the caller's live sessions
 //   DELETE /api/v1/account/sessions/<id>      revoke one of the caller's sessions
-//   POST   /api/v1/account/sessions/revoke-all  sign out everywhere
+//   POST   /api/v1/account/sessions/revoke-all  sign out everywhere: every
+//                                             session AND every OAuth
+//                                             connection (#76)
+//   GET    /api/v1/account/connections        the caller's OAuth connections
+//   DELETE /api/v1/account/connections/<id>   disconnect one (revoke the grant
+//                                             and its tokens; core/connections.js)
 //   DELETE /api/v1/account                    hard-delete the account + all data
 //
-// Auth is the account-endpoint rule (bearer OR session cookie, cookie
-// writes need the X-Toolbox-Page header) — enforced in app.js before
-// dispatch. The tenant is always the authenticated user; another user's
-// session id reads as not found, exactly like token revoke.
+// Auth: session class only (the browser session cookie; writes need
+// the X-Toolbox-Page header), enforced by app.js's route table before
+// dispatch. Bearer and OAuth credentials never reach these. The tenant
+// is always the authenticated user; another user's session or
+// connection id reads as not found, exactly like token revoke.
 
 import { batch, first } from "./db.js";
 import { jsonResponse, notFound } from "./errors.js";
+import { listConnections, revokeAllConnections, revokeConnection } from "./connections.js";
 import { pageParams, nextCursor } from "./pagination.js";
 import { isAdmin } from "./observability.js";
 import {
@@ -20,6 +27,7 @@ import {
 } from "./sessions.js";
 
 const SESSION_PATH = /^\/api\/v1\/account\/sessions\/([^/]+)$/;
+const CONNECTION_PATH = /^\/api\/v1\/account\/connections\/([^/]+)$/;
 
 // CORE's own user-data tables, deleted before the user row itself
 // (foreign keys are enforced). Module tables are NOT listed here
@@ -169,12 +177,50 @@ export async function handleAccountEndpoints(db, env, request, url, user, curren
     return jsonResponse(200, { sessions, next_cursor: nextCursor(sessions.length, page) });
   }
 
+  // Sign out everywhere (decision on #76): every browser session AND
+  // every OAuth connection, because someone who suspects a compromise
+  // expects everything disconnected. API tokens (tb_) are NOT touched:
+  // they are managed on /tools. Sessions go first (one D1 statement);
+  // the grants live in KV, which has no transactions, so a failure part
+  // way is reported as such (500 connections_revoke_incomplete) rather
+  // than as a clean sweep. The sessions stay revoked either way.
   if (url.pathname === "/api/v1/account/sessions/revoke-all" && request.method === "POST") {
     const revoked = await revokeAllUserSessions(db, user.id);
-    const res = jsonResponse(200, { ok: true, revoked });
+    const connections = await revokeAllConnections(env, user);
+    const res = connections.complete
+      ? jsonResponse(200, { ok: true, revoked, connections_revoked: connections.revoked })
+      : jsonResponse(500, {
+        error: {
+          code: "connections_revoke_incomplete",
+          message: "every browser session was signed out, but some assistant connections could not be "
+            + "disconnected; sign in again and retry",
+        },
+      });
     // The caller's own session is among the revoked: clear the cookie.
     res.headers.set("set-cookie", clearSessionCookieHeader());
     return res;
+  }
+
+  if (url.pathname === "/api/v1/account/connections" && request.method === "GET") {
+    const body = await listConnections(db, env, user, {
+      limit: url.searchParams.get("limit") ?? undefined,
+      cursor: url.searchParams.get("cursor") ?? undefined,
+    });
+    return jsonResponse(200, body);
+  }
+
+  const connectionMatch = CONNECTION_PATH.exec(url.pathname);
+  if (connectionMatch && request.method === "DELETE") {
+    let grantId = null;
+    try {
+      grantId = decodeURIComponent(connectionMatch[1]);
+    } catch {
+      grantId = null;
+    }
+    if (!(await revokeConnection(db, env, user, grantId))) {
+      throw notFound("connection_not_found", "connection not found");
+    }
+    return jsonResponse(200, { ok: true });
   }
 
   const sessionMatch = SESSION_PATH.exec(url.pathname);

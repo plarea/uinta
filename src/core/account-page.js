@@ -1,6 +1,6 @@
 // GET /account: account self-service, session-gated (anonymous
 // visitors are redirected to the landing page). Tabs as in the approved
-// mockup: Profile, Sessions, Billing, Delete account.
+// mockup: Profile, Sessions, Connections (#76), Billing, Delete account.
 //
 // The shell is server-rendered; the data comes from the account API
 // (core/account.js) over the session cookie, with the X-Toolbox-Page
@@ -41,6 +41,7 @@ account.</div>`
 <div class="tabs" role="tablist">
 <button role="tab" id="tab-profile" aria-selected="true" data-tab="profile">Profile</button>
 <button role="tab" id="tab-sessions" aria-selected="false" data-tab="sessions">Sessions</button>
+<button role="tab" id="tab-connections" aria-selected="false" data-tab="connections">Connections</button>
 <button role="tab" id="tab-billing" aria-selected="false" data-tab="billing">Billing</button>
 <button role="tab" id="tab-delete" aria-selected="false" data-tab="delete">Delete account</button>
 </div>
@@ -57,11 +58,25 @@ changed here.</p>
 </section>
 
 <section id="panel-sessions" role="tabpanel" hidden>
-<p>These are the browsers signed in to your account. Revoking a
+<p>These are the browsers signed in to your account. Revoking one
 session signs that browser out; it does not affect your access
 tokens or assistant connections.</p>
 <div id="sessions"></div>
 <p><button id="revoke-all" type="button">Sign out everywhere</button></p>
+<p class="muted">Sign out everywhere signs out every browser, including
+this one, <strong>and disconnects every connected assistant</strong>
+(see Connections). API tokens are not affected; revoke those on
+<a href="/tools">Modules &amp; tokens</a>.</p>
+</section>
+
+<section id="panel-connections" role="tabpanel" hidden>
+<p>These are the assistants and apps you connected to Toolbox by
+signing in and approving them. Disconnecting one revokes its access
+right away; to use it again you approve it again. API tokens you
+pasted into an assistant are listed on
+<a href="/tools">Modules &amp; tokens</a> instead.</p>
+<div id="connections"></div>
+<p><button id="connections-more" type="button" hidden>Show more</button></p>
 </section>
 
 <section id="panel-billing" role="tabpanel" hidden>
