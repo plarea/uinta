@@ -32,14 +32,23 @@ jobs:
       # install scripts ever execute in CI.
       - run: npm ci --ignore-scripts
 
-      # No typechecker is configured (plain ESM JavaScript, no build
-      # step), so CI syntax-checks every source file instead.
-      - name: Syntax check
-        run: |
-          for f in $(find src tests -name '*.js'); do node --check "$f"; done
+      # Dependency audit (issue #64, K5), reporting only: the shipped
+      # tree is a single runtime dependency, and gating merges on
+      # `npm audit` would block on transitive advisories that often
+      # have no fix available yet. The result stays visible in this
+      # job's log; Dependabot files the actual upgrade PRs.
+      - name: Dependency audit (report only)
+        run: npm audit --omit=dev --audit-level=high
+        continue-on-error: true
 
-      - name: Run tests
-        run: npm test
+      # One gate for everything (issues #63 + #64): lint + typecheck +
+      # test via the same `npm run check` agents run locally. It
+      # replaces the old node --check syntax pass, which tsc and
+      # ESLint subsume (both parse every file they cover). The deploy
+      # pipeline's verify job runs this exact command (#64), so CI and
+      # deploy can no longer drift apart.
+      - name: Lint, typecheck, test
+        run: npm run check
 
       # Coverage (K7, #81): the same suite under Node's built-in
       # coverage reporter — no new dependency. The threshold flags in
@@ -86,3 +95,30 @@ jobs:
 
       - name: Bundle src/worker.js (dry run, both templates)
         run: bash scripts/bundle-check.sh
+
+  # Migrations are append-only (issue #64, K5; AGENTS.md invariant 5):
+  # D1 never re-runs an edited migration, so modifying or deleting a
+  # migration that already exists on the base branch would silently
+  # diverge the schema from production. Additions are fine. This job
+  # is not in the ruleset's required checks (test, terraform-checks);
+  # the owner can promote it there to make it merge-blocking.
+  migration-guard:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Fail if an existing migration was modified or deleted
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          bad=$(git diff --name-status "$BASE_SHA...HEAD" -- migrations/ | grep -E '^[MDRT]' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Migrations are append-only. This change modifies, deletes or renames migration files that already exist on the base branch:"
+            printf '%s\n' "$bad"
+            echo "D1 never re-runs an edited migration, so the change would silently diverge from production. Add a NEW migration file with the next number instead (AGENTS.md invariant 5, issue #64)."
+            exit 1
+          fi
+          echo "migration guard: additions only (or no migration changes)"
