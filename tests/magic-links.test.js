@@ -211,7 +211,7 @@ test("GET /auth/verify never claims the link: any number of GETs leave it redeem
   const ok = await redeem(app, token);
   assert.equal(ok.status, 200);
   assert.ok(ok.text.includes("You are signed in"));
-  assert.match(ok.headers.get("set-cookie"), /^tb_session=/);
+  assert.match(ok.headers.get("set-cookie"), /^__Host-tb_session=/);
   assert.equal((await redeem(app, token)).status, 400);
   // A GET after redemption is the generic error page.
   assert.equal((await peek(app, token)).status, 400);
@@ -229,7 +229,7 @@ test("POST /auth/verify accepts the form body the confirmation page posts", asyn
   }));
   assert.equal(res.status, 200);
   assert.ok((await res.text()).includes("You are signed in"));
-  assert.match(res.headers.get("set-cookie"), /^tb_session=/);
+  assert.match(res.headers.get("set-cookie"), /^__Host-tb_session=/);
 });
 
 test("POST /auth/verify: concurrent redemptions of one link succeed exactly once", async () => {

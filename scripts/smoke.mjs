@@ -175,7 +175,7 @@ step("magic-link login via test outbox (real flow)", async () => {
   assert(peek.status === 200 && pjson?.ok === true && pjson?.email === SMOKE_EMAIL,
     `verify GET: got ${peek.status} ${JSON.stringify(pjson)}`);
   const peekCookies = typeof peek.headers.getSetCookie === "function" ? peek.headers.getSetCookie() : [];
-  assert(!peekCookies.some((c) => c.startsWith("tb_session=")), "verify GET must not set a session cookie");
+  assert(!peekCookies.some((c) => c.startsWith("tb_session=") || c.startsWith("__Host-tb_session=")), "verify GET must not set a session cookie");
   const linkToken = new URL(link).searchParams.get("token");
   const verify = await fetch(new URL("/auth/verify", link), {
     method: "POST",
