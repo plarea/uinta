@@ -2,14 +2,15 @@
 // SQLite-backed D1 adapter. Run `npm run seed` first, then `npm run dev`.
 
 import { createServer } from "node:http";
-import { existsSync } from "node:fs";
 import { createLocalDb, applyMigrations } from "./d1-adapter.js";
 import { createApp } from "../index.js";
 
 const dbPath = process.env.TOOLBOX_DB ?? "./toolbox-dev.db";
-const fresh = !existsSync(dbPath);
 const db = createLocalDb(dbPath);
-if (fresh) await applyMigrations(db, new URL("../../migrations", import.meta.url).pathname);
+// Pending migrations apply on every start (tracked in _migrations), so
+// an existing dev DB picks up new migrations instead of silently
+// keeping its old schema (#92).
+await applyMigrations(db, new URL("../../migrations", import.meta.url).pathname);
 
 const app = createApp({ db, env: process.env });
 const port = Number(process.env.PORT ?? 8787);

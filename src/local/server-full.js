@@ -17,7 +17,8 @@
 // OAuth grants do not survive a restart — fine for smoke runs, which
 // authenticate with magic links and tb_ tokens.
 //
-// Usage (fresh DB so migrations + staging settings apply):
+// Usage (fresh DB so staging settings apply; migrations themselves
+// now apply on every start, #92):
 //   rm -f /tmp/toolbox-full.db
 //   TOOLBOX_DB=/tmp/toolbox-full.db TEST_OUTBOX=1 PORT=8791 npm run dev:full
 //   SMOKE_BASE_URL=http://localhost:8791 npm run smoke
@@ -31,16 +32,16 @@ register("../../tests/cloudflare-workers-hook.mjs", import.meta.url);
 globalThis.Cloudflare = { compatibilityFlags: { global_fetch_strictly_public: true } };
 
 const { createServer } = await import("node:http");
-const { existsSync } = await import("node:fs");
 const { createLocalDb, applyMigrations } = await import("./d1-adapter.js");
 const { createMemoryKv } = await import("./kv-stub.js");
 const worker = (await import("../worker.js")).default;
 
 const port = Number(process.env.PORT ?? 8788);
 const dbPath = process.env.TOOLBOX_DB ?? "./toolbox-full-dev.db";
-const fresh = !existsSync(dbPath);
 const db = createLocalDb(dbPath);
-if (fresh) await applyMigrations(db, new URL("../../migrations", import.meta.url).pathname);
+// Pending migrations apply on every start (tracked in _migrations),
+// same as server.js (#92).
+await applyMigrations(db, new URL("../../migrations", import.meta.url).pathname);
 
 const env = {
   ...process.env,
