@@ -57,10 +57,26 @@ test("batches are refused with a clear 400 and run nothing", async () => {
   const control = await client.mcp(tokens.a, "tools/call", { name: "create_list", arguments: { name: "x" } });
   assert.equal(control.status, 200);
   assert.equal((await all(db, "SELECT id FROM task_lists")).length, 1, "the same call alone does run (control)");
-  // One message per request still works, notifications included.
+  // One message per request still works.
   const one = await client.req("POST", "/mcp", { token: tokens.a, body: calls[0] });
   assert.equal(one.status, 200);
   assert.deepEqual(one.json.result, {});
+});
+
+test("a notification is answered 202 with no body, and the version header gate applies to it", async () => {
+  const { app, tokens } = await setup();
+  const note = (headers = {}) => app.handle(new Request("http://test/mcp", {
+    method: "POST",
+    headers: { authorization: `Bearer ${tokens.a}`, "content-type": "application/json", ...headers },
+    body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+  }));
+  const none = await note();
+  assert.equal(none.status, 202);
+  assert.equal(await none.text(), "");
+  assert.equal((await note({ "mcp-protocol-version": LATEST_PROTOCOL_VERSION })).status, 202);
+  // The first request after initialize is this notification, so it is
+  // gated like any other non-initialize message.
+  assert.equal((await note({ "mcp-protocol-version": "1999-01-01" })).status, 400);
 });
 
 test("MCP-Protocol-Version header: absent or supported is served; an unsupported value is a 400", async () => {
