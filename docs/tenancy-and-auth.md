@@ -192,10 +192,11 @@ There are no passwords. Email is the identity proof
    appears in an API response.
 3. Rate limits: at most 5 links per email per hour and 20 per request
    IP per hour. The IP is `cf-connecting-ip` only (set by the Cloudflare
-   edge); `x-forwarded-for` is a client header and is ignored, except
-   with `TRUST_X_FORWARDED_FOR=1` on a local `APP_BASE_URL` (a local
-   reverse proxy). A request with no usable IP skips the per-IP limit
-   (#69). Over the limit the response is still the generic 200,
+   edge); `x-forwarded-for` is a client header and is ignored. With
+   `TRUST_X_FORWARDED_FOR=1` on a local `APP_BASE_URL` (a local reverse
+   proxy) the roles flip: only `x-forwarded-for` is read, and a
+   client-sent `cf-connecting-ip` is ignored. A request with no usable IP
+   skips the per-IP limit (#69). Over the limit the response is still the generic 200,
    but nothing is created or sent.
 4. `GET /auth/verify?token=...` hashes and looks up the token but does
    **not** claim it, create a session, or issue anything: mail

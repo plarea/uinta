@@ -54,7 +54,7 @@ OAuth provider injects) are not config and stay raw on `env`.
 | `USDA_API_KEY` | no | Worker secret, if set | Worker secret, if set | Enables USDA FoodData Central in `search_food`. |
 | `TEST_OUTBOX` | no | **never** (render guard) | `1` | Test outbox for the smoke suite; on only for exactly `1` on a staging or loopback origin (issue #55). |
 | `ALLOW_LOG_SIGNIN_LINKS` | no | **never** | unset | `1` allows logging sign-in links without an `EMAIL` binding on a non-local origin (issue #79). |
-| `TRUST_X_FORWARDED_FOR` | no | **never** (no effect) | unset | `1` lets per-IP limits read `x-forwarded-for` when there is no `cf-connecting-ip`, and only on a loopback `APP_BASE_URL` (issue #69). Anywhere else the header is ignored. |
+| `TRUST_X_FORWARDED_FOR` | no | **never** (no effect) | unset | `1` makes per-IP limits read `x-forwarded-for` instead of `cf-connecting-ip`, and only on a loopback `APP_BASE_URL` (issue #69). Anywhere else the header is ignored. |
 
 A missing or invalid value is a boot failure, not a fallback. Both
 Worker entries (`src/worker.js`, `src/index.js`) check the config

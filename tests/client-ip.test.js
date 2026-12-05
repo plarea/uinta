@@ -13,10 +13,18 @@ import { readClientIp } from "../src/core/config.js";
 const req = (headers) => new Request("http://test/x", { headers });
 const LOCAL = "http://localhost:8787";
 
-test("readClientIp: cf-connecting-ip always wins", () => {
+test("readClientIp: deployed, cf-connecting-ip is the only source", () => {
   const h = { "cf-connecting-ip": "203.0.113.1", "x-forwarded-for": "198.51.100.9" };
   assert.equal(readClientIp(req(h), { APP_BASE_URL: "https://toolbox.txe.app" }), "203.0.113.1");
-  assert.equal(readClientIp(req(h), { APP_BASE_URL: LOCAL, TRUST_X_FORWARDED_FOR: "1" }), "203.0.113.1");
+  assert.equal(readClientIp(req(h), { APP_BASE_URL: LOCAL }), "203.0.113.1", "local, flag off");
+  assert.equal(readClientIp(req({}), { APP_BASE_URL: "https://toolbox.txe.app" }), null);
+});
+
+test("readClientIp: with the local opt-in a client-sent cf-connecting-ip cannot override the proxy's x-forwarded-for", () => {
+  const trust = { APP_BASE_URL: LOCAL, TRUST_X_FORWARDED_FOR: "1" };
+  const both = req({ "cf-connecting-ip": "203.0.113.1", "x-forwarded-for": "198.51.100.9" });
+  assert.equal(readClientIp(both, trust), "198.51.100.9");
+  assert.equal(readClientIp(req({ "cf-connecting-ip": "203.0.113.1" }), trust), null, "cf header alone is not trusted in this mode");
 });
 
 test("readClientIp: x-forwarded-for is ignored unless TRUST_X_FORWARDED_FOR=1 on a local origin", () => {

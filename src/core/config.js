@@ -30,7 +30,7 @@
 //                                     on a non-local origin (issue #79).
 //                                     Anything else is off.
 //   TRUST_X_FORWARDED_FOR   optional  "1" makes per-IP limits read
-//                                     x-forwarded-for when there is no
+//                                     x-forwarded-for instead of
 //                                     cf-connecting-ip, and only on a
 //                                     loopback APP_BASE_URL (issue #69).
 //                                     Anything else is off.
@@ -180,17 +180,17 @@ export function readMayLogSignInLinks(env) {
 // `cf-connecting-ip` is always present and set by the edge, so it is
 // the only source in a deployed Worker: `x-forwarded-for` is a client
 // header there and trivially spoofable, which would let a caller dodge
-// a per-IP limit by rotating the value. The header is read only when
-// TRUST_X_FORWARDED_FOR=1 AND APP_BASE_URL is a local origin, for
-// running behind a local reverse proxy. Otherwise a request with no
-// `cf-connecting-ip` has no IP (null): per-IP limits skip it.
+// a per-IP limit by rotating the value. With TRUST_X_FORWARDED_FOR=1
+// AND a local APP_BASE_URL (a local reverse proxy in front of the dev
+// server) the roles flip: the proxy sets `x-forwarded-for`, and a
+// client-sent `cf-connecting-ip` is just another spoofable header, so
+// only `x-forwarded-for` is read. A request with no usable IP is null:
+// per-IP limits skip it.
 export function readClientIp(request, env) {
-  const cf = request.headers.get("cf-connecting-ip");
-  if (cf) return cf;
   if (env?.TRUST_X_FORWARDED_FOR === "1" && isLocalOrigin(env?.APP_BASE_URL)) {
     return request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || null;
   }
-  return null;
+  return request.headers.get("cf-connecting-ip") || null;
 }
 
 // Whether the EMAIL send_email binding is present (the same test the
