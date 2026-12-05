@@ -508,6 +508,59 @@ this file, this section is the correction.
   the admin endpoints and `/health`; the daily cap (per user, Denver
   day, admins exempt) returns `429 daily_cap_exceeded`.
 
+### Tokens in URLs (decision, #66)
+
+Two single-purpose credentials travel in a URL because an email link
+has to: the magic-link token (`/auth/verify?token=ml_...`) and the
+invite token (`/invite/inv_...`). Workers Logs records request URLs,
+so a token can sit in Cloudflare's log store. Decision:
+
+- **The app never stores or logs them in production.** Only authenticated and
+  API-auth-failure requests are written to `core_request_log`, and
+  those store the route template (`POST /api/v1/tokens/:id`), not the
+  URL. No console line includes a token or its link, except the
+  deliberate fallback when `EMAIL` is unbound, which logs the link only
+  for a local `APP_BASE_URL` or with the explicit `ALLOW_LOG_SIGNIN_LINKS=1`
+  opt-in (never set it in production; issue #79, `tests/link-logging.test.js`).
+  With the binding present, `tests/invites.test.js` runs issuance and both
+  flows and asserts no console line or `core_request_log` row contains a
+  token.
+- **Magic links are low exposure, not zero.** 15-minute expiry and
+  single use, redeemed by `POST` with the token in the body (#44). The
+  logged `GET /auth/verify?token=` does not claim the link, so for up to
+  15 minutes (or until the real user redeems it) a reader of Workers
+  Logs could redeem it. Accepted: the readers are the account owner and
+  Cloudflare, and the window is short.
+- **Invites are the residual risk.** An invite is valid for 30 days,
+  and the invite token is, in effect, a 30-day sign-in credential for
+  its email address: `POST /invite/<token>/accept` creates the account
+  or, if the email already has one, signs the holder into it. Today the
+  invite also stays pending after the person signs up by magic link, so
+  a logged invite URL can reach a real, populated account until it
+  expires. A log reader is the account owner or Cloudflare, so this is
+  accepted for now, and closing it (spend the invite when the email
+  signs up) is tracked in #147. No exchange step is added: a landing
+  `GET` that swapped or burned the token would break mail-scanner
+  prefetch (the reason `GET` never claims anything) and a user clicking
+  the email twice, and it would not remove the first logged `GET`.
+- **Leakage beyond the logs is closed.** Every response carries
+  `Referrer-Policy: no-referrer`, and the verify and invite flows are
+  `Cache-Control: no-store` (`src/core/security-headers.js`, #46).
+- **Staging and local keep a copy on purpose.** With `TEST_OUTBOX=1`
+  the full email, link and token are stored in `core_test_outbox` and
+  served at `GET /__test__/outbox` so the smoke suite can finish real
+  flows (`src/core/test-outbox.js`). That flag never reaches
+  production (invariant 7).
+- **Follow-up (platform config, not app code, #146):** have Workers
+  Logs drop query strings. That covers the magic-link token only: the
+  invite token is a path segment, so redaction does not help it. What
+  would reduce invite exposure is a shorter invite lifetime, or moving
+  the token to `/invite?token=` (which falls under redaction, but
+  breaks links already emailed unless both forms are served). Both
+  are product calls left to the owner, tracked in #160. Until #160 is
+  decided, the unused-invite exposure is a knowingly accepted risk; this
+  decision record does not remove it.
+
 ### Account deletion
 
 `DELETE /api/v1/account` removes every user-data table keyed by

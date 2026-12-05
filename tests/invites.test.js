@@ -18,6 +18,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import util from "node:util";
 import { sessionCookie, setup } from "./helpers.js";
 import { createUser, issueToken, sha256Hex } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
@@ -422,6 +423,55 @@ test("rate limit: accept attempts from one IP are capped", async () => {
   // A different IP is unaffected.
   const other = await raw(app, "POST", "/invite/inv_deadbeef/accept", { headers: { "cf-connecting-ip": "198.51.100.10" } });
   assert.equal(other.status, 400);
+});
+
+async function inviteViaApiStatus(client, adminSession, emails) {
+  const r = await client.req("POST", "/api/v1/admin/invites", { session: adminSession, body: { emails } });
+  return r.status;
+}
+
+test("token URLs (#66): the app's own logs never contain an invite or magic-link token", async () => {
+  const stub = emailStub();
+  const { app, db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+
+  // Capture starts before invite issuance: the send path is the only
+  // code that prints links, so it must be inside the window.
+  const lines = [];
+  const orig = Object.fromEntries(["log", "info", "warn", "error", "debug", "trace"].map((k) => [k, console[k]]));
+  for (const k of Object.keys(orig)) console[k] = (...a) => lines.push(util.format(...a));
+  const statuses = [];
+  let inviteToken;
+  let magicToken;
+  try {
+    statuses.push(["invite issue", (await inviteViaApiStatus(client, adminSession, ["logs@example.com"])), 200]);
+    inviteToken = inviteTokenFrom(inviteEmails(stub)[0]);
+    statuses.push(["landing", (await raw(app, "GET", `/invite/${inviteToken}`)).status, 200]);
+    statuses.push(["accept", (await raw(app, "POST", `/invite/${inviteToken}/accept`)).status, 302]);
+    statuses.push(["landing after accept", (await raw(app, "GET", `/invite/${inviteToken}`)).status, 400]);
+    statuses.push(["magic-link request",
+      (await raw(app, "POST", "/auth/magic-link", { body: { email: "logs@example.com" } })).status, 200]);
+    magicToken = /token=(ml_[0-9a-f]+)/.exec(magicLinkEmails(stub).at(-1).text)[1];
+    statuses.push(["verify GET", (await raw(app, "GET", `/auth/verify?token=${magicToken}`)).status, 200]);
+    const json = { body: { token: magicToken }, headers: { accept: "application/json" } };
+    statuses.push(["verify POST", (await raw(app, "POST", "/auth/verify", json)).status, 200]);
+    statuses.push(["verify POST again", (await raw(app, "POST", "/auth/verify", json)).status, 400]);
+  } finally {
+    Object.assign(console, orig);
+  }
+
+  // Every step must have run its success or refusal path, or the
+  // absence checks below would pass vacuously.
+  for (const [step, got, want] of statuses) assert.equal(got, want, step);
+
+  for (const token of [inviteToken, magicToken]) {
+    assert.ok(!lines.some((l) => l.includes(token)), "no console output carries the token");
+    assert.ok(!lines.some((l) => /\b(inv|ml)_[0-9a-f]{16,}/.test(l)), "no console output carries any token");
+    // Page routes are not request-logged today; this only trips if that
+    // is widened to log URLs.
+    const rows = await all(db, "SELECT * FROM core_request_log");
+    assert.ok(!JSON.stringify(rows).includes(token), "core_request_log carries no token");
+  }
 });
 
 test("admin page: the Invites section renders with the gating copy and batch form", async () => {
