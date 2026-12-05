@@ -17,6 +17,7 @@
 
 import { all, batch, first, run } from "./db.js";
 import { badRequest, HttpError, jsonResponse, notFound } from "./errors.js";
+import { PAGE_LIMIT_MAX, pageParams, nextCursor } from "./pagination.js";
 
 // ---------- flag definitions (cached) ----------
 
@@ -160,7 +161,18 @@ function targetShape(t) {
   };
 }
 
-export async function listFlagsWithTargets(db) {
+// Bounded like every list (A8, #78): the page window applies to
+// FLAGS (each returned whole, with all its targets), so the flag ids
+// are paged first and the join runs over just that page.
+export async function listFlagsWithTargets(db, page = {}) {
+  const { limit, offset } = pageParams(page);
+  const flagIds = await all(
+    db,
+    "SELECT id FROM core_flags ORDER BY key LIMIT ? OFFSET ?",
+    limit, offset,
+  );
+  if (flagIds.length === 0) return [];
+  const ids = flagIds.map((r) => r.id);
   const rows = await all(
     db,
     `SELECT f.id AS f_id, f.key, f.description, f.default_enabled,
@@ -171,7 +183,9 @@ export async function listFlagsWithTargets(db) {
        LEFT JOIN core_flag_targets t ON t.flag_id = f.id
        LEFT JOIN core_users u ON u.id = t.user_id
        LEFT JOIN core_groups g ON g.id = t.group_id
+      WHERE f.id IN (${ids.map(() => "?").join(",")})
       ORDER BY f.key, t.id`,
+    ...ids,
   );
   const flags = [];
   const byId = new Map();
@@ -282,7 +296,12 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
 
   // ----- flags -----
   if (path === "/api/v1/admin/flags" && request.method === "GET") {
-    return jsonResponse(200, { flags: await listFlagsWithTargets(db) });
+    const page = pageParams({
+      limit: url.searchParams.get("limit") ?? undefined,
+      cursor: url.searchParams.get("cursor") ?? undefined,
+    });
+    const flags = await listFlagsWithTargets(db, page);
+    return jsonResponse(200, { flags, next_cursor: nextCursor(flags.length, page) });
   }
   if (path === "/api/v1/admin/flags" && request.method === "POST") {
     const body = await readJson(request);
@@ -384,7 +403,10 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
     } else {
       throw badRequest("target_type must be 'user', 'group', or 'percent'");
     }
-    const flags = await listFlagsWithTargets(db);
+    // Internal re-read after a mutation: it looks one flag up in the
+    // list, so it takes the widest page explicitly rather than the
+    // list default (A8, #78).
+    const flags = await listFlagsWithTargets(db, { limit: PAGE_LIMIT_MAX });
     return jsonResponse(200, { flag: flags.find((f) => f.id === flag.id) });
   }
 
@@ -426,7 +448,10 @@ export async function handleAdminFlagsApi(db, env, request, url, user, readJson)
       description, defaultEnabled ? 1 : 0, new Date().toISOString(), flag.id,
     );
     invalidateFlagDefinitions(db);
-    const flags = await listFlagsWithTargets(db);
+    // Internal re-read after a mutation: it looks one flag up in the
+    // list, so it takes the widest page explicitly rather than the
+    // list default (A8, #78).
+    const flags = await listFlagsWithTargets(db, { limit: PAGE_LIMIT_MAX });
     return jsonResponse(200, { flag: flags.find((f) => f.id === flag.id) });
   }
   if (flagIdMatch && request.method === "DELETE") {
