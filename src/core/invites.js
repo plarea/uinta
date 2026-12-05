@@ -42,6 +42,7 @@ import { baseUrl, EMAIL_RE, escapeHtml, mayLogSignInLinks } from "./magic-links.
 import { readAuthSenderEmail } from "./config.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { htmlPage, pageShell } from "./page-style.js";
+import { SETUP_LINKS } from "./setup-links.js";
 
 export const INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const INVITE_BATCH_MAX = 100;
@@ -120,6 +121,13 @@ export async function sendInviteEmail(env, email, link, db = null) {
     "",
     link,
     "",
+    "Fastest way in: let your AI set it up",
+    "",
+    "Once your account is created, open one of these in the assistant",
+    "you use and it will walk you through connecting, step by step:",
+    "",
+    ...SETUP_LINKS.map((l) => `${l.name}: ${l.url}`),
+    "",
     `This invite is personal to ${email} and expires in 30 days.`,
     "If you weren't expecting it, you can ignore this email.",
     "",
@@ -131,6 +139,10 @@ export async function sendInviteEmail(env, email, link, db = null) {
 tasks, and maintenance tracking — that your AI assistant uses on your
 behalf, so your data lives in one place whichever assistant you use.</p>
 <p><a href="${escapeHtml(link)}">Accept your invite and create your account</a></p>
+<p><strong>Fastest way in: let your AI set it up.</strong> Once your
+account is created, open one of these in the assistant you use and it
+will walk you through connecting, step by step:</p>
+<p>${SETUP_LINKS.map((l) => `<a href="${escapeHtml(l.url)}">Set up with ${escapeHtml(l.name)}</a>`).join(" · ")}</p>
 <p>This invite is personal to ${escapeHtml(email)} and expires in 30 days.<br>
 If you weren't expecting it, you can ignore this email.</p>
 </body></html>`;

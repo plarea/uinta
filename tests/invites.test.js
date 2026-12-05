@@ -22,6 +22,7 @@ import { sessionCookie, setup } from "./helpers.js";
 import { createUser, issueToken, sha256Hex } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { all, first, run } from "../src/core/db.js";
+import { SETUP_LINKS } from "../src/core/setup-links.js";
 
 function emailStub() {
   const sent = [];
@@ -197,6 +198,26 @@ test("invite email: right link, subject, and expiry text; only the hash is store
   assert.equal(rows[0].created_by, admin.id);
   const ttlMs = Date.parse(rows[0].expires_at) - Date.parse(rows[0].created_at);
   assert.equal(ttlMs, 30 * 24 * 60 * 60 * 1000, "30-day expiry");
+});
+
+test("invite email: 'Set up with your AI' links in both parts (#156)", async () => {
+  const stub = emailStub();
+  const { db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+
+  await inviteViaApi(client, adminSession, ["friend@example.com"], "family");
+  const msgs = inviteEmails(stub);
+  assert.equal(msgs.length, 1);
+  assert.ok(msgs[0].text.includes("Fastest way in: let your AI set it up"), "text part has the heading");
+  assert.ok(msgs[0].html.includes("Fastest way in: let your AI set it up"), "HTML part has the heading");
+  for (const { name, url } of SETUP_LINKS) {
+    assert.ok(msgs[0].text.includes(`${name}: ${url}`), `text part carries the raw ${name} URL`);
+    assert.ok(msgs[0].html.includes(`href="${url}"`), `HTML part links ${name} with its built href`);
+    assert.ok(msgs[0].html.includes(`Set up with ${name}`), `HTML part labels the ${name} link`);
+  }
+  // The manual path stays: the accept link is still in both parts.
+  const token = inviteTokenFrom(msgs[0]);
+  assert.ok(msgs[0].html.includes(`https://toolbox.txe.app/invite/${token}`), "HTML part keeps the accept link");
 });
 
 test("accept: creates the account and session, marks the invite, enables calories", async () => {

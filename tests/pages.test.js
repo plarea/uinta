@@ -21,6 +21,7 @@ import {
 import { handleLandingPage } from "../src/core/landing-page.js";
 import { handleAccountPage } from "../src/core/account-page.js";
 import { handleConnectPage } from "../src/core/connect-page.js";
+import { SETUP_LINKS } from "../src/core/setup-links.js";
 import { handleToolsPage } from "../src/core/tools-page.js";
 import { handleAdminPage } from "../src/core/admin-page.js";
 import { LLMS_TXT, handleDocsPage, handleLlmsTxt, renderMarkdown } from "../src/core/docs-page.js";
@@ -181,6 +182,23 @@ test("connect: account view escapes the user email and token labels", async () =
   assert.ok(body.includes("Your tools"), "module list renders");
   assertEscaped(body, user.email, `${XSS_ESCAPED}@example.com`);
   assertEscaped(body, XSS, XSS_ESCAPED);
+});
+
+test("connect: account view renders the 'Set up with your AI' links (#156)", async () => {
+  const db = await harness();
+  const user = await createUser(db, { name: "New", email: "setup@example.com" });
+  const res = await handleConnectPage(db, await sessionRequest(db, user.id, "/connect"), registry);
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(body.includes("Set up with your AI"), "the section heading renders");
+  for (const { name, url } of SETUP_LINKS) {
+    assert.ok(body.includes(`href="${url}"`), `${name} setup link renders with its built href`);
+    assert.ok(body.includes(`Set up with ${name}`), `${name} setup link is labelled`);
+  }
+  assert.ok(
+    body.indexOf("Set up with your AI") < body.indexOf("Access tokens"),
+    "the setup section sits above the manual token steps",
+  );
 });
 
 test("connect: the unimplemented module's toggle is disabled (#86)", async () => {

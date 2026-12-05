@@ -21,6 +21,7 @@ import { listUserTokens } from "./auth.js";
 import { escapeHtml } from "./magic-links.js";
 import { resolveSession } from "./sessions.js";
 import { htmlPage, pageShell, scriptTag } from "./page-style.js";
+import { SETUP_LINKS } from "./setup-links.js";
 
 export async function handleConnectPage(db, request, registry) {
   const resolved = await resolveSession(db, request);
@@ -97,6 +98,13 @@ assistant connects and what it can do.</p>
 their data endpoints. Changes take effect immediately, for every token
 and connection on your account.</p>
 <div id="modules">${modules}</div>
+
+<h2>Set up with your AI</h2>
+<p>The fastest way to connect an assistant: open one of these in the
+assistant you use and it will walk you through connecting, step by
+step, then check that it works.</p>
+<p class="row">${SETUP_LINKS.map((l) => `<a class="button" href="${escapeHtml(l.url)}">Set up with ${escapeHtml(l.name)}</a>`).join("")}</p>
+<p>Or connect by hand with an access token, below.</p>
 
 <h2>Access tokens</h2>
 <p>Tokens let an assistant connect as you. Modern assistants sign in
