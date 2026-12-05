@@ -41,11 +41,11 @@
 // authorize request is carried through /connect and the magic-link
 // `next` continuation, landing back here after the email round trip.
 
-import { OAuthProvider, AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
+import { OAuthProvider, AuthorizationError, CimdFetchError, OAuthError } from "@cloudflare/workers-oauth-provider";
 import { createApp, insufficientScopeChallenge, registry } from "./app.js";
 import { DATA_SCOPE, RESOURCE, SCOPES_SUPPORTED, resourceFromEnv, scopeList } from "./core/resource.js";
 import { first } from "./core/db.js";
-import { sha256Hex } from "./core/auth.js";
+import { ensureUserUid, sha256Hex, userForGrantProps, userRowForGrantProps } from "./core/auth.js";
 import { escapeHtml } from "./core/magic-links.js";
 import { resolveSession } from "./core/sessions.js";
 import { pageShell } from "./core/page-style.js";
@@ -54,10 +54,28 @@ import { pageShell } from "./core/page-style.js";
 // (importable in plain Node); re-exported for the Worker entry/tests.
 export { RESOURCE, SCOPES_SUPPORTED, resourceFromEnv };
 
-async function loadUser(db, userId) {
-  const id = Number(userId);
-  if (!Number.isInteger(id)) return null;
-  return first(db, "SELECT id, name, email, is_admin FROM core_users WHERE id = ?", id);
+// Grant props -> user. Props are { userId, uid, email }; the uid must
+// match the user row, because core_users ids can be reused after an
+// account is deleted (#41). See userForGrantProps in core/auth.js,
+// which REST's OAuth path (app.js) uses too.
+async function loadUser(db, props) {
+  return userForGrantProps(db, props);
+}
+
+// Token endpoint hook: runs on every code exchange and refresh. A
+// grant that no longer resolves to its user (account deleted, or the
+// id now belongs to someone else) answers invalid_grant, which makes
+// the library revoke the grant and its tokens: this also cleans up any
+// grant that survived account deletion, and any grant issued before
+// grants carried a uid (migration 0015).
+async function tokenExchangeCallback({ userId, props, env }) {
+  const db = env?.DB;
+  if (!db) return undefined;
+  const row = await userRowForGrantProps(db, { ...props, userId: props?.userId ?? userId });
+  if (!row) {
+    throw new OAuthError("invalid_grant", { description: "this authorization is no longer valid" });
+  }
+  return undefined;
 }
 
 // API handler for /mcp: the provider has already authenticated the
@@ -87,10 +105,8 @@ const apiHandler = {
         },
       );
     }
-    const userId = ctx?.props?.userId;
-    const user = userId !== undefined && userId !== null && env?.DB
-      ? await loadUser(env.DB, userId)
-      : null;
+    const props = ctx?.props;
+    const user = props && env?.DB ? await loadUser(env.DB, props) : null;
     if (!user) {
       return new Response(
         JSON.stringify({ error: { code: "unauthorized", message: "authentication required" } }),
@@ -120,19 +136,22 @@ async function resolveExternalToken({ token, env }) {
   if (!token.startsWith("tb_") || !env?.DB) return null;
   const row = await first(
     env.DB,
-    `SELECT u.id AS id, u.email AS email
+    `SELECT u.id AS id, u.uid AS uid, u.email AS email
        FROM core_api_tokens t JOIN core_users u ON u.id = t.user_id
       WHERE t.token_hash = ? AND t.revoked_at IS NULL
         AND (t.expires_at IS NULL OR t.expires_at > ?)`,
     await sha256Hex(token), new Date().toISOString(),
   );
   if (!row) return null;
-  return { props: { userId: String(row.id), email: row.email, credential: "tb" }, audience: resourceFromEnv(env) };
+  const uid = row.uid ?? await ensureUserUid(env.DB, row.id);
+  return { props: { userId: String(row.id), uid, email: row.email, credential: "tb" }, audience: resourceFromEnv(env) };
 }
 
-export function createOAuthProvider(env) {
+// Provider configuration for this deployment. Exported so tests can
+// drive the library's helpers (getOAuthApi) with the same options.
+export function oauthProviderOptions(env) {
   const resource = resourceFromEnv(env);
-  return new OAuthProvider({
+  return {
     apiRoute: "/mcp",
     apiHandler,
     defaultHandler,
@@ -144,7 +163,12 @@ export function createOAuthProvider(env) {
     clientIdMetadataDocumentEnabled: true,
     resourceMetadata: { resource, resource_name: "Toolbox" },
     resolveExternalToken,
-  });
+    tokenExchangeCallback,
+  };
+}
+
+export function createOAuthProvider(env) {
+  return new OAuthProvider(oauthProviderOptions(env));
 }
 
 // The deployed entry (src/worker.js) resolves the provider per
@@ -222,13 +246,19 @@ async function handleAuthorizeDecision(request, env, helpers) {
     return new Response(null, { status: 302, headers: denied.headers });
   }
   const scope = form.getAll("scope").map(String);
+  // The grant is bound to the user's immutable uid (#41), not just the
+  // id, which can be reused after an account is deleted.
+  const uid = await ensureUserUid(env.DB, resolved.user.id);
+  if (!uid) {
+    return authorizeErrorPage(400, "Your sign-in session has expired. Start the connection again from your assistant.");
+  }
   const approved = await helpers.approveConsent(request, handle, { scope });
   const { redirectTo } = await helpers.completeAuthorization({
     request: approved.request,
     userId: String(resolved.user.id),
     metadata: { email: resolved.user.email },
     scope: approved.request.scope,
-    props: { userId: String(resolved.user.id), email: resolved.user.email },
+    props: { userId: String(resolved.user.id), uid, email: resolved.user.email },
   });
   const headers = new Headers(approved.headers);
   headers.set("location", redirectTo);

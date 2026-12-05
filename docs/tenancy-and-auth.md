@@ -208,7 +208,10 @@ There are no passwords. Email is the identity proof
    (`application/x-www-form-urlencoded`, what the page posts) or a JSON
    body (`{ "token": "ml_..." }`). On success the link is marked used
    (single use, claimed atomically), the user is found by email in
-   `core_users` or created (name = email local part), and a normal API
+   `core_users` or created (name = email local part; emails are unique
+   case-insensitively, and creation is `INSERT ... ON CONFLICT DO NOTHING`
+   then re-select, so concurrent verifies or invite accepts for one
+   email yield one account), and a normal API
    token is issued via `issueToken()` with label `magic-link`, shown
    exactly once: an HTML page with copy-paste instructions for the
    assistant's config, or JSON (`{ ok, email, token }`) when the
@@ -333,8 +336,19 @@ namespace (hashed tokens, encrypted props, managed by the library).
   requested scopes with what each one grants, the account email, and
   the currently enabled modules). Approve completes the authorization;
   deny redirects to the client with `error=access_denied`.
-- **Grant props** are `{ "userId", "email" }`. The API handler
-  resolves the user from `userId` and runs the app's post-auth
+- **Grant props** are `{ "userId", "uid", "email" }`. `uid` is the
+  user's immutable random identifier (`core_users.uid`, migration
+  0015). `core_users.id` can be reused after an account is deleted and
+  grant cleanup in KV is best-effort, so a grant resolves only when its
+  `uid` matches the row that currently holds `userId`
+  (`userForGrantProps` in `src/core/auth.js`, used by the `/mcp` API
+  handler, REST's OAuth path and the token-refresh callback). On a
+  mismatch, `/mcp` and REST answer `401` and a refresh answers
+  `invalid_grant`, which revokes the grant. Grants issued before
+  0015 carry no `uid` and are rejected the same way (owner decision on
+  #124): without a `uid` the original account cannot be told apart
+  from a later holder of the same id, so those connections
+  re-authorize once. The API handler then runs the app's post-auth
   surface; module enablement remains the permission layer.
 - **Scopes**: `toolbox` (required — it is the scope that opens the
   data plane; without it every data route and `/mcp` answer `403
@@ -440,5 +454,10 @@ this file, this section is the correction.
 module's user tables must be added there), then `core_magic_links` by
 email, then the user's OAuth grants and tokens from KV, then the
 `core_users` row. `cal_foods_cache` is shared public data and is never
-touched. KV failures are logged and swallowed so a KV hiccup cannot
-strand a half-deleted account; a surviving grant resolves to no user.
+touched. The KV cleanup is best-effort: KV list is eventually
+consistent and has no transactions, so failures are logged (user id and
+counts only) and swallowed so a KV hiccup cannot strand a
+half-deleted account. A surviving grant cannot reach anyone else even
+if a later account is given the same id: grants are bound to the
+user's `uid` (see Grant props above), and the next refresh of a
+surviving grant revokes it.

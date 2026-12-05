@@ -33,7 +33,7 @@
 // magic-link verify, the closest existing surface, is token-only too).
 
 import { all, batch, first, run } from "./db.js";
-import { createUser, sha256Hex } from "./auth.js";
+import { findOrCreateUserByEmail, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader } from "./sessions.js";
 import { promoteAdminIfMatches } from "./observability.js";
 import { badRequest, HttpError, jsonResponse, notFound } from "./errors.js";
@@ -414,14 +414,15 @@ export async function handleInviteAccept(db, env, request, registry, token) {
   const row = await pendingInviteForToken(db, token);
   if (!row) return inviteErrorPage();
 
-  let user = await first(db, "SELECT * FROM core_users WHERE email = ? ORDER BY id LIMIT 1", row.email);
-  const existed = Boolean(user);
-  if (!user) {
-    user = await createUser(db, { name: row.email.split("@")[0], email: row.email });
-    // Brand-new user only: enable calories by default (same rule as
-    // magic-link account creation).
-    if (registry) await registry.setEnabled(db, user.id, "calories", true);
-  }
+  // Race-safe find-or-create (#48): a concurrent accept or magic-link
+  // verify for the same email resolves to one account.
+  const { user: found, created } = await findOrCreateUserByEmail(
+    db, { name: row.email.split("@")[0], email: row.email });
+  let user = found;
+  const existed = !created;
+  // Brand-new user only: enable calories by default (same rule as
+  // magic-link account creation).
+  if (created && registry) await registry.setEnabled(db, user.id, "calories", true);
   user = await promoteAdminIfMatches(db, user, env);
 
   // Claim the invite atomically; if a racing accept claimed it first,

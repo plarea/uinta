@@ -46,9 +46,10 @@ async function harness() {
 
 // A user whose stored name/email are hostile. Seeded past validation
 // on purpose: the render layer must escape whatever is in the row.
-async function hostileUser(db, { admin = false } = {}) {
-  const user = await createUser(db, { name: "Victim", email: "victim@example.com" });
-  const email = `${XSS}@example.com`;
+async function hostileUser(db, { admin = false, tag = "" } = {}) {
+  const user = await createUser(db, { name: "Victim", email: `victim${tag}@example.com` });
+  // Emails are unique (#48): `tag` keeps two hostile users apart.
+  const email = `${XSS}${tag}@example.com`;
   await run(db, "UPDATE core_users SET name = ?, email = ?, is_admin = ? WHERE id = ?",
     XSS, email, admin ? 1 : 0, user.id);
   return { ...user, name: XSS, email, is_admin: admin ? 1 : 0 };
@@ -282,7 +283,7 @@ test("admin: empty state renders for an admin", async () => {
 
 test("admin: seeded hostile data is escaped in every table", async () => {
   const db = await harness();
-  const admin = await hostileUser(db, { admin: true });
+  const admin = await hostileUser(db, { admin: true, tag: "admin" });
   const member = await hostileUser(db);
   const now = new Date();
   const nowIso = now.toISOString();

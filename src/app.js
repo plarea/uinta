@@ -57,7 +57,7 @@
 // switches (service_paused, daily_call_cap). Every error response
 // carries its request_id so a failure can be quoted and found.
 
-import { authenticate, listUserTokens, mintToken, parseTokenExpiry, revokeUserToken } from "./core/auth.js";
+import { authenticate, listUserTokens, mintToken, parseTokenExpiry, revokeUserToken, userForGrantProps } from "./core/auth.js";
 import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
@@ -75,7 +75,6 @@ import {
 import {
   PAGE_HEADER, appendClearSessionCookies, resolveSession, revokeSession,
 } from "./core/sessions.js";
-import { first } from "./core/db.js";
 import { validateArgs } from "./core/validate.js";
 import { badRequest, errorResponse, jsonResponse, HttpError, notFound, unauthorized } from "./core/errors.js";
 import { Registry } from "./core/registry.js";
@@ -526,14 +525,16 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     } catch {
       return null;
     }
-    const userId = summary?.userId ?? summary?.grant?.props?.userId;
+    const props = summary?.grant?.props ?? {};
+    const userId = summary?.userId ?? props.userId;
     if (userId === undefined || userId === null) return null;
     // Audience: a token minted for another resource is not ours.
     if (!audienceIsResource(summary.audience, resourceFromEnv(env))) return null;
     // Scope: the grant must include `toolbox`. requiredScopes on the
     // provider does not enforce this (issue #39), so it is enforced here.
     if (!scopeList(summary.scope).includes(DATA_SCOPE)) throw insufficientScopeError();
-    return first(db, "SELECT id, name, email, is_admin FROM core_users WHERE id = ?", Number(userId));
+    // The grant's uid must match the user row (#41): ids can be reused.
+    return userForGrantProps(db, { ...props, userId });
   }
 
   // The `session` credential: the browser session cookie, and nothing

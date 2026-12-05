@@ -29,7 +29,7 @@ const BASE = "https://toolbox.txe.app";
 
 // An env whose OAUTH_PROVIDER.unwrapToken knows a few fixed tokens, all
 // for user `userId`.
-function oauthEnv(userId, extra = {}) {
+function oauthEnv(userId, extra = {}, uid = undefined) {
   const grants = {
     oauth_ok: { scope: ["toolbox", "offline_access"], audience: BASE },
     oauth_string_scope: { scope: "toolbox", audience: BASE },
@@ -42,7 +42,7 @@ function oauthEnv(userId, extra = {}) {
       async unwrapToken(token) {
         const g = grants[token];
         if (!g) return null;
-        return { userId: String(userId), scope: g.scope, audience: g.audience, grant: { props: { userId: String(userId) } } };
+        return { userId: String(userId), scope: g.scope, audience: g.audience, grant: { props: { userId: String(userId), uid } } };
       },
     },
     ...extra,
@@ -56,7 +56,7 @@ async function build(extra = {}) {
   await run(probe.db, "UPDATE core_users SET is_admin = 1 WHERE id = ?", probe.users.a.id);
   // Rebuild the app on the same DB with the OAuth stub in env.
   const { createApp } = await import("../src/index.js");
-  const app = createApp({ db: probe.db, foodProviders: [], env: { ...oauthEnv(probe.users.a.id), ...extra } });
+  const app = createApp({ db: probe.db, foodProviders: [], env: { ...oauthEnv(probe.users.a.id, {}, probe.users.a.uid), ...extra } });
   return { ...probe, app };
 }
 
