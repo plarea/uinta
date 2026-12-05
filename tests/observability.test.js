@@ -19,7 +19,7 @@
 
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
-import { sessionCookie, setup, RITZ } from "./helpers.js";
+import { sessionCookie, setup, testEnv, RITZ } from "./helpers.js";
 import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import { createApp, registry } from "../src/index.js";
 import { createUser, issueToken } from "../src/core/auth.js";
@@ -158,7 +158,7 @@ test("signups fail closed on a fresh database (#47)", async () => {
   assert.equal(parseSettings(await getSettings(db)).signups_enabled, false);
 
   const sent = [];
-  const env = { EMAIL: { async send(msg) { sent.push(msg); } } };
+  const env = testEnv({ EMAIL: { async send(msg) { sent.push(msg); } } });
   const app = createApp({ db, env, foodProviders: [] });
   const raw = async (method, path, body) => app.handle(new Request(`http://test${path}`, {
     method,
@@ -208,10 +208,10 @@ test("admin promotion: the ADMIN_EMAIL account becomes admin at sign-in", async 
   // account, so it enables signups explicitly.
   await setSetting(db, "signups_enabled", "true");
   const sent = [];
-  const env = {
+  const env = testEnv({
     EMAIL: { async send(msg) { sent.push(msg); } },
     ADMIN_EMAIL: "owner@example.com",
-  };
+  });
   const app = createApp({ db, env, foodProviders: [] });
   const raw = async (method, path, body) => app.handle(new Request(`http://test${path}`, {
     method,
@@ -378,7 +378,7 @@ test("kill switch: signups disabled refuses new accounts, existing users still s
   // needs signups open, so it enables them explicitly.
   await setSetting(db, "signups_enabled", "true");
   const sent = [];
-  const env = { EMAIL: { async send(msg) { sent.push(msg); } } };
+  const env = testEnv({ EMAIL: { async send(msg) { sent.push(msg); } } });
   const app = createApp({ db, env, foodProviders: [] });
   const raw = async (method, path, { body, headers = {} } = {}) => app.handle(new Request(`http://test${path}`, {
     method,
@@ -705,7 +705,7 @@ test("statement budget: a warm tools/call runs no settings/flag-definition SELEC
   const user = await createUser(db, { id: 1, name: "Tyler" });
   await registry.setEnabled(db, user.id, "calories", true);
   const token = await issueToken(db, user.id, "test");
-  const app = createApp({ db, foodProviders: [], env: {} });
+  const app = createApp({ db, foodProviders: [], env: testEnv() });
   const call = () => app.handle(new Request("http://test/mcp", {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },

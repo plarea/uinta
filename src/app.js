@@ -70,7 +70,8 @@ import { handleAdminApi } from "./core/admin.js";
 import { handleAdminPage } from "./core/admin-page.js";
 import { handleInviteAccept, handleInvitePage } from "./core/invites.js";
 import { handleDocsPage, handleLlmsTxt } from "./core/docs-page.js";
-import { handleTestOutbox, testOutboxEnabled } from "./core/test-outbox.js";
+import { handleTestOutbox } from "./core/test-outbox.js";
+import { parseConfig } from "./core/config.js";
 import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
@@ -123,7 +124,12 @@ const SESSION = "session";
 const DATA = "data";
 const ADMIN = "admin";
 
-export function createApp({ db, foodProviders = null, env = {}, waitUntil = null }) {
+// `config` is the parsed, validated config (core/config.js); it is
+// parsed from `env` when not given, so constructing an app with a
+// missing or invalid APP_BASE_URL throws a ConfigError (issue #80).
+// `env` itself stays raw for the binding seams (EMAIL, OAUTH_KV,
+// OAUTH_PROVIDER).
+export function createApp({ db, foodProviders = null, env = {}, waitUntil = null, config = parseConfig(env) }) {
   const textFailure = (err, body) => {
     console.error(err);
     return new Response(body, { status: 500, headers: { "content-type": "text/plain" } });
@@ -146,7 +152,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // complete the real magic-link flow. Without the var the route does
     // not exist and the request 404s/401s like any unknown route. On
     // staging it sits behind Cloudflare Access like the rest of the host.
-    ...(testOutboxEnabled(env) ? [{
+    ...(config.testOutbox ? [{
       method: "GET", path: "/__test__/outbox", auth: PUBLIC,
       handler: async ({ url, requestId }) => {
         try {
@@ -531,7 +537,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     const userId = summary?.userId ?? props.userId;
     if (userId === undefined || userId === null) return null;
     // Audience: a token minted for another resource is not ours.
-    if (!audienceIsResource(summary.audience, resourceFromEnv(env))) return null;
+    if (!audienceIsResource(summary.audience, config.appBaseUrl)) return null;
     // Scope: the grant must include `toolbox`. requiredScopes on the
     // provider does not enforce this (issue #39), so it is enforced here.
     if (!scopeList(summary.scope).includes(DATA_SCOPE)) throw insufficientScopeError();

@@ -50,6 +50,7 @@ async function harness(envExtra = {}) {
     DB: db,
     OAUTH_KV: createMemoryKv(),
     EMAIL: { async send(message) { sent.push(message); } },
+    APP_BASE_URL: BASE,
     ...envExtra,
   };
   const provider = createOAuthProvider(env);

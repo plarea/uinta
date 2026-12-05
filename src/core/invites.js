@@ -38,7 +38,8 @@ import { createSession, sessionCookieHeader } from "./sessions.js";
 import { promoteAdminIfMatches } from "./observability.js";
 import { badRequest, HttpError, jsonResponse, notFound } from "./errors.js";
 import { pageParams, nextCursor } from "./pagination.js";
-import { baseUrl, EMAIL_RE, escapeHtml, FROM_EMAIL, mayLogSignInLinks } from "./magic-links.js";
+import { baseUrl, EMAIL_RE, escapeHtml, mayLogSignInLinks } from "./magic-links.js";
+import { readAuthSenderEmail } from "./config.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { htmlPage, pageShell } from "./page-style.js";
 
@@ -142,7 +143,7 @@ If you weren't expecting it, you can ignore this email.</p>
   }
   if (env?.EMAIL && typeof env.EMAIL.send === "function") {
     await env.EMAIL.send({
-      from: { email: env?.AUTH_SENDER_EMAIL ?? FROM_EMAIL, name: "Toolbox" },
+      from: { email: readAuthSenderEmail(env), name: "Toolbox" },
       to: email,
       subject: "You're invited to Toolbox",
       text,

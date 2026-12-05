@@ -15,6 +15,7 @@
 
 import { all, batch, first, run } from "./db.js";
 import { addDays, denverDate, denverDayRangeUtc } from "./time.js";
+import { readAdminEmail } from "./config.js";
 
 export const SETTING_DEFAULTS = {
   // Fail closed (issue #47 / M4): the product is invite-only, so a
@@ -128,11 +129,12 @@ export function isAdmin(user) {
   return Boolean(user && Number(user.is_admin ?? 0) === 1);
 }
 
-// Promote the user when their email matches env.ADMIN_EMAIL (the deploy
-// secret/var). Called at sign-in/account creation (magic-link verify).
+// Promote the user when their email matches ADMIN_EMAIL (the deploy
+// secret, read and normalized by core/config.js). Called at
+// sign-in/account creation (magic-link verify, invite accept).
 // Idempotent; a no-op when ADMIN_EMAIL is unset. Never demotes.
 export async function promoteAdminIfMatches(db, user, env) {
-  const adminEmail = typeof env?.ADMIN_EMAIL === "string" ? env.ADMIN_EMAIL.trim().toLowerCase() : "";
+  const adminEmail = readAdminEmail(env);
   if (!adminEmail || !user?.email) return user;
   if (String(user.email).toLowerCase() !== adminEmail || isAdmin(user)) return user;
   await run(db, "UPDATE core_users SET is_admin = 1 WHERE id = ?", user.id);

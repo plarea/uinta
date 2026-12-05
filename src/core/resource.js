@@ -5,7 +5,11 @@
 // OAuth access tokens to the data plane (issue #39), and src/oauth.js
 // re-exports them for the Worker entry and the tests.
 
-export const RESOURCE = "https://toolbox.txe.app";
+import { PRODUCTION_ORIGIN, readAppBaseUrl } from "./config.js";
+
+// The production origin. Not a default for anything (#80): each
+// deployment's resource is its own APP_BASE_URL (resourceFromEnv).
+export const RESOURCE = PRODUCTION_ORIGIN;
 
 // `toolbox` is the one scope that opens the data plane (/mcp, module
 // REST routes, the read endpoints). `offline_access` only asks for a
@@ -15,12 +19,14 @@ export const SCOPES_SUPPORTED = [DATA_SCOPE, "offline_access"];
 
 // The canonical OAuth resource for THIS deployment: its own origin,
 // from APP_BASE_URL (the same source magic-links.js uses for absolute
-// links), falling back to the production origin. Every deployment is
-// its own resource server: staging tokens are bound to the staging
-// origin, production tokens to the production origin, and neither is
-// valid on the other.
+// links). APP_BASE_URL is required (core/config.js): there is no
+// fallback to the production origin, so a deployment that forgets it
+// fails instead of binding its tokens to production (#80). Every
+// deployment is its own resource server: staging tokens are bound to
+// the staging origin, production tokens to the production origin, and
+// neither is valid on the other.
 export function resourceFromEnv(env) {
-  return (env?.APP_BASE_URL ?? RESOURCE).replace(/\/+$/, "");
+  return readAppBaseUrl(env);
 }
 
 // A grant's scope as a list of strings. The provider hands scope over

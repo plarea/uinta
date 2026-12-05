@@ -149,6 +149,10 @@ test("testOutboxEnabled: requires TEST_OUTBOX=1 AND a staging/local APP_BASE_URL
   assert.equal(on(undefined), false);
 });
 
+// "no APP_BASE_URL": since #80 an app cannot be built without it, so
+// setup() supplies the test default (the production origin) for the
+// app; the direct sender calls below still run with it unset and must
+// fail closed.
 for (const [label, appBaseUrl] of [
   ["no APP_BASE_URL", undefined],
   ["the production APP_BASE_URL", "https://toolbox.txe.app"],

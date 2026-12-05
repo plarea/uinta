@@ -10,6 +10,8 @@
 // per-100g values scaled to the serving), never per-100g numbers paired
 // with a smaller serving label.
 
+import { readUsdaApiKey } from "../../core/config.js";
+
 const TIMEOUT_MS = 5_000;
 
 // ---------- shared normalisation (v1 normalize.ts) ----------
@@ -321,5 +323,5 @@ export function openFoodFactsProvider() {
 
 // Build the default provider chain for an environment.
 export function defaultProviders(env = {}) {
-  return [usdaProvider(env.USDA_API_KEY), openFoodFactsProvider()].filter(Boolean);
+  return [usdaProvider(readUsdaApiKey(env)), openFoodFactsProvider()].filter(Boolean);
 }

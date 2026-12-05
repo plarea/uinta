@@ -30,7 +30,7 @@ import { deleteUserAccount } from "../src/core/account.js";
 import { grantBelongsTo } from "../src/core/connections.js";
 import { createMemoryKv } from "../src/local/kv-stub.js";
 import { createApp, registry } from "../src/index.js";
-import { setup } from "./helpers.js";
+import { setup, testEnv } from "./helpers.js";
 
 const { getOAuthApi } = await import("@cloudflare/workers-oauth-provider");
 const { createOAuthProvider, oauthProviderOptions } = await import("../src/oauth.js");
@@ -45,7 +45,8 @@ async function harness() {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
   await setSetting(db, "signups_enabled", "true");
-  const env = { DB: db, OAUTH_KV: createMemoryKv() };
+  // APP_BASE_URL is required config (#80); testEnv supplies the test origin.
+  const env = testEnv({ DB: db, OAUTH_KV: createMemoryKv() });
   const provider = createOAuthProvider(env);
   const ctx = { waitUntil() {}, passThroughOnException() {} };
   return { db, env, call: (request) => provider.fetch(request, env, ctx) };
@@ -421,7 +422,7 @@ function stubProvider(userId, uid, overrides = {}) {
 
 test("list: an unresolvable client name, odd scopes and a missing timestamp degrade to null/[]", async () => {
   const probe = await setup({ withSessions: true });
-  const app = createApp({ db: probe.db, foodProviders: [], env: { OAUTH_PROVIDER: stubProvider(probe.users.a.id, probe.users.a.uid) } });
+  const app = createApp({ db: probe.db, foodProviders: [], env: testEnv({ OAUTH_PROVIDER: stubProvider(probe.users.a.id, probe.users.a.uid) }) });
   const res = await app.handle(new Request("http://test/api/v1/account/connections", { headers: { cookie: probe.sessions.a } }));
   assert.equal(res.status, 200);
   const { connections } = await res.json();
@@ -446,7 +447,7 @@ test("sign out everywhere: a KV failure part way is reported, and the sessions a
       if (calls === 2) throw new Error("kv unavailable");
     },
   });
-  const app = createApp({ db: probe.db, foodProviders: [], env: { OAUTH_PROVIDER: provider } });
+  const app = createApp({ db: probe.db, foodProviders: [], env: testEnv({ OAUTH_PROVIDER: provider }) });
   const errors = [];
   const original = console.error;
   console.error = (msg) => errors.push(String(msg));

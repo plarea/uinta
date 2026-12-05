@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { setup } from "./helpers.js";
+import { setup, testEnv } from "./helpers.js";
 import { registry } from "../src/index.js";
 import { addDays, denverDate } from "../src/core/time.js";
 import { first } from "../src/core/db.js";
@@ -391,7 +391,7 @@ test("A6 (#59): a module create is atomic — an injected mid-batch failure writ
       db.prepare("INSERT INTO table_that_does_not_exist (id) VALUES (1)").bind(),
     ]),
   };
-  const app = createApp({ db: failingDb, env: {} });
+  const app = createApp({ db: failingDb, env: testEnv() });
   const res = await app.handle(new Request("http://test/api/v1/tasks/lists", {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },

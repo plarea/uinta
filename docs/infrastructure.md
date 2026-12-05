@@ -39,6 +39,34 @@ the deploy-time ID patching were retired when Terraform landed (see
 creates, modifies, or deletes it; Toolbox deploys in parallel on its
 own domain.
 
+## Configuration
+
+Every config var the Worker reads is listed, validated and normalized
+in one module, `src/core/config.js` (`parseConfig(env)`, issue #80).
+Bindings (`DB`, `EMAIL`, `OAUTH_KV`, and `OAUTH_PROVIDER`, which the
+OAuth provider injects) are not config and stay raw on `env`.
+
+| Var | Required | Production | Staging | Meaning |
+| --- | --- | --- | --- | --- |
+| `APP_BASE_URL` | **yes** | `https://toolbox.txe.app` (`[vars]` in `wrangler.toml.template`) | `https://staging.toolbox.txe.app` (`[vars]` in `wrangler.staging.toml.template`) | The deployment's own origin: absolute links in email, and the OAuth resource that tokens are bound to. A bare `https` origin (plain `http` only for localhost). No fallback. |
+| `ADMIN_EMAIL` | no | Worker secret | Worker secret | The owner's email; that account is promoted to admin at sign-in. Must be an email address when set. |
+| `AUTH_SENDER_EMAIL` | no | unset (`auth@txe.app`) | unset | From address for sign-in and invite mail. |
+| `USDA_API_KEY` | no | Worker secret, if set | Worker secret, if set | Enables USDA FoodData Central in `search_food`. |
+| `TEST_OUTBOX` | no | **never** (render guard) | `1` | Test outbox for the smoke suite; on only for exactly `1` on a staging or loopback origin (issue #55). |
+| `ALLOW_LOG_SIGNIN_LINKS` | no | **never** | unset | `1` allows logging sign-in links without an `EMAIL` binding on a non-local origin (issue #79). |
+
+A missing or invalid value is a boot failure, not a fallback. Both
+Worker entries (`src/worker.js`, `src/index.js`) check the config
+before serving anything. On failure they answer **500
+`misconfigured` on every request**, `/health` included, and log
+`[config] ... <VAR> ...`. The log names the variable but never its
+value. The deploy job's post-deploy health check therefore fails a
+lane with broken config instead of letting it serve another
+deployment's origin. Any new deployment (a second staging lane, a
+preview) must set `APP_BASE_URL` to its own origin. The local dev
+servers (`npm run dev`, `npm run dev:full`) default it to their own
+`http://localhost:<port>`.
+
 ## State: one bucket for every project
 
 Terraform state lives in a single R2 bucket named **`terraform-state`**
