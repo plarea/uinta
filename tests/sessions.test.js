@@ -167,14 +167,15 @@ test("cookie auth: PATCH requires the X-Toolbox-Page header (CSRF guard)", async
   assert.equal((await after.json()).modules.find((m) => m.key === "tasks").enabled, true, "change persisted");
 });
 
-test("bearer auth on the account endpoints is unchanged (no page header needed)", async () => {
+test("bearer tokens read modules but cannot change them (PATCH is session-only, issue #39)", async () => {
   const h = await harness();
   const user = await createUser(h.db, { name: "Bearer", email: "bearer@example.com" });
   const token = await issueToken(h.db, user.id, "test");
   const headers = { authorization: `Bearer ${token}` };
   assert.equal((await req(h.app, "GET", "/api/v1/modules", { headers })).status, 200);
   const patch = await req(h.app, "PATCH", "/api/v1/modules", { headers, body: { key: "tasks", enabled: true } });
-  assert.equal(patch.status, 200);
+  assert.equal(patch.status, 401);
+  assert.equal((await patch.json()).error.code, "unauthorized");
 });
 
 test("tokens API: list shows no material, mint shows the token exactly once, revoke is idempotent", async () => {

@@ -191,12 +191,13 @@ test("no-store on the secret-bearing responses", async () => {
   assertNoInline(verifyHtml, "verify page");
   assert.ok(verify.headers.getSetCookie().some((c) => c.startsWith("tb_session=")), "session cookie preserved");
 
-  // The issued token works, and creating another token with it is
-  // no-store (the response body is a secret shown once).
-  const token = /tb_[0-9a-f]{64}/.exec(verifyHtml)[0];
+  // Creating a token from the signed-in session (token management is
+  // session-only, issue #39) is no-store: the response body is a secret
+  // shown once.
+  const cookie = verify.headers.getSetCookie().find((c) => c.startsWith("tb_session=")).split(";")[0];
   const created = await h.call(new Request(`${BASE}/api/v1/tokens`, {
     method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    headers: { cookie, "x-toolbox-page": "1", "content-type": "application/json" },
     body: JSON.stringify({ label: "test" }),
   }));
   assert.equal(created.status, 201);
@@ -205,7 +206,7 @@ test("no-store on the secret-bearing responses", async () => {
 
   // The token LIST carries no secrets and is not forced no-store.
   const list = await h.call(new Request(`${BASE}/api/v1/tokens`, {
-    headers: { authorization: `Bearer ${token}` },
+    headers: { cookie },
   }));
   assert.equal(list.status, 200);
   assert.notEqual(list.headers.get("cache-control"), "no-store");

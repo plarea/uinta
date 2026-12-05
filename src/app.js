@@ -20,43 +20,35 @@
 // (@cloudflare/workers-oauth-provider, see src/oauth.js), which fronts
 // /mcp and injects env.OAUTH_PROVIDER for the rest.
 //
-// Auth (docs/tenancy-and-auth.md):
-//   - Everything requires auth, with these public exceptions:
-//       GET  /health          uptime/health probe; returns no user data.
-//       POST /auth/magic-link request a magic-link sign-in email
-//                             (generic response, no enumeration).
-//       GET  /auth/verify     redeem a magic link; issues a bearer
-//                             token AND a browser session cookie.
-//       POST /auth/logout     revoke the browser session.
-//       GET  /invite/<token>  invite landing page (public; the token
-//                             is the credential).
-//       POST /invite/<token>/accept
-//                             accept an invite: find-or-create the
-//                             account, start a session, land on
-//                             /account (core/invites.js, issue #15).
-//       GET  /                landing page (sign-in form, or the
-//                             signed-in link list; renders per session).
-//       GET  /account         account self-service (session-gated;
-//                             anonymous visitors redirect to /).
-//       GET  /tools           module-enablement page (public shell).
-//       GET  /connect         account page (renders per session state).
-//       GET  /admin           owner observability page (session-gated,
-//                             admin only; everyone else gets 404).
-//       GET  /docs            the agent guide (docs/agents.md rendered;
-//                             core/docs-page.js, issue #32).
-//       GET  /llms.txt        short plain-text summary for agents.
-//       GET  /__test__/outbox latest stored email for an address;
-//                             registered ONLY when TEST_OUTBOX=1
-//                             (staging smoke tests, issue #23).
-//   - API requests authenticate with a per-user bearer token
-//     (core/auth.js authenticate()). Under the OAuth wrapper, an OAuth
-//     access token is also accepted anywhere a bearer token is (it is
-//     unwrapped via env.OAUTH_PROVIDER and resolved to the same user).
-//   - The account endpoints (/api/v1/modules, /api/v1/tokens) ALSO
-//     accept the browser session cookie, so the pages can act without a
-//     pasted token; non-GET cookie requests must carry the
-//     X-Toolbox-Page header (CSRF guard, core/sessions.js).
-//   - Only a user's ENABLED modules expose routes or MCP tools.
+// ROUTING AND AUTH (issue #56, #39): every route is one entry in the
+// route table built in createApp(), and each entry DECLARES its auth
+// class (core/routes.js): public | session | data | admin. A request is
+// matched to its route, and the declared class alone decides which
+// credentials may reach it; nothing depends on branch order. The
+// credential kinds per class (docs/tenancy-and-auth.md):
+//
+//   public   no credential: GET /health, the magic-link and invite
+//            endpoints, POST /auth/logout, the page shells (/, /account,
+//            /tools, /connect, /admin, /docs, /llms.txt; pages that
+//            show user data render per session or gate inside their own
+//            handler), and GET /__test__/outbox ONLY when TEST_OUTBOX=1.
+//   session  the browser session cookie only (+ X-Toolbox-Page on
+//            writes): token mint/list/revoke, PATCH /api/v1/modules,
+//            and all of /api/v1/account*.
+//   data     a tb_ token, or an OAuth access token whose scope includes
+//            `toolbox` and whose audience is this deployment: /mcp, the
+//            module REST routes, GET /api/v1/tools. GET /api/v1/modules
+//            and GET /api/v1/flags accept this OR a session (the pages
+//            read them with the cookie, assistants with a token).
+//   admin    session + is_admin: /api/v1/admin/*. Never a bearer.
+//
+//   Bearer and OAuth credentials are DATA-PLANE ONLY. They can never
+//   mint tokens, touch the account, change module enablement, or reach
+//   the admin API, so a connected assistant (or a client the user
+//   approved once) cannot persist itself, delete the account, or take
+//   over the owner's admin plane.
+//
+// Only a user's ENABLED modules expose routes or MCP tools.
 //
 // Observability (issue #20, core/observability.js): every authenticated
 // API/MCP request — and every failed-auth attempt on the API surface —
@@ -88,6 +80,8 @@ import { validateArgs } from "./core/validate.js";
 import { badRequest, errorResponse, jsonResponse, HttpError, notFound, unauthorized } from "./core/errors.js";
 import { Registry } from "./core/registry.js";
 import { effectiveFlags } from "./core/flags.js";
+import { DATA_SCOPE, audienceIsResource, resourceFromEnv, scopeList } from "./core/resource.js";
+import { defineRoutes, describeRoutes, matchRoute } from "./core/routes.js";
 import { caloriesModule } from "./tools/calories/index.js";
 import { defaultProviders } from "./tools/calories/providers.js";
 import { tasksModule } from "./tools/tasks/index.js";
@@ -95,17 +89,6 @@ import { expensesModule } from "./tools/expenses/index.js";
 import { maintenanceModule } from "./tools/maintenance/index.js";
 
 export const registry = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule]);
-
-const TOKENS_PATH = /^\/api\/v1\/tokens\/([^/]+)$/;
-const ADMIN_PATH = /^\/api\/v1\/admin(\/|$)/;
-const INVITE_PATH = /^\/invite\/([^/]+)$/;
-const INVITE_ACCEPT_PATH = /^\/invite\/([^/]+)\/accept$/;
-
-function isAccountApi(pathname) {
-  return pathname === "/api/v1/modules" || pathname === "/api/v1/tokens" || TOKENS_PATH.test(pathname)
-    || pathname === "/api/v1/account" || pathname.startsWith("/api/v1/account/")
-    || pathname === "/api/v1/flags";
-}
 
 function isApiSurface(pathname) {
   return pathname === "/mcp" || pathname.startsWith("/api/v1/");
@@ -122,123 +105,292 @@ export function routeTemplate(pathname) {
   }).join("/");
 }
 
+// The WWW-Authenticate challenge for a 403 insufficient_scope, in the
+// shape MCP clients use to re-authorize with the missing scope.
+export function insufficientScopeChallenge(env) {
+  const metadata = `${resourceFromEnv(env)}/.well-known/oauth-protected-resource`;
+  return `Bearer realm="OAuth", error="insufficient_scope", scope="${DATA_SCOPE}", resource_metadata="${metadata}"`;
+}
+
+export function insufficientScopeError() {
+  return new HttpError(403, "insufficient_scope",
+    `this access token does not include the '${DATA_SCOPE}' scope; re-authorize and approve it`);
+}
+
+const PUBLIC = "public";
+const SESSION = "session";
+const DATA = "data";
+const ADMIN = "admin";
+
 export function createApp({ db, foodProviders = null, env = {}, waitUntil = null }) {
-  async function handle(request) {
-    const url = new URL(request.url);
-    const requestId = crypto.randomUUID();
-    // Health check: unauthenticated (see header comment). Never logged,
-    // never blocked by the kill switches.
-    if (url.pathname === "/health" && request.method === "GET") {
-      return jsonResponse(200, { ok: true, service: "toolbox", version: "0.1.0" });
-    }
+  const textFailure = (err, body) => {
+    console.error(err);
+    return new Response(body, { status: 500, headers: { "content-type": "text/plain" } });
+  };
+
+  // ---------- the route table ----------
+  //
+  // Handlers receive one context object:
+  //   { request, url, match, requestId }                public routes
+  //   { request, url, match, requestId, user, obs }     everything else
+  // Unmatched requests are handled by `fallback` below, never by an
+  // implicit branch.
+  const routes = defineRoutes([
+    // -- public: no credential --------------------------------------
+    // Health check: never logged, never blocked by the kill switches.
+    { method: "GET", path: "/health", auth: PUBLIC,
+      handler: () => jsonResponse(200, { ok: true, service: "toolbox", version: "0.1.0" }) },
     // Test outbox (issue #23): registered ONLY when TEST_OUTBOX=1
     // (staging). Lets the smoke suite read the sign-in email and
-    // complete the real magic-link flow. Without the var this falls
-    // through to the normal auth path and 404s like any unknown
-    // route. Unauthenticated by design; on staging it sits behind
-    // Cloudflare Access like the rest of the host.
-    if (url.pathname === "/__test__/outbox" && request.method === "GET" && testOutboxEnabled(env)) {
-      try {
-        return await handleTestOutbox(db, url);
-      } catch (err) {
-        return await withRequestId(errorResponse(err), requestId);
-      }
-    }
-    // Magic-link sign-in: unauthenticated by design (see header comment).
-    if (url.pathname === "/auth/magic-link" && request.method === "POST") {
-      try {
-        return await handleMagicLinkRequest(db, env, request);
-      } catch (err) {
-        return await withRequestId(errorResponse(err), requestId);
-      }
-    }
-    if (url.pathname === "/auth/verify" && request.method === "GET") {
-      try {
-        return await handleMagicLinkVerify(db, request, registry, env);
-      } catch (err) {
-        console.error(err);
-        return new Response("sign-in failed", { status: 500, headers: { "content-type": "text/plain" } });
-      }
-    }
-    // Invites (issue #15): public landing + acceptance. The invite
-    // token is the credential; both endpoints are rate-limited per IP
-    // inside core/invites.js.
-    const inviteAcceptMatch = INVITE_ACCEPT_PATH.exec(url.pathname);
-    if (inviteAcceptMatch && request.method === "POST") {
-      try {
-        return await handleInviteAccept(db, env, request, registry, decodeURIComponent(inviteAcceptMatch[1]));
-      } catch (err) {
-        console.error(err);
-        return new Response("invite acceptance failed", { status: 500, headers: { "content-type": "text/plain" } });
-      }
-    }
-    const inviteMatch = INVITE_PATH.exec(url.pathname);
-    if (inviteMatch && request.method === "GET") {
-      return handleInvitePage(db, request, decodeURIComponent(inviteMatch[1]));
-    }
+    // complete the real magic-link flow. Without the var the route does
+    // not exist and the request 404s/401s like any unknown route. On
+    // staging it sits behind Cloudflare Access like the rest of the host.
+    ...(testOutboxEnabled(env) ? [{
+      method: "GET", path: "/__test__/outbox", auth: PUBLIC,
+      handler: async ({ url, requestId }) => {
+        try {
+          return await handleTestOutbox(db, url);
+        } catch (err) {
+          return await withRequestId(errorResponse(err), requestId);
+        }
+      },
+    }] : []),
+    // Magic-link sign-in: unauthenticated by design.
+    { method: "POST", path: "/auth/magic-link", auth: PUBLIC,
+      handler: async ({ request, requestId }) => {
+        try {
+          return await handleMagicLinkRequest(db, env, request);
+        } catch (err) {
+          return await withRequestId(errorResponse(err), requestId);
+        }
+      } },
+    { method: "GET", path: "/auth/verify", auth: PUBLIC,
+      handler: async ({ request }) => {
+        try {
+          return await handleMagicLinkVerify(db, request, registry, env);
+        } catch (err) {
+          return textFailure(err, "sign-in failed");
+        }
+      } },
+    // Invites (issue #15): public landing + acceptance. The invite token
+    // is the credential; both endpoints are rate-limited per IP inside
+    // core/invites.js.
+    { method: "POST", path: "/invite/:token/accept", auth: PUBLIC,
+      handler: async ({ request, match }) => {
+        try {
+          return await handleInviteAccept(db, env, request, registry, decodeURIComponent(match[1]));
+        } catch (err) {
+          return textFailure(err, "invite acceptance failed");
+        }
+      } },
+    { method: "GET", path: "/invite/:token", auth: PUBLIC,
+      handler: ({ request, match }) => handleInvitePage(db, request, decodeURIComponent(match[1])) },
     // Logout: revoke the browser session (if any) and clear the cookie.
-    // Idempotent and unauthenticated — a stale cookie must always be
+    // Idempotent and unauthenticated: a stale cookie must always be
     // clearable.
-    if (url.pathname === "/auth/logout" && request.method === "POST") {
-      await revokeSession(db, request);
-      const res = jsonResponse(200, { ok: true });
-      res.headers.set("set-cookie", clearSessionCookieHeader());
-      return res;
-    }
-    // Pages: unauthenticated shells (see header comment). /connect
-    // renders per the caller's session state, server-side; /admin is
-    // session-gated and admin-only inside its handler.
-    if (url.pathname === "/" && request.method === "GET") {
-      return handleLandingPage(db, request);
-    }
-    if (url.pathname === "/account" && request.method === "GET") {
-      return handleAccountPage(db, request);
-    }
-    if (url.pathname === "/tools" && request.method === "GET") {
-      return handleToolsPage(db, request);
-    }
-    if (url.pathname === "/connect" && request.method === "GET") {
-      return handleConnectPage(db, request, registry);
-    }
-    if (url.pathname === "/admin" && request.method === "GET") {
-      return handleAdminPage(db, request);
-    }
+    { method: "POST", path: "/auth/logout", auth: PUBLIC,
+      handler: async ({ request }) => {
+        await revokeSession(db, request);
+        const res = jsonResponse(200, { ok: true });
+        res.headers.set("set-cookie", clearSessionCookieHeader());
+        return res;
+      } },
+    // Page shells. They hold no user data themselves: each renders per
+    // the caller's session state server-side, or gates inside its own
+    // handler (/account redirects anonymous visitors to /; /admin is
+    // admin-only and everyone else gets 404). All data flows through the
+    // classed API routes below.
+    { method: "GET", path: "/", auth: PUBLIC, handler: ({ request }) => handleLandingPage(db, request) },
+    { method: "GET", path: "/account", auth: PUBLIC, handler: ({ request }) => handleAccountPage(db, request) },
+    { method: "GET", path: "/tools", auth: PUBLIC, handler: ({ request }) => handleToolsPage(db, request) },
+    { method: "GET", path: "/connect", auth: PUBLIC, handler: ({ request }) => handleConnectPage(db, request, registry) },
+    { method: "GET", path: "/admin", auth: PUBLIC, handler: ({ request }) => handleAdminPage(db, request) },
     // Agent documentation: public, static content (issue #32).
-    if (url.pathname === "/docs" && request.method === "GET") {
-      return handleDocsPage();
+    { method: "GET", path: "/docs", auth: PUBLIC, handler: () => handleDocsPage() },
+    { method: "GET", path: "/llms.txt", auth: PUBLIC, handler: () => handleLlmsTxt() },
+
+    // -- admin: session + is_admin ----------------------------------
+    // Exempt from the kill switches: the owner must be able to reach
+    // these precisely when the service is paused (they are how it gets
+    // unpaused). handleAdminApi re-checks is_admin (404 for non-admins:
+    // the admin surface does not confirm its own existence).
+    { method: "*", path: "/api/v1/admin/*", auth: ADMIN,
+      handler: ({ request, url, user }) => handleAdminApi(db, env, request, url, user, readJson) },
+
+    // -- session: the browser session cookie only -------------------
+    // Account self-service (core/account.js owns the sub-routes).
+    { method: "*", path: "/api/v1/account/*", auth: SESSION,
+      handler: async ({ request, url, user }) =>
+        handleAccountEndpoints(db, env, request, url, user, await currentSessionId(request, user), registry) },
+    { method: "PATCH", path: "/api/v1/modules", auth: SESSION,
+      handler: async ({ request, user }) => {
+        const body = await readJson(request);
+        if (!body || typeof body.key !== "string" || typeof body.enabled !== "boolean") {
+          throw badRequest("body must be { \"key\": \"<module key>\", \"enabled\": true|false }");
+        }
+        const mod = registry.get(body.key);
+        if (!mod) throw notFound("module_not_found", `unknown module: ${body.key}`);
+        await registry.setEnabled(db, user.id, mod.key, body.enabled);
+        return jsonResponse(200, { module: moduleEntry(mod, body.enabled) });
+      } },
+    { method: "GET", path: "/api/v1/tokens", auth: SESSION,
+      handler: async ({ user }) => jsonResponse(200, { tokens: await listUserTokens(db, user.id) }) },
+    { method: "POST", path: "/api/v1/tokens", auth: SESSION,
+      handler: async ({ request, user }) => {
+        const body = await readJson(request);
+        const label = body?.label === undefined ? "api" : body.label;
+        if (typeof label !== "string" || label.length === 0 || label.length > 80) {
+          throw badRequest("label must be a string of 1-80 characters");
+        }
+        const minted = await mintToken(db, user.id, label);
+        // The plaintext is returned exactly once, in this response.
+        return jsonResponse(201, {
+          token: minted.token,
+          id: minted.id,
+          label: minted.label,
+          created_at: minted.createdAt,
+        });
+      } },
+    { method: "DELETE", path: "/api/v1/tokens/:id", auth: SESSION,
+      handler: async ({ user, match }) => {
+        const result = await revokeUserToken(db, user.id, decodeURIComponent(match[1]));
+        if (result === null) throw notFound("token_not_found", "token not found");
+        return jsonResponse(200, { ok: true });
+      } },
+
+    // -- session or data: reads both the pages and assistants use ----
+    { method: "GET", path: "/api/v1/modules", auth: [SESSION, DATA],
+      handler: async ({ user }) => {
+        const enabled = new Set(await registry.enabledKeys(db, user.id));
+        return jsonResponse(200, {
+          modules: registry.list().map((m) => moduleEntry(m, enabled.has(m.key))),
+        });
+      } },
+    // Caller read for feature flags (issue #22): the caller's own
+    // effective flags. Read-only; flag administration is admin-only and
+    // never exposed here or over MCP.
+    { method: "GET", path: "/api/v1/flags", auth: [SESSION, DATA],
+      handler: async ({ user }) => jsonResponse(200, { flags: await effectiveFlags(db, user.id) }) },
+
+    // -- data: tb_ token or OAuth token with the toolbox scope -------
+    { method: "*", path: "/mcp", auth: DATA,
+      handler: ({ request, user, obs }) => handleMcp(dataContext(user), request, obs) },
+    { method: "GET", path: "/api/v1/tools", auth: DATA,
+      handler: async ({ user }) => {
+        const enabled = new Set(await registry.enabledKeys(db, user.id));
+        return jsonResponse(200, {
+          tools: registry.list().map((m) => ({
+            key: m.key, name: m.name, implemented: m.implemented, enabled: enabled.has(m.key),
+          })),
+        });
+      } },
+    // Module REST routes register through the same table, gated on the
+    // module being enabled for this user.
+    ...registry.list().flatMap((mod) => (mod.routes ?? []).map((route) => ({
+      method: route.method,
+      pattern: route.pattern,
+      auth: DATA,
+      module: mod.key,
+      handler: async ({ request, url, match, user, obs }) => {
+        obs.module = mod.key;
+        const enabled = new Set(await registry.enabledKeys(db, user.id));
+        if (!enabled.has(mod.key)) throw notFound("tool_not_enabled", `tool module '${mod.key}' is not enabled for this user`);
+        const body = request.method === "GET" || request.method === "DELETE" ? null : await readJson(request);
+        const { status, body: responseBody } = await route.run(dataContext(user), match, body, url);
+        return jsonResponse(status, responseBody);
+      },
+    }))),
+  ]);
+
+  // Anything no route claims: authenticated as the data plane, so an
+  // unknown path answers 401 without a credential (it never confirms
+  // which paths exist) and a logged 404 route_not_found with one.
+  const fallback = {
+    method: "*",
+    path: "(unmatched)",
+    auth: [DATA],
+    handler: () => { throw notFound("route_not_found", "route not found"); },
+  };
+
+  function dataContext(user) {
+    return { db, user, env, foodProviders: foodProviders ?? defaultProviders(env) };
+  }
+
+  // The table without handlers: what the route-table tests pin.
+  function describe() {
+    return describeRoutes(routes);
+  }
+
+  // Every request, from either entry. `preauth` is set only by the OAuth
+  // wrapper's API handler (handleAuthed): the provider has already
+  // authenticated the bearer and src/oauth.js has confined its scope, so
+  // the caller is a data credential for this user, good for data-class
+  // routes and nothing else.
+  async function dispatch(request, preauth, opts = {}) {
+    const url = new URL(request.url);
+    const requestId = opts.requestId ?? crypto.randomUUID();
+    const found = matchRoute(routes, request.method, url.pathname);
+    const route = found?.route ?? fallback;
+    const match = found?.match ?? null;
+
+    if (route.auth.includes(PUBLIC)) {
+      if (preauth) return authFailure(request, new HttpError(403, "forbidden", "not available to this credential"), requestId);
+      return route.handler({ request, url, match, requestId });
     }
-    if (url.pathname === "/llms.txt" && request.method === "GET") {
-      return handleLlmsTxt();
-    }
-    // Admin endpoints: bearer OR session (like the account endpoints),
-    // then the admin check inside. Exempt from the kill switches — the
-    // owner must be able to reach them precisely when the service is
-    // paused (they are how it gets unpaused).
-    if (ADMIN_PATH.test(url.pathname)) {
-      try {
-        const user = await authenticateAny(request);
-        return await observe(request, user, { requestId, adminSurface: true },
-          (obs) => handleAdminApi(db, env, request, url, user, readJson));
-      } catch (err) {
-        return await authFailure(request, err, requestId);
-      }
-    }
-    // Account endpoints accept a bearer token OR the session cookie.
-    if (isAccountApi(url.pathname)) {
-      try {
-        const user = await authenticateAny(request);
-        return await observe(request, user, { requestId },
-          () => handleAccountApi(request, url, user));
-      } catch (err) {
-        return await authFailure(request, err, requestId);
-      }
-    }
+
+    let user;
     try {
-      const user = await authenticateBearer(request);
-      return await handleAuthed(request, user, { requestId });
+      user = preauth
+        ? acceptPreauthenticated(route, preauth)
+        : await authenticateForRoute(route, request);
     } catch (err) {
       return await authFailure(request, err, requestId);
     }
+    const adminSurface = route.auth.includes(ADMIN);
+    return observe(request, user, { requestId, adminSurface }, (obs) => {
+      if (adminSurface && !isAdmin(user)) throw notFound("not_found", "not found");
+      return route.handler({ request, url, match, requestId, user, obs });
+    });
+  }
+
+  function handle(request) {
+    return dispatch(request, null);
+  }
+
+  // For the OAuth wrapper's /mcp API handler: the provider (and
+  // src/oauth.js's scope check) authenticated the caller already.
+  function handleAuthed(request, user, opts = {}) {
+    return dispatch(request, { user }, opts);
+  }
+
+  function acceptPreauthenticated(route, preauth) {
+    if (!route.auth.includes(DATA)) {
+      throw new HttpError(403, "forbidden", "this credential cannot reach that endpoint");
+    }
+    return preauth.user;
+  }
+
+  // The one authenticator. What a route accepts is what its declared
+  // class(es) say, and only that:
+  //   - an Authorization header is a data credential, honored only on
+  //     routes that accept `data`;
+  //   - otherwise the session cookie, on routes that accept `session`
+  //     or `admin`.
+  // On a session/admin-only route a bearer or OAuth credential is
+  // refused outright, even if it is perfectly valid for the data plane.
+  async function authenticateForRoute(route, request) {
+    const acceptsData = route.auth.includes(DATA);
+    const acceptsSession = route.auth.includes(SESSION) || route.auth.includes(ADMIN);
+    const hasBearer = request.headers.has("authorization");
+    if (acceptsData && (hasBearer || !acceptsSession)) return authenticateData(request);
+    if (acceptsSession) {
+      const user = await authenticateSession(request);
+      if (user) return user;
+      throw unauthorized(hasBearer
+        ? "this endpoint needs a signed-in browser session; API and OAuth tokens are not accepted here"
+        : "authentication required");
+    }
+    throw unauthorized();
   }
 
   // An authentication failure on the API surface: logged with a null
@@ -247,6 +399,9 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
   // Non-API paths just get the error.
   async function authFailure(request, err, requestId) {
     const response = await withRequestId(errorResponse(err), requestId);
+    if (err instanceof HttpError && err.code === "insufficient_scope") {
+      response.headers.set("www-authenticate", insufficientScopeChallenge(env));
+    }
     const url = new URL(request.url);
     if (isApiSurface(url.pathname)) {
       const httpErr = err instanceof HttpError ? err : null;
@@ -272,7 +427,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
   // any error body and the request is logged. Logging never fails the
   // request (logRequest swallows its own errors; here it is fired via
   // waitUntil where the runtime provides one).
-  async function observe(request, user, opts, dispatch) {
+  async function observe(request, user, opts, run) {
     const requestId = opts.requestId ?? crypto.randomUUID();
     const url = new URL(request.url);
     const startedAt = Date.now();
@@ -299,7 +454,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
           }
         }
       }
-      response = await dispatch(obs);
+      response = await run(obs);
     } catch (err) {
       response = errorResponse(err);
     }
@@ -335,12 +490,16 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     await p;
   }
 
-  // Bearer auth for the API surface: a tb_ token from core_api_tokens,
-  // or — when running under the OAuth wrapper — an OAuth access token
-  // issued by the provider (unwrapped to the grant's user). The OAuth
-  // path only ever ADDS a way in for tokens the provider itself issued;
-  // anything else still gets authenticate()'s 401.
-  async function authenticateBearer(request) {
+  // ---------- credentials ----------
+
+  // The `data` credential: a tb_ token from core_api_tokens, or — when
+  // running under the OAuth wrapper — an OAuth access token issued by
+  // the provider, confined to the data plane: its scope must include
+  // `toolbox` (403 insufficient_scope otherwise) and its audience must
+  // be this deployment. The OAuth path only ever ADDS a way in for
+  // tokens the provider itself issued; anything else still gets
+  // authenticate()'s 401.
+  async function authenticateData(request) {
     try {
       return await authenticate(db, request);
     } catch (err) {
@@ -366,16 +525,20 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     }
     const userId = summary?.userId ?? summary?.grant?.props?.userId;
     if (userId === undefined || userId === null) return null;
+    // Audience: a token minted for another resource is not ours.
+    if (!audienceIsResource(summary.audience, resourceFromEnv(env))) return null;
+    // Scope: the grant must include `toolbox`. requiredScopes on the
+    // provider does not enforce this (issue #39), so it is enforced here.
+    if (!scopeList(summary.scope).includes(DATA_SCOPE)) throw insufficientScopeError();
     return first(db, "SELECT id, name, email, is_admin FROM core_users WHERE id = ?", Number(userId));
   }
 
-  // Account-endpoint auth: bearer token (either kind, as above) when an
-  // Authorization header is present; otherwise the session cookie.
-  // Cookie-authenticated writes require the page header (CSRF guard).
-  async function authenticateAny(request) {
-    if (request.headers.get("authorization")) return authenticateBearer(request);
+  // The `session` credential: the browser session cookie, and nothing
+  // else. Cookie-authenticated writes require the page header (CSRF
+  // guard). Returns the user, or null when there is no live session.
+  async function authenticateSession(request) {
     const resolved = await resolveSession(db, request);
-    if (!resolved) throw unauthorized();
+    if (!resolved) return null;
     if (request.method !== "GET" && request.headers.get(PAGE_HEADER) !== "1") {
       throw new HttpError(403, "csrf_check_failed", "session-authenticated writes must come from a Toolbox page");
     }
@@ -384,116 +547,15 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
 
   // The session this caller authenticated with, when it is theirs:
   // used to mark the current session in the account session list.
-  // Bearer/OAuth callers have no current session (null).
   async function currentSessionId(request, user) {
     const resolved = await resolveSession(db, request);
     if (!resolved || resolved.user.id !== user.id) return null;
     return resolved.session.id;
   }
 
-  // The account endpoints: module catalogue/toggles, the caller's own
-  // API tokens, and the account self-service endpoints (core/account.js).
-  // The tenant is always the authenticated user.
-  async function handleAccountApi(request, url, user) {
-    if (url.pathname === "/api/v1/account" || url.pathname.startsWith("/api/v1/account/")) {
-      return handleAccountEndpoints(db, env, request, url, user, await currentSessionId(request, user), registry);
-    }
-    // Caller read for feature flags (issue #22): the caller's own
-    // effective flags. Read-only; flag administration is admin-only
-    // and never exposed here or over MCP.
-    if (url.pathname === "/api/v1/flags" && request.method === "GET") {
-      return jsonResponse(200, { flags: await effectiveFlags(db, user.id) });
-    }
-    if (url.pathname === "/api/v1/modules" && request.method === "GET") {
-      const enabled = new Set(await registry.enabledKeys(db, user.id));
-      return jsonResponse(200, {
-        modules: registry.list().map((m) => moduleEntry(m, enabled.has(m.key))),
-      });
-    }
-    if (url.pathname === "/api/v1/modules" && request.method === "PATCH") {
-      const body = await readJson(request);
-      if (!body || typeof body.key !== "string" || typeof body.enabled !== "boolean") {
-        throw badRequest("body must be { \"key\": \"<module key>\", \"enabled\": true|false }");
-      }
-      const mod = registry.get(body.key);
-      if (!mod) throw notFound("module_not_found", `unknown module: ${body.key}`);
-      await registry.setEnabled(db, user.id, mod.key, body.enabled);
-      return jsonResponse(200, { module: moduleEntry(mod, body.enabled) });
-    }
-    if (url.pathname === "/api/v1/tokens" && request.method === "GET") {
-      return jsonResponse(200, { tokens: await listUserTokens(db, user.id) });
-    }
-    if (url.pathname === "/api/v1/tokens" && request.method === "POST") {
-      const body = await readJson(request);
-      const label = body?.label === undefined ? "api" : body.label;
-      if (typeof label !== "string" || label.length === 0 || label.length > 80) {
-        throw badRequest("label must be a string of 1-80 characters");
-      }
-      const minted = await mintToken(db, user.id, label);
-      // The plaintext is returned exactly once, in this response.
-      return jsonResponse(201, {
-        token: minted.token,
-        id: minted.id,
-        label: minted.label,
-        created_at: minted.createdAt,
-      });
-    }
-    const tokenMatch = TOKENS_PATH.exec(url.pathname);
-    if (tokenMatch && request.method === "DELETE") {
-      const result = await revokeUserToken(db, user.id, decodeURIComponent(tokenMatch[1]));
-      if (result === null) throw notFound("token_not_found", "token not found");
-      return jsonResponse(200, { ok: true });
-    }
-    throw notFound("route_not_found", "route not found");
-  }
-
-  // Everything after authentication: MCP, core reads, the account
-  // endpoints, and module routes. Called by handle() once the caller is
-  // resolved, and directly by the OAuth wrapper's API handler with the
-  // grant's user.
-  async function handleAuthed(request, user, opts = {}) {
-    return observe(request, user, opts, async (obs) => {
-      const url = new URL(request.url);
-      const ctx = {
-        db,
-        user,
-        env,
-        foodProviders: foodProviders ?? defaultProviders(env),
-      };
-
-      if (url.pathname === "/mcp") return await handleMcp(ctx, request, obs);
-      if (url.pathname === "/api/v1/tools" && request.method === "GET") {
-        const enabled = new Set(await registry.enabledKeys(db, user.id));
-        return jsonResponse(200, {
-          tools: registry.list().map((m) => ({
-            key: m.key, name: m.name, implemented: m.implemented, enabled: enabled.has(m.key),
-          })),
-        });
-      }
-      if (isAccountApi(url.pathname)) {
-        return await handleAccountApi(request, url, user);
-      }
-
-      // Module REST routes, gated on the module being enabled for this user.
-      const enabled = new Set(await registry.enabledKeys(db, user.id));
-      for (const mod of registry.list()) {
-        for (const route of mod.routes ?? []) {
-          if (route.method !== request.method) continue;
-          const match = route.pattern.exec(url.pathname);
-          if (!match) continue;
-          obs.module = mod.key;
-          if (!enabled.has(mod.key)) throw notFound("tool_not_enabled", `tool module '${mod.key}' is not enabled for this user`);
-          const body = request.method === "GET" || request.method === "DELETE" ? null : await readJson(request);
-          const { status, body: responseBody } = await route.run(ctx, match, body, url);
-          return jsonResponse(status, responseBody);
-        }
-      }
-      throw notFound("route_not_found", "route not found");
-    });
-  }
-
-  return { handle, handleAuthed };
+  return { handle, handleAuthed, routes: { describe, table: routes } };
 }
+
 
 // The public shape of one module for /api/v1/modules: catalogue metadata
 // from the module definition plus this user's enablement state.
