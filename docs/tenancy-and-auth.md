@@ -515,7 +515,7 @@ has to: the magic-link token (`/auth/verify?token=ml_...`) and the
 invite token (`/invite/inv_...`). Workers Logs records request URLs,
 so a token can sit in Cloudflare's log store. Decision:
 
-- **The app never stores or logs them.** Only authenticated and
+- **The app never stores or logs them in production.** Only authenticated and
   API-auth-failure requests are written to `core_request_log`, and
   those store the route template (`POST /api/v1/tokens/:id`), not the
   URL. No console line includes a token or its link, except the
@@ -539,10 +539,18 @@ so a token can sit in Cloudflare's log store. Decision:
 - **Leakage beyond the logs is closed.** Every response carries
   `Referrer-Policy: no-referrer`, and the verify and invite flows are
   `Cache-Control: no-store` (`src/core/security-headers.js`, #46).
-- **Follow-up (platform config, not app code):** have Workers Logs
-  redact query strings (the observability redact-query-string
-  option) and shorten invite lifetime if the owner wants less
-  exposure; both are Cloudflare or product settings, tracked in #146.
+- **Staging and local keep a copy on purpose.** With `TEST_OUTBOX=1`
+  the full email, link and token are stored in `core_test_outbox` and
+  served at `GET /__test__/outbox` so the smoke suite can finish real
+  flows (`src/core/test-outbox.js`). That flag never reaches
+  production (invariant 7).
+- **Follow-up (platform config, not app code, #146):** have Workers
+  Logs drop query strings. That covers the magic-link token only: the
+  invite token is a path segment, so redaction does not help it. What
+  would reduce invite exposure is a shorter invite lifetime, or moving
+  the token to `/invite?token=` (which falls under redaction, but
+  breaks links already emailed unless both forms are served). Both
+  are product calls left to the owner.
 
 ### Account deletion
 
