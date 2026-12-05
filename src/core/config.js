@@ -184,11 +184,14 @@ export function readMayLogSignInLinks(env) {
 // AND a local APP_BASE_URL (a local reverse proxy in front of the dev
 // server) the roles flip: the proxy sets `x-forwarded-for`, and a
 // client-sent `cf-connecting-ip` is just another spoofable header, so
-// only `x-forwarded-for` is read. A request with no usable IP is null:
+// only `x-forwarded-for` is read (its last entry). A request with no usable IP is null:
 // per-IP limits skip it.
 export function readClientIp(request, env) {
   if (env?.TRUST_X_FORWARDED_FOR === "1" && isLocalOrigin(env?.APP_BASE_URL)) {
-    return request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || null;
+    // One trusted proxy hop: proxies append to x-forwarded-for, so the
+    // LAST entry is the address that proxy saw; earlier entries are
+    // whatever the client sent.
+    return request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() || null;
   }
   return request.headers.get("cf-connecting-ip") || null;
 }

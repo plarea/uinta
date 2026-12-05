@@ -24,6 +24,7 @@
 //   SMOKE_BASE_URL=http://localhost:8791 npm run smoke
 
 import { register } from "node:module";
+import { resolveDevHost } from "./dev-host.js";
 register("../../tests/cloudflare-workers-hook.mjs", import.meta.url);
 
 // CIMD support is gated on this compatibility flag in the Workers
@@ -38,7 +39,7 @@ const worker = (await import("../worker.js")).default;
 
 const port = Number(process.env.PORT ?? 8788);
 // Loopback only by default; TOOLBOX_HOST=0.0.0.0 opts in (issue #69).
-const host = process.env.TOOLBOX_HOST ?? "127.0.0.1";
+const host = resolveDevHost(process.env);
 const dbPath = process.env.TOOLBOX_DB ?? "./toolbox-full-dev.db";
 const db = createLocalDb(dbPath);
 // Pending migrations apply on every start (tracked in _migrations),
