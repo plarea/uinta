@@ -17,16 +17,26 @@
 //   CF_ACCESS_CLIENT_SECRET Cloudflare Access service token secret
 //                           (both optional; sent on every request when
 //                           set, for when staging sits behind Access)
+//   SMOKE_EMAIL             deliberate override of the smoke account
+//                           address (manual runs only; see below)
 //
-// The smoke account is fixed (smoke@toolbox.txe.app) and everything a
-// run creates is named with the run id, so reruns are independent.
-// Cleanup is best-effort at the end (and after a failure): a cleanup
-// error is reported but never masks the suite's own result.
-//
-// Note: magic-link requests are rate-limited per email (5/hour), so
-// this suite can run at most ~5 times an hour against one staging —
-// comfortably above pipeline cadence, and the limit is production
-// behavior working as intended, not a test workaround.
+// The smoke account is UNIQUE PER RUN (issue #117): magic-link
+// requests are rate-limited per email (5/hour, counted on the exact
+// address), so the old fixed account capped deploy cadence at ~5
+// runs/hour — a burst of merges exhausted its budget, the handler
+// silently sent nothing, and step 3 timed out with the promotion gate
+// (correctly) blocking production. A fresh address per run is a
+// distinct rate-limit key, a distinct test-outbox key, and a distinct
+// account, so runs never share a budget. In CI the address derives
+// from GITHUB_RUN_ID + GITHUB_RUN_ATTEMPT (a re-run gets a new
+// attempt, hence a new address); locally it derives from the run id.
+// Accounts accumulate on staging — acceptable for a staging database;
+// no cleanup machinery. Everything a run creates is named with the
+// run id, and cleanup of that data is best-effort at the end (and
+// after a failure): a cleanup error is reported but never masks the
+// suite's own result. A brand-new account starts with only the
+// default module (calories); the modules step enables tasks and
+// maintenance through the public API, as it always has.
 //
 // LOCAL PRE-MERGE GATE: run this suite against the FULL-ENTRY local
 // server (src/local/server-full.js — the deployed src/worker.js
@@ -39,8 +49,25 @@
 //   SMOKE_BASE_URL=http://localhost:8791 npm run smoke
 
 const BASE = (process.env.SMOKE_BASE_URL ?? "https://staging.toolbox.txe.app").replace(/\/+$/, "");
-const SMOKE_EMAIL = "smoke@toolbox.txe.app";
 const RUN_ID = `${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`;
+
+// Unique-per-run smoke address (issue #117). Verified keying, so a
+// plus-tagged address really is distinct: handleMagicLinkRequest in
+// src/core/magic-links.js normalizes with trim().toLowerCase() only
+// (no plus-tag stripping) and counts the per-email limit by exact
+// match on that string; the test outbox (src/core/test-outbox.js)
+// stores and looks up by the exact recipient string; core_users.email
+// stores the address as submitted. SMOKE_EMAIL overrides only for a
+// deliberate manual run against a known account.
+function smokeEmail() {
+  const override = process.env.SMOKE_EMAIL?.trim().toLowerCase();
+  if (override) return override;
+  if (process.env.GITHUB_RUN_ID) {
+    return `smoke+gha-${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT ?? "1"}@toolbox.txe.app`;
+  }
+  return `smoke+local-${RUN_ID}@toolbox.txe.app`;
+}
+const SMOKE_EMAIL = smokeEmail();
 
 const accessHeaders = {};
 if (process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET) {
@@ -111,6 +138,8 @@ step("magic-link login via test outbox (real flow)", async () => {
   // Baseline: the newest stored message BEFORE this run's request, so
   // a stale link from an earlier run can never be mistaken for ours
   // (both timestamps come from the server, so clock skew is moot).
+  // With the default unique-per-run address there is never a prior
+  // message; this matters for the SMOKE_EMAIL override path.
   const before = await request("GET", `/__test__/outbox?email=${encodeURIComponent(SMOKE_EMAIL)}`);
   const baseline = before.status === 200 ? before.json.created_at : null;
 
@@ -261,6 +290,7 @@ step("negative: no-auth API call is 401; admin endpoint is 404 for the smoke tok
   assert(admin.status === 404, `admin overview with non-admin token: got ${admin.status}`);
 });
 
+console.log(`smoke account for this run: ${SMOKE_EMAIL}`);
 let failed = null;
 for (const [name, fn] of steps) {
   try {
@@ -276,4 +306,4 @@ if (failed) {
   console.error(`SMOKE FAIL: ${failed.name}: ${failed.err?.message ?? failed.err}`);
   process.exit(1);
 }
-console.log(`SMOKE PASS: ${steps.length} steps against ${BASE} (run ${RUN_ID})`);
+console.log(`SMOKE PASS: ${steps.length} steps against ${BASE} (run ${RUN_ID}, account ${SMOKE_EMAIL})`);
