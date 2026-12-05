@@ -73,7 +73,7 @@ import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
 import {
-  PAGE_HEADER, clearSessionCookieHeader, resolveSession, revokeSession,
+  PAGE_HEADER, appendClearSessionCookies, resolveSession, revokeSession,
 } from "./core/sessions.js";
 import { validateArgs } from "./core/validate.js";
 import { badRequest, errorResponse, jsonResponse, HttpError, notFound, unauthorized } from "./core/errors.js";
@@ -193,7 +193,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
       handler: async ({ request }) => {
         await revokeSession(db, request);
         const res = jsonResponse(200, { ok: true });
-        res.headers.set("set-cookie", clearSessionCookieHeader());
+        appendClearSessionCookies(res.headers);
         return res;
       } },
     // Page shells. They hold no user data themselves: each renders per
@@ -205,7 +205,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     { method: "GET", path: "/account", auth: PUBLIC, handler: ({ request }) => handleAccountPage(db, request) },
     { method: "GET", path: "/tools", auth: PUBLIC, handler: ({ request }) => handleToolsPage(db, request) },
     { method: "GET", path: "/connect", auth: PUBLIC, handler: ({ request }) => handleConnectPage(db, request, registry) },
-    { method: "GET", path: "/admin", auth: PUBLIC, handler: ({ request }) => handleAdminPage(db, request) },
+    { method: "GET", path: "/admin", auth: PUBLIC, handler: ({ request }) => handleAdminPage(db, request, env) },
     // Agent documentation: public, static content (issue #32).
     { method: "GET", path: "/docs", auth: PUBLIC, handler: () => handleDocsPage() },
     { method: "GET", path: "/llms.txt", auth: PUBLIC, handler: () => handleLlmsTxt() },

@@ -57,9 +57,47 @@ test("idempotency: replay returns original with no duplicate; different payload 
 test("targets start null and are never invented (A/B5)", async () => {
   const { client, tokens } = await setup();
   const s = await client.req("GET", "/api/v1/settings", { token: tokens.a });
-  assert.deepEqual(s.json.settings, { target_kcal: null, target_protein_g: null, goal: null, timezone: "America/Denver" });
+  assert.deepEqual(s.json.settings, { target_kcal: null, target_protein_g: null, goal: null });
   const today = await client.req("GET", "/api/v1/today?date=2026-11-29", { token: tokens.a });
   assert.equal(today.json.day.remaining_kcal, null);
+});
+
+test("settings shape has no timezone; a timezone argument is refused (A14, #86)", async () => {
+  const { client, tokens } = await setup();
+  // REST: the field is not advertised on update or on read-back, and
+  // passing one is refused as an unknown argument rather than being
+  // stored-and-echoed as if it worked.
+  const refused = await client.req("PATCH", "/api/v1/settings", {
+    token: tokens.a,
+    body: { target_kcal: 2100, timezone: "Pacific/Kiritimati" },
+  });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.json.error.code, "validation_error");
+  assert.match(refused.json.error.message, /unknown argument: timezone/);
+  const upd = await client.req("PATCH", "/api/v1/settings", {
+    token: tokens.a,
+    body: { target_kcal: 2100 },
+  });
+  assert.equal(upd.status, 200);
+  assert.deepEqual(upd.json.settings, { target_kcal: 2100, target_protein_g: null, goal: null });
+  const s = await client.req("GET", "/api/v1/settings", { token: tokens.a });
+  assert.deepEqual(s.json.settings, { target_kcal: 2100, target_protein_g: null, goal: null });
+  // MCP: same shape; a timezone argument is the same -32602 refusal.
+  const mcpRefused = await client.mcp(tokens.a, "tools/call", {
+    name: "update_target", arguments: { goal: "lose", timezone: "UTC" },
+  });
+  assert.equal(mcpRefused.json.error.code, -32602);
+  assert.match(mcpRefused.json.error.message, /unknown argument: timezone/);
+  const mcp = await client.mcpCall(tokens.a, "update_target", { goal: "lose" });
+  assert.deepEqual(mcp.settings, { target_kcal: 2100, target_protein_g: null, goal: "lose" });
+  // Day boundaries are still Denver's: 2026-11-29T06:30:00Z is the 28th there.
+  const { date, ...rest } = RITZ;
+  const r = await client.req("POST", "/api/v1/entries", {
+    token: tokens.a,
+    body: { ...rest, occurred_at: "2026-11-29T06:30:00Z" },
+  });
+  assert.equal(r.status, 201);
+  assert.equal(r.json.entry.date, "2026-11-28");
 });
 
 test("timezone: day boundaries follow America/Denver (A)", async () => {

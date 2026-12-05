@@ -2,17 +2,21 @@
 // SQLite-backed D1 adapter. Run `npm run seed` first, then `npm run dev`.
 
 import { createServer } from "node:http";
-import { existsSync } from "node:fs";
 import { createLocalDb, applyMigrations } from "./d1-adapter.js";
 import { createApp } from "../index.js";
 
 const dbPath = process.env.TOOLBOX_DB ?? "./toolbox-dev.db";
-const fresh = !existsSync(dbPath);
 const db = createLocalDb(dbPath);
-if (fresh) await applyMigrations(db, new URL("../../migrations", import.meta.url).pathname);
+// Pending migrations apply on every start (tracked in _migrations), so
+// an existing dev DB picks up new migrations instead of silently
+// keeping its old schema (#92).
+await applyMigrations(db, new URL("../../migrations", import.meta.url).pathname);
 
-const app = createApp({ db, env: process.env });
 const port = Number(process.env.PORT ?? 8787);
+// Default APP_BASE_URL to this server's own origin (like server-full.js)
+// so sign-in links point here, and are printed to the console when no
+// EMAIL binding exists (only local origins may log links; issue #79).
+const app = createApp({ db, env: { APP_BASE_URL: `http://localhost:${port}`, ...process.env } });
 
 createServer(async (req, res) => {
   const chunks = [];

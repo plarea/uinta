@@ -33,7 +33,7 @@ the deploy-time ID patching were retired when Terraform landed (see
 | Terraform state bucket `terraform-state` (R2) | Shared, account-level — see "State" below. Not project infrastructure; created once by hand (bootstrap below). |
 | Custom domain route `toolbox.txe.app` | Declared in `wrangler.toml` as a `custom_domain` route; `wrangler deploy` creates/updates the Worker and the route (including its DNS) together. |
 | Worker secret `USDA_API_KEY` (optional) | Enables USDA FoodData Central in `search_food`. Without it, search falls back to the foods cache + Open Food Facts. Set with `wrangler secret put USDA_API_KEY` — never committed, never managed by Terraform. |
-| Email Sending binding `EMAIL` | Cloudflare Email Sending, bound in `wrangler.toml` as `env.EMAIL`. Used for exactly one thing: magic-link sign-in email from `auth@txe.app` (see `docs/tenancy-and-auth.md`). Requires the one-time domain onboarding below. Without the binding (local dev), the app logs sign-in links to the console instead. |
+| Email Sending binding `EMAIL` | Cloudflare Email Sending, bound in `wrangler.toml` as `env.EMAIL`. Used for exactly one thing: magic-link sign-in email from `auth@txe.app` (see `docs/tenancy-and-auth.md`). Requires the one-time domain onboarding below. Without the binding, the app logs sign-in links to the console only for a local `APP_BASE_URL` (or with the explicit `ALLOW_LOG_SIGNIN_LINKS=1` opt-in); anywhere else it logs an error without the link (issue #79). The admin overview (`/admin` and `GET /api/v1/admin/overview`, field `email_delivery_configured`) shows when the binding is missing. |
 
 `calorie.txe.app` is a separate, pre-existing service. Nothing here
 creates, modifies, or deletes it; Toolbox deploys in parallel on its

@@ -6,6 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setup } from "./helpers.js";
+import { run } from "../src/core/db.js";
 import { PAGE_ASSETS } from "../src/core/page-assets-content.js";
 
 // Stub for the Cloudflare Email Sending binding: captures every send.
@@ -257,4 +258,51 @@ test("GET /tools serves the enablement page publicly, without a token", async ()
   // The token must never be persisted by the page.
   assert.ok(!script.includes("localStorage"), "page does not use localStorage");
   assert.ok(!script.includes("document.cookie"), "page does not use cookies");
+});
+
+test("PATCH enabling the unimplemented expenses stub is refused (A14, #86)", async () => {
+  const { client, tokens, sessions } = await setup({ withSessions: true });
+  const r = await client.req("PATCH", "/api/v1/modules", {
+    session: sessions.a, body: { key: "expenses", enabled: true },
+  });
+  assert.equal(r.status, 400);
+  assert.equal(r.json.error.code, "module_not_implemented");
+  // Nothing changed: the stub still reads disabled everywhere.
+  const view = byKey((await client.req("GET", "/api/v1/modules", { token: tokens.a })).json.modules);
+  assert.equal(view.expenses.implemented, false);
+  assert.equal(view.expenses.enabled, false);
+  assert.equal((await client.mcpList(tokens.a)).length, 10, "still only the calories tools");
+});
+
+test("PATCH disabling the unimplemented expenses stub is allowed (A14, #86)", async () => {
+  const { client, sessions } = await setup({ withSessions: true });
+  const r = await client.req("PATCH", "/api/v1/modules", {
+    session: sessions.a, body: { key: "expenses", enabled: false },
+  });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.module.key, "expenses");
+  assert.equal(r.json.module.enabled, false);
+});
+
+test("a stale enabled row for expenses never surfaces as enabled (A14, #86)", async () => {
+  const { db, client, tokens, sessions, users } = await setup({ withSessions: true });
+  // Simulate a row written before setEnabled learned to refuse the
+  // stub (accounts that once toggled every module on).
+  await run(db, "INSERT INTO core_user_tools (user_id, tool_key, enabled) VALUES (?, 'expenses', 1)", users.a.id);
+
+  const view = byKey((await client.req("GET", "/api/v1/modules", { token: tokens.a })).json.modules);
+  assert.equal(view.expenses.enabled, false, "catalogue ignores the stale row");
+  const tools = await client.req("GET", "/api/v1/tools", { token: tokens.a });
+  const t = Object.fromEntries(tools.json.tools.map((x) => [x.key, x]));
+  assert.equal(t.expenses.enabled, false, "tools catalogue ignores the stale row");
+  assert.deepEqual(
+    (await client.mcpList(tokens.a)).map((x) => x.name).sort(),
+    ["delete_entry", "get_range", "get_settings", "get_today", "get_weights", "log_entry", "log_weight", "search_food", "undo_last", "update_target"],
+    "MCP list is exactly the calories tools; the account otherwise works",
+  );
+  // And the stale row can still be cleaned up through the API.
+  const off = await client.req("PATCH", "/api/v1/modules", {
+    session: sessions.a, body: { key: "expenses", enabled: false },
+  });
+  assert.equal(off.status, 200);
 });

@@ -62,7 +62,7 @@ async function makeUser(h, { email = "tyler@example.com", calories = true } = {}
   const user = await createUser(h.db, { name: "Tyler", email });
   if (calories) await registry.setEnabled(h.db, user.id, "calories", true);
   const { token } = await createSession(h.db, user.id);
-  return { user, cookie: `tb_session=${token}` };
+  return { user, cookie: `__Host-tb_session=${token}` };
 }
 
 async function registerClient(h, origin = BASE) {
@@ -319,7 +319,7 @@ test("magic-link round trip lands back on /oauth/authorize (full continuation)",
   assert.equal(verify.status, 302);
   assert.equal(verify.headers.get("location"), next, "verify redirects to the authorize URL, query intact");
   const cookie = cookieHeaderFrom(verify);
-  assert.ok(cookie.startsWith("tb_session="), "session cookie set by verify");
+  assert.ok(cookie.startsWith("__Host-tb_session="), "session cookie set by verify");
 
   const consent = await h.call(new Request(url, { headers: { cookie } }));
   assert.equal(consent.status, 200);

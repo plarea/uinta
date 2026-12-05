@@ -53,12 +53,17 @@ async function getSettingsRow(db, userId) {
   return { user_id: userId, target_kcal: null, target_protein_g: null, goal: null, timezone: "America/Denver" };
 }
 
+// The public settings shape. cal_settings.timezone is deliberately NOT
+// part of it (A14, #86): the column exists (migration 0002) and is still
+// written by the update upsert, but no day boundary reads it — every
+// boundary is America/Denver (core/time.js). Advertising a per-user
+// timezone that has no effect would mislead callers; the field returns
+// to the shape only when multi-timezone support is real.
 function settingsShape(row) {
   return {
     target_kcal: row.target_kcal,
     target_protein_g: row.target_protein_g,
     goal: row.goal,
-    timezone: row.timezone ?? "America/Denver",
   };
 }
 
@@ -318,6 +323,9 @@ async function updateTarget(ctx, args = {}) {
     target_kcal: has("target_kcal") ? args.target_kcal : cur.target_kcal,
     target_protein_g: has("target_protein_g") ? args.target_protein_g : cur.target_protein_g,
     goal: has("goal") ? args.goal : cur.goal,
+    // Internal only: the column is preserved across updates but is not
+    // part of the settings shape (see settingsShape, A14/#86), and it
+    // is not in update_target's schema, so callers cannot set it.
     timezone: cur.timezone ?? "America/Denver",
   };
   await run(
@@ -327,7 +335,7 @@ async function updateTarget(ctx, args = {}) {
        target_protein_g = excluded.target_protein_g, goal = excluded.goal, timezone = excluded.timezone`,
     user.id, next.target_kcal, next.target_protein_g, next.goal, next.timezone,
   );
-  return { status: 200, body: { settings: next } };
+  return { status: 200, body: { settings: settingsShape(next) } };
 }
 
 // ---------- search_food ----------

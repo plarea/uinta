@@ -202,12 +202,12 @@ test("no-store on the secret-bearing responses", async () => {
   const verifyHtml = await verify.text();
   assert.match(verifyHtml, /tb_[0-9a-f]{64}/);
   assertNoInline(verifyHtml, "verify page");
-  assert.ok(verify.headers.getSetCookie().some((c) => c.startsWith("tb_session=")), "session cookie preserved");
+  assert.ok(verify.headers.getSetCookie().some((c) => c.startsWith("__Host-tb_session=")), "session cookie preserved");
 
   // Creating a token from the signed-in session (token management is
   // session-only, issue #39) is no-store: the response body is a secret
   // shown once.
-  const cookie = verify.headers.getSetCookie().find((c) => c.startsWith("tb_session=")).split(";")[0];
+  const cookie = verify.headers.getSetCookie().find((c) => c.startsWith("__Host-tb_session=")).split(";")[0];
   const created = await h.call(new Request(`${BASE}/api/v1/tokens`, {
     method: "POST",
     headers: { cookie, "x-toolbox-page": "1", "content-type": "application/json" },

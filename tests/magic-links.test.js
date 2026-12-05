@@ -211,7 +211,7 @@ test("GET /auth/verify never claims the link: any number of GETs leave it redeem
   const ok = await redeem(app, token);
   assert.equal(ok.status, 200);
   assert.ok(ok.text.includes("You are signed in"));
-  assert.match(ok.headers.get("set-cookie"), /^tb_session=/);
+  assert.match(ok.headers.get("set-cookie"), /^__Host-tb_session=/);
   assert.equal((await redeem(app, token)).status, 400);
   // A GET after redemption is the generic error page.
   assert.equal((await peek(app, token)).status, 400);
@@ -229,7 +229,7 @@ test("POST /auth/verify accepts the form body the confirmation page posts", asyn
   }));
   assert.equal(res.status, 200);
   assert.ok((await res.text()).includes("You are signed in"));
-  assert.match(res.headers.get("set-cookie"), /^tb_session=/);
+  assert.match(res.headers.get("set-cookie"), /^__Host-tb_session=/);
 });
 
 test("POST /auth/verify: concurrent redemptions of one link succeed exactly once", async () => {
@@ -299,9 +299,15 @@ test("per-IP rate limit: 21st request from one IP sends nothing but still return
   assert.equal(stub.sent.length, 21);
 });
 
-test("without an EMAIL binding the request still succeeds (link logged, not returned)", async () => {
+test("without an EMAIL binding the request still succeeds (link neither returned nor logged)", async (t) => {
   const { client } = await setup({ env: {} });
+  const lines = [];
+  const sink = (...args) => { lines.push(args.join(" ")); };
+  t.mock.method(console, "log", sink);
+  t.mock.method(console, "error", sink);
   const r = await client.req("POST", "/auth/magic-link", { body: { email: "local@example.com" } });
   assert.equal(r.status, 200);
   assert.deepEqual(r.json, { ok: true });
+  // Non-local APP_BASE_URL (unset = production default): issue #79.
+  assert.ok(lines.every((l) => !l.includes("token=")), "no link in the logs");
 });

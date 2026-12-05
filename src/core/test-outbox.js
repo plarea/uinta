@@ -28,22 +28,38 @@ import { badRequest, jsonResponse, notFound } from "./errors.js";
 export const STAGING_ORIGIN = "https://staging.toolbox.txe.app";
 const LOCAL_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-export function isNonProductionOrigin(value) {
-  if (typeof value !== "string" || !value.trim()) return false;
+// Parse a configured origin, accepting only a bare http(s) origin.
+// Credentials in the URL, or anything beyond a bare origin (path other
+// than "/", query, fragment), is not a deliberate staging/local config;
+// refuse (null) rather than guess.
+function parseBareOrigin(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
   let url;
   try {
     url = new URL(value.trim());
   } catch {
-    return false;
+    return null;
   }
-  // Credentials in the URL, or anything beyond a bare origin (path
-  // other than "/", query, fragment), is not a deliberate staging/local
-  // config; refuse rather than guess.
-  if (url.username || url.password || url.search || url.hash) return false;
-  if (url.pathname !== "/") return false;
+  if (url.username || url.password || url.search || url.hash) return null;
+  if (url.pathname !== "/") return null;
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  return url;
+}
+
+export function isNonProductionOrigin(value) {
+  const url = parseBareOrigin(value);
+  if (!url) return false;
   if (url.origin === STAGING_ORIGIN) return true;
-  return (url.protocol === "http:" || url.protocol === "https:")
-    && LOCAL_HOSTNAMES.has(url.hostname);
+  return LOCAL_HOSTNAMES.has(url.hostname);
+}
+
+// Loopback-only check (issue #79): true for a bare localhost,
+// 127.0.0.1, [::1] or *.localhost origin. Unlike isNonProductionOrigin
+// it never matches staging, which has Workers Logs on like production.
+export function isLocalOrigin(value) {
+  const url = parseBareOrigin(value);
+  if (!url) return false;
+  return LOCAL_HOSTNAMES.has(url.hostname) || url.hostname.endsWith(".localhost");
 }
 
 // Runtime guard (issue #55): the production wrangler template forbids

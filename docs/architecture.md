@@ -135,6 +135,18 @@ D1-shaped API over `node:sqlite`, so application code is identical in
 both environments. Day totals and other aggregates are always derived
 from source rows at read time — never stored — so they cannot drift.
 
+### Schema conventions
+
+Every mutable user-data table carries `created_at`, `updated_at` and
+`deleted_at` (soft delete only) columns. Closed enums and bounded
+ranges that the API validates in code — `cal_entries.meal` / `source`,
+`task_items.status` / `priority`, `maint_tasks.interval_unit`,
+`core_flag_targets.target_type` / `percent` — also carry `CHECK`
+constraints (migration 0018, via table rebuilds), so the database
+itself rejects values the API would: a second writer (an importer, a
+data-fix script) cannot store rows the API would then serve.
+Migrations are append-only and are never edited once applied.
+
 ## Time
 
 All day boundaries use `America/Denver` (`src/core/time.js`), regardless

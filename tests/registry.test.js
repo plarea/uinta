@@ -65,6 +65,120 @@ test("auth on everything: no token or bad token is 401 with the standard error s
   assert.ok(tokens.a); // sanity: valid tokens were issued by setup
 });
 
+test("A11 (#83): registry construction rejects missing or mistyped required fields", async () => {
+  const { Registry } = await import("../src/core/registry.js");
+  const fakeModule = (overrides = {}) => ({
+    key: "fake",
+    name: "Fake",
+    implemented: true,
+    userTables: [],
+    mcpTools: [],
+    routes: [],
+    ...overrides,
+  });
+  const cases = [
+    ["not an object", [null], /module at index 0 is not an object/],
+    ["missing key", [fakeModule({ key: undefined })], /invalid key/],
+    ["empty key", [fakeModule({ key: "" })], /invalid key/],
+    ["missing name", [fakeModule({ name: undefined })], /invalid name/],
+    ["missing implemented", [fakeModule({ implemented: undefined })], /invalid implemented flag/],
+    ["non-boolean implemented", [fakeModule({ implemented: "yes" })], /invalid implemented flag/],
+    ["missing mcpTools", [fakeModule({ mcpTools: undefined })], /invalid mcpTools/],
+    ["tool without def.name", [fakeModule({ mcpTools: [{ def: {}, handler: async () => {} }] })], /no valid def\.name/],
+    ["missing routes", [fakeModule({ routes: undefined })], /invalid routes/],
+    ["route without a RegExp pattern", [fakeModule({ routes: [{ method: "GET", pattern: "/x", run: async () => {} }] })], /invalid method or pattern/],
+    ["route without a method", [fakeModule({ routes: [{ pattern: /^\/x$/, run: async () => {} }] })], /invalid method or pattern/],
+  ];
+  for (const [label, modules, message] of cases) {
+    assert.throws(() => new Registry(modules), message, label);
+  }
+  assert.throws(() => new Registry("nope"), /modules must be an array/);
+  // A well-formed module constructs and is retrievable.
+  const ok = new Registry([fakeModule()]);
+  assert.equal(ok.get("fake").name, "Fake");
+});
+
+test("A11 (#83): duplicate module key throws at construction", async () => {
+  const { Registry } = await import("../src/core/registry.js");
+  const mod = (key) => ({ key, name: key, implemented: false, userTables: [], mcpTools: [], routes: [] });
+  assert.throws(() => new Registry([mod("dup"), mod("other"), mod("dup")]), /duplicate module key "dup"/);
+});
+
+test("A11 (#83): duplicate MCP tool name throws, across modules and within one module", async () => {
+  const { Registry } = await import("../src/core/registry.js");
+  const tool = (name) => ({ def: { name, description: "", inputSchema: { type: "object", properties: {} } }, handler: async () => {} });
+  const mod = (key, mcpTools) => ({ key, name: key, implemented: true, userTables: [], mcpTools, routes: [] });
+  assert.throws(
+    () => new Registry([mod("a", [tool("same_tool")]), mod("b", [tool("same_tool")])]),
+    /duplicate MCP tool name "same_tool" declared by modules "a" and "b"/,
+  );
+  assert.throws(
+    () => new Registry([mod("a", [tool("same_tool"), tool("same_tool")])]),
+    /duplicate MCP tool name "same_tool" declared twice by module "a"/,
+  );
+  // Distinct names across modules are fine.
+  assert.ok(new Registry([mod("a", [tool("tool_a")]), mod("b", [tool("tool_b")])]));
+});
+
+test("A11 (#83): duplicate (method, pattern) route throws; same pattern on another method is fine", async () => {
+  const { Registry } = await import("../src/core/registry.js");
+  const route = (method, pattern) => ({ method, pattern, run: async () => ({ status: 200, body: {} }) });
+  const mod = (key, routes) => ({ key, name: key, implemented: true, userTables: [], mcpTools: [], routes });
+  assert.throws(
+    () => new Registry([mod("a", [route("GET", /^\/api\/v1\/x$/)]), mod("b", [route("GET", /^\/api\/v1\/x$/)])]),
+    /duplicate route GET .* declared by modules "a" and "b"/,
+  );
+  assert.throws(
+    () => new Registry([mod("a", [route("GET", /^\/api\/v1\/x$/), route("GET", /^\/api\/v1\/x$/)])]),
+    /duplicate route GET .* declared twice by module "a"/,
+  );
+  assert.ok(new Registry([mod("a", [route("GET", /^\/api\/v1\/x$/)]), mod("b", [route("POST", /^\/api\/v1\/x$/)])]));
+});
+
+test("A11 (#83): overlapping same-method route patterns throw; non-overlapping ones pass", async () => {
+  const { Registry } = await import("../src/core/registry.js");
+  const route = (method, pattern) => ({ method, pattern, run: async () => ({ status: 200, body: {} }) });
+  const mod = (key, routes) => ({ key, name: key, implemented: true, userTables: [], mcpTools: [], routes });
+  // A literal route shadowed by an earlier-registered param route.
+  assert.throws(
+    () => new Registry([
+      mod("a", [route("GET", /^\/api\/v1\/things\/([^/]+)$/)]),
+      mod("b", [route("GET", /^\/api\/v1\/things\/special$/)]),
+    ]),
+    /overlapping routes for GET: .* both match "\/api\/v1\/things\/special"/,
+  );
+  // Overlap within a single module counts too.
+  assert.throws(
+    () => new Registry([mod("a", [route("GET", /^\/api\/v1\/things\/special$/), route("GET", /^\/api\/v1\/things\/([^/]+)$/)])]),
+    /overlapping routes for GET/,
+  );
+  // Sibling shapes from the real tasks module do NOT overlap: the param
+  // segment cannot swallow the extra literal segment, in either order.
+  assert.ok(new Registry([mod("tasks", [
+    route("PATCH", /^\/api\/v1\/tasks\/lists\/([^/]+)$/),
+    route("PATCH", /^\/api\/v1\/tasks\/([^/]+)$/),
+    route("GET", /^\/api\/v1\/tasks\/lists$/),
+    route("GET", /^\/api\/v1\/tasks\/due$/),
+    route("GET", /^\/api\/v1\/tasks$/),
+  ])]));
+  // Different depths under one param route do not overlap either.
+  assert.ok(new Registry([mod("maint", [
+    route("GET", /^\/api\/v1\/maintenance\/assets\/([^/]+)$/),
+    route("GET", /^\/api\/v1\/maintenance\/assets\/([^/]+)\/maintenance$/),
+    route("GET", /^\/api\/v1\/maintenance\/due$/),
+  ])]));
+});
+
+test("A11 (#83): the real module set constructs cleanly", async () => {
+  const { Registry } = await import("../src/core/registry.js");
+  const { caloriesModule } = await import("../src/tools/calories/index.js");
+  const { tasksModule } = await import("../src/tools/tasks/index.js");
+  const { expensesModule } = await import("../src/tools/expenses/index.js");
+  const { maintenanceModule } = await import("../src/tools/maintenance/index.js");
+  const r = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule]);
+  assert.deepEqual(r.list().map((m) => m.key), ["calories", "tasks", "expenses", "maintenance"]);
+});
+
 test("A5 (#58): every registered module declares userTables; an undeclared module throws", async () => {
   const { registry } = await import("../src/index.js");
   for (const mod of registry.list()) {
@@ -79,4 +193,32 @@ test("A5 (#58): every registered module declares userTables; an undeclared modul
   assert.throws(() => bad.userTables(), /does not declare userTables/);
   const empty = new Registry([{ key: "empty", name: "X", implemented: false, userTables: [], mcpTools: [], routes: [] }]);
   assert.deepEqual(empty.userTables(), []);
+});
+
+test("A14 (#86): setEnabled refuses to enable an unimplemented module, allows disabling it", async () => {
+  const { db, users } = await setup();
+  const { registry } = await import("../src/index.js");
+  await assert.rejects(
+    registry.setEnabled(db, users.c.id, "expenses", true),
+    (err) => err.code === "module_not_implemented" && err.status === 400,
+  );
+  // Disabling is always allowed (stale-row cleanup), and enabling an
+  // implemented module still works.
+  await registry.setEnabled(db, users.c.id, "expenses", false);
+  await registry.setEnabled(db, users.c.id, "tasks", true);
+  assert.deepEqual(await registry.enabledKeys(db, users.c.id), ["tasks"]);
+  // Unknown keys are refused by the registry itself, not just the REST layer.
+  await assert.rejects(
+    registry.setEnabled(db, users.c.id, "nope", true),
+    (err) => err.code === "module_not_found" && err.status === 404,
+  );
+});
+
+test("A14 (#86): enabledKeys never reports an unimplemented module, stale row or not", async () => {
+  const { db, users } = await setup();
+  const { registry } = await import("../src/index.js");
+  const { run } = await import("../src/core/db.js");
+  await run(db, "INSERT INTO core_user_tools (user_id, tool_key, enabled) VALUES (?, 'expenses', 1)", users.a.id);
+  assert.deepEqual(await registry.enabledKeys(db, users.a.id), ["calories"]);
+  assert.deepEqual(await registry.mcpToolsFor(db, users.a.id).then((t) => t.length), 10);
 });

@@ -6,7 +6,7 @@
 // Session-gated and admin-only: anyone else — signed out, or signed in
 // as a non-admin — gets a plain 404, exactly like the admin API.
 
-import { escapeHtml } from "./magic-links.js";
+import { emailDeliveryConfigured, escapeHtml } from "./magic-links.js";
 import { resolveSession } from "./sessions.js";
 import { first } from "./db.js";
 import {
@@ -31,7 +31,7 @@ function statBlock(label, s) {
 </div>`;
 }
 
-export async function handleAdminPage(db, request) {
+export async function handleAdminPage(db, request, env = {}) {
   const resolved = await resolveSession(db, request);
   if (!resolved) return notFoundPage();
   const row = await first(db, "SELECT is_admin FROM core_users WHERE id = ?", resolved.user.id);
@@ -188,6 +188,8 @@ ${g.members.length === 0
 <p>Signed in as <strong>${escapeHtml(resolved.user.email ?? resolved.user.name ?? "")}</strong>.</p>
 
 <h2>Overview</h2>
+${emailDeliveryConfigured(env) ? "" : `<p class="notice" data-email-not-configured><strong>Email delivery not configured.</strong>
+The EMAIL send_email binding is missing, so sign-in and invite emails are not being sent.</p>`}
 <div class="stats">
 ${statBlock("Today", overview.today)}
 ${statBlock("Last 7 days", overview.last_7d)}
