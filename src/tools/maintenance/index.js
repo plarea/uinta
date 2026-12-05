@@ -1,3 +1,4 @@
+// @ts-nocheck — issue #63: module handlers receive untyped arg objects; JSDoc annotation of the module seam is the held-cleanup ratchet.
 // Maintenance module: asset maintenance for homes, vehicles, and
 // equipment (uinta issue #13).
 //

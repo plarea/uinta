@@ -1,3 +1,4 @@
+// @ts-nocheck — issue #63: module handlers receive untyped arg objects; JSDoc annotation of the module seam is the held-cleanup ratchet.
 // Tasks module: to-do lists and tasks (uinta issue #12).
 // Follows the calories module's patterns exactly: every query scoped by
 // user_id with cross-tenant access returning 404, soft deletes via

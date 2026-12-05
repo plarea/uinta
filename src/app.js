@@ -351,6 +351,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
   }
 
   async function userFromOAuthToken(request) {
+    // @ts-expect-error — issue #63: env is untyped until the Env typedef lands (held cleanup); OAUTH_PROVIDER is injected by src/oauth.js.
     const helpers = env?.OAUTH_PROVIDER;
     if (!helpers || typeof helpers.unwrapToken !== "function") return null;
     const match = /^Bearer\s+(.+)$/i.exec(request.headers.get("authorization") ?? "");
