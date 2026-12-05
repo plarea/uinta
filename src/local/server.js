@@ -11,8 +11,11 @@ const fresh = !existsSync(dbPath);
 const db = createLocalDb(dbPath);
 if (fresh) await applyMigrations(db, new URL("../../migrations", import.meta.url).pathname);
 
-const app = createApp({ db, env: process.env });
 const port = Number(process.env.PORT ?? 8787);
+// Default APP_BASE_URL to this server's own origin (like server-full.js)
+// so sign-in links point here, and are printed to the console when no
+// EMAIL binding exists (only local origins may log links; issue #79).
+const app = createApp({ db, env: { APP_BASE_URL: `http://localhost:${port}`, ...process.env } });
 
 createServer(async (req, res) => {
   const chunks = [];

@@ -85,8 +85,10 @@ test("outbox route serves the latest message per address, 404 when empty, 400 wi
   assert.ok(got.json.created_at);
 });
 
-test("full login flow through the outbox: request, read, verify, session works", async () => {
+test("full login flow through the outbox: request, read, verify, session works", async (t) => {
   const { app } = await setup({ env: { TEST_OUTBOX: "1", APP_BASE_URL: "http://localhost:8791" } });
+  // A localhost origin prints the link (issue #79); keep it off stdout.
+  t.mock.method(console, "log", () => {});
   const email = "smoke@toolbox.txe.app";
   const req = await raw(app, "POST", "/auth/magic-link", { body: { email } });
   assert.equal(req.status, 200);
