@@ -113,6 +113,7 @@ test("PINNED: the exact set of public routes", async () => {
     "GET /health",
     "POST /auth/magic-link",
     "GET /auth/verify",
+    "POST /auth/verify",
     "POST /invite/:token/accept",
     "GET /invite/:token",
     "POST /auth/logout",
@@ -141,7 +142,7 @@ test("PINNED: GET /__test__/outbox is public ONLY when TEST_OUTBOX=1 on a non-pr
   const publicRoutes = on.app.routes.describe().filter((r) => r.auth.includes("public"))
     .map((r) => `${r.method} ${r.path}`);
   assert.deepEqual(publicRoutes.filter((r) => r.includes("outbox")), ["GET /__test__/outbox"]);
-  assert.equal(publicRoutes.length, 14);
+  assert.equal(publicRoutes.length, 15);
 });
 
 test("PINNED: the core (non-module) routes and their auth classes", async () => {

@@ -164,14 +164,16 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
           return await withRequestId(errorResponse(err), requestId);
         }
       } },
-    { method: "GET", path: "/auth/verify", auth: PUBLIC,
+    // Magic-link verify (#44): GET only shows a confirmation page (link
+    // scanners can't burn the token); the POST from that page redeems it.
+    ...["GET", "POST"].map((method) => ({ method, path: "/auth/verify", auth: PUBLIC,
       handler: async ({ request }) => {
         try {
           return await handleMagicLinkVerify(db, request, registry, env);
         } catch (err) {
           return textFailure(err, "sign-in failed");
         }
-      } },
+      } })),
     // Invites (issue #15): public landing + acceptance. The invite token
     // is the credential; both endpoints are rate-limited per IP inside
     // core/invites.js.
