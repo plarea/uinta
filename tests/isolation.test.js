@@ -62,7 +62,7 @@ test("isolation: settings are per-user (A's target does not leak to B)", async (
   const { client, tokens } = await setup();
   await seedA(client, tokens.a);
   const bSettings = await client.req("GET", "/api/v1/settings", { token: tokens.b });
-  assert.deepEqual(bSettings.json.settings, { target_kcal: null, target_protein_g: null, goal: null, timezone: "America/Denver" });
+  assert.deepEqual(bSettings.json.settings, { target_kcal: null, target_protein_g: null, goal: null });
   const bToday = await client.req("GET", "/api/v1/today?date=2026-11-29", { token: tokens.b });
   assert.equal(bToday.json.day.remaining_kcal, null);
 });

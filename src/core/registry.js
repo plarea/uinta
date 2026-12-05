@@ -11,6 +11,7 @@
 // this one integration point gates them all.
 
 import { all, run } from "./db.js";
+import { HttpError, notFound } from "./errors.js";
 import { effectiveFlags } from "./flags.js";
 
 // Construction-time validation (A11, #83). Dispatch is first-match-wins
@@ -176,7 +177,14 @@ export class Registry {
       "SELECT tool_key FROM core_user_tools WHERE user_id = ? AND enabled = 1",
       userId,
     );
-    const keys = rows.map((r) => r.tool_key).filter((k) => this.modules.has(k));
+    const keys = rows
+      .map((r) => r.tool_key)
+      .filter((k) => this.modules.has(k))
+      // A stub module (implemented: false) is never enabled in effect,
+      // even if a stale core_user_tools row says otherwise (A14, #86):
+      // rows written before setEnabled learned to refuse them must not
+      // surface the stub as enabled on any surface.
+      .filter((k) => this.modules.get(k).implemented);
     if (keys.length === 0) return keys;
     // Flag gate: effectiveFlags returns only DEFINED flags, so a
     // module is gated only when its "module:<key>" flag exists.
@@ -188,6 +196,19 @@ export class Registry {
   }
 
   async setEnabled(db, userId, toolKey, enabled) {
+    const mod = this.modules.get(toolKey);
+    if (!mod) throw notFound("module_not_found", `unknown module: ${toolKey}`);
+    // Enabling a stub (implemented: false) is refused (A14, #86): the
+    // module has no tools or routes, so an enabled row would advertise
+    // a capability that does not exist. Disabling stays allowed so a
+    // stale row can always be cleaned up.
+    if (enabled && !mod.implemented) {
+      throw new HttpError(
+        400,
+        "module_not_implemented",
+        `module '${toolKey}' is not available yet`,
+      );
+    }
     await run(
       db,
       `INSERT INTO core_user_tools (user_id, tool_key, enabled) VALUES (?, ?, ?)

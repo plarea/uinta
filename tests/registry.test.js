@@ -194,3 +194,31 @@ test("A5 (#58): every registered module declares userTables; an undeclared modul
   const empty = new Registry([{ key: "empty", name: "X", implemented: false, userTables: [], mcpTools: [], routes: [] }]);
   assert.deepEqual(empty.userTables(), []);
 });
+
+test("A14 (#86): setEnabled refuses to enable an unimplemented module, allows disabling it", async () => {
+  const { db, users } = await setup();
+  const { registry } = await import("../src/index.js");
+  await assert.rejects(
+    registry.setEnabled(db, users.c.id, "expenses", true),
+    (err) => err.code === "module_not_implemented" && err.status === 400,
+  );
+  // Disabling is always allowed (stale-row cleanup), and enabling an
+  // implemented module still works.
+  await registry.setEnabled(db, users.c.id, "expenses", false);
+  await registry.setEnabled(db, users.c.id, "tasks", true);
+  assert.deepEqual(await registry.enabledKeys(db, users.c.id), ["tasks"]);
+  // Unknown keys are refused by the registry itself, not just the REST layer.
+  await assert.rejects(
+    registry.setEnabled(db, users.c.id, "nope", true),
+    (err) => err.code === "module_not_found" && err.status === 404,
+  );
+});
+
+test("A14 (#86): enabledKeys never reports an unimplemented module, stale row or not", async () => {
+  const { db, users } = await setup();
+  const { registry } = await import("../src/index.js");
+  const { run } = await import("../src/core/db.js");
+  await run(db, "INSERT INTO core_user_tools (user_id, tool_key, enabled) VALUES (?, 'expenses', 1)", users.a.id);
+  assert.deepEqual(await registry.enabledKeys(db, users.a.id), ["calories"]);
+  assert.deepEqual(await registry.mcpToolsFor(db, users.a.id).then((t) => t.length), 10);
+});
