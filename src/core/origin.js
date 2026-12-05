@@ -26,13 +26,22 @@
 //          whose referrer was suppressed).
 //        - an origin: it must be this deployment's (the origin of the
 //          request URL, or the configured APP_BASE_URL).
-//        - `Origin: null` is opaque. It is what these old browsers send
-//          for their OWN same-origin POSTs under no-referrer, so it is
-//          not refused on its own: it falls back to `Referer`, which is
+//        - `Origin: null` is opaque. These browsers send it for their
+//          OWN same-origin POSTs under no-referrer, so it is not
+//          refused on its own: it falls back to `Referer`, which is
 //          absent under no-referrer (allowed) or names a foreign
-//          origin (refused). A sandboxed frame that suppresses its
-//          referrer therefore passes this layer on such a browser; the
-//          SameSite cookie and X-Toolbox-Page header still apply.
+//          origin (refused). ACCEPTED RESIDUAL RISK: on such a browser
+//          ANY cross-site page that sets its own no-referrer policy
+//          (`<meta name="referrer" content="no-referrer">`, or a
+//          sandboxed frame) also sends `Origin: null` and no
+//          `Referer`, so it passes this layer. `POST /auth/verify` and
+//          `POST /invite/:token/accept` need no cookie and no page
+//          header, so there this check is their only CSRF defence and
+//          it is bypassable (login CSRF); cookie-authenticated writes
+//          still need X-Toolbox-Page, and consent still needs the
+//          SameSite cookie and the provider's __Host- binding cookie.
+//          The fix would be `Referrer-Policy: same-origin` so same-origin
+//          POSTs carry a real Origin and "null" can be refused.
 //        - anything unparseable is refused.
 //
 // Do not open CORS on account or admin APIs without revisiting this

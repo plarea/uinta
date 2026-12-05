@@ -294,8 +294,21 @@ remove all protection:
    `Referer`) must be this deployment's origin. `Origin: null` is not
    refused by itself, because those browsers send it for their own
    same-origin POSTs under `no-referrer`: the `Referer` decides, and none
-   means allowed. (So on such a browser a sandboxed frame that also
-   suppresses its referrer passes this layer; layer 1 still applies.)
+   means allowed. **Accepted residual risk:** on a browser without
+   `Sec-Fetch-Site`, any cross-site page that sets its own `no-referrer`
+   policy (a `<meta name="referrer">` tag, or a sandboxed frame) also
+   sends `Origin: null` with no `Referer`, so it passes this layer.
+   `POST /auth/verify` and `POST /invite/:token/accept` need no cookie
+   and no page header, so on those browsers this check is their only
+   CSRF defence and it can be bypassed (login CSRF, signing the victim
+   into the attacker's account). Cookie-authenticated writes still need
+   `X-Toolbox-Page`, and the consent decision still needs the `SameSite`
+   cookie and the provider's `__Host-` binding cookie. Current browsers
+   all send `Sec-Fetch-Site` and are fully covered. Closing the gap
+   means serving `Referrer-Policy: same-origin` (same-origin POSTs would
+   then carry a real `Origin` and `null` could be refused outright),
+   which gives up `no-referrer`'s protection for token-bearing URLs, so
+   it is not done here.
    Unparseable values are refused. The check runs on every
    cookie-authenticated non-GET request (`403 csrf_check_failed`),
    `POST /auth/logout`, `POST /auth/verify` (magic-link redeem: login

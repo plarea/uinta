@@ -53,6 +53,8 @@ test("isCrossOrigin: Sec-Fetch-Site decides when present (the no-referrer policy
   // Without the header (old browsers, other clients) Origin: null is what a
   // same-origin POST carries under no-referrer, so it is not refused by
   // itself: the Referer decides, and no Referer means allowed.
+  // Accepted residual risk (see origin.js): this is also what a cross-site page
+  // with its own no-referrer policy sends on a browser without Sec-Fetch-Site.
   assert.equal(isCrossOrigin(req({ origin: "null" }), env), false, "old browser, own POST");
   assert.equal(isCrossOrigin(req({ origin: "null", referer: `${SITE}/account` }), env), false);
   assert.equal(isCrossOrigin(req({ origin: "null", referer: `${EVIL}/p` }), env), true);
