@@ -14,10 +14,11 @@
 // set of operations.
 
 import { all, batch, first, run } from "../../core/db.js";
-import { badRequest, notFound, HttpError } from "../../core/errors.js";
-import { sha256Hex } from "../../core/auth.js";
+import { badRequest, notFound } from "../../core/errors.js";
+import { createIdempotency } from "../../core/idempotency.js";
 import { addDays, addMonths, addYears, denverDate } from "../../core/time.js";
 import { validateArgs } from "../../core/validate.js";
+import { PAGE_SCHEMA_PROPS, pageParams, nextCursor } from "../../core/pagination.js";
 
 const INTERVAL_UNITS = ["day", "week", "month", "year"];
 
@@ -121,46 +122,9 @@ async function getMaintTaskRow(db, userId, taskId) {
   return row;
 }
 
-// ---------- idempotency (same convention as calories/tasks) ----------
+// ---------- idempotency (shared helper, A7 #77) ----------
 
-function stableStringify(v) {
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
-  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(v[k])}`).join(",")}}`;
-}
-
-async function idemLookup(db, userId, operation, key, payload) {
-  if (!key) return null;
-  const hash = await sha256Hex(stableStringify(payload));
-  const row = await first(
-    db,
-    "SELECT * FROM maint_idempotency WHERE user_id = ? AND operation = ? AND idem_key = ?",
-    userId, operation, key,
-  );
-  if (!row) return { hash, replay: null };
-  if (row.payload_hash !== hash) {
-    throw new HttpError(409, "idempotency_conflict", "idempotency_key was already used with a different payload");
-  }
-  const body = JSON.parse(row.response_json);
-  body.idempotent_replay = true;
-  return { hash, replay: { status: 200, body } };
-}
-
-// The idempotency record as a prepared statement (A6, #59), so the
-// caller can commit it in the same atomic batch as the write it
-// belongs to. Null when no key was supplied.
-function idemStatement(db, userId, operation, key, hash, status, body) {
-  if (!key) return null;
-  return db.prepare(
-    `INSERT INTO maint_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(userId, operation, key, hash, status, JSON.stringify(body), new Date().toISOString());
-}
-
-// Commit a module write and its idempotency record atomically (A6).
-async function commitWrite(db, statements) {
-  await batch(db, statements.filter(Boolean));
-}
+const idempotency = createIdempotency("maint_idempotency");
 
 // ---------- assets ----------
 
@@ -168,7 +132,7 @@ async function createAsset(ctx, args = {}) {
   const { db, user } = ctx;
   const payload = { ...args };
   delete payload.idempotency_key;
-  const idem = await idemLookup(db, user.id, "create_asset", args.idempotency_key, payload);
+  const idem = await idempotency.lookup(db, user.id, "create_asset", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
   const name = args.name;
@@ -178,25 +142,28 @@ async function createAsset(ctx, args = {}) {
   const now = new Date().toISOString();
   const asset = { id: crypto.randomUUID(), name, type, details, created_at: now, updated_at: now, deleted_at: null };
   const body = { asset, idempotent_replay: false };
-  await commitWrite(db, [
+  const replay = await idempotency.commit(db, [
     db.prepare(
       `INSERT INTO maint_assets (id, user_id, name, type, details, created_at, updated_at, deleted_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
     ).bind(asset.id, user.id, asset.name, asset.type, asset.details, asset.created_at, asset.updated_at),
-    idemStatement(db, user.id, "create_asset", args.idempotency_key, idem?.hash, 201, body),
-  ]);
+    idempotency.statement(db, user.id, "create_asset", args.idempotency_key, idem?.hash, 201, body),
+  ], idem?.claim);
+  if (replay) return replay;
   return { status: 201, body };
 }
 
-async function listAssets(ctx) {
+async function listAssets(ctx, args = {}) {
   const { db, user } = ctx;
+  const page = pageParams(args);
   const rows = await all(
     db,
     `SELECT * FROM maint_assets WHERE user_id = ? AND deleted_at IS NULL
-      ORDER BY name ASC, created_at ASC, rowid ASC`,
-    user.id,
+      ORDER BY name ASC, created_at ASC, rowid ASC
+      LIMIT ? OFFSET ?`,
+    user.id, page.limit, page.offset,
   );
-  return { status: 200, body: { assets: rows.map(assetFromRow) } };
+  return { status: 200, body: { assets: rows.map(assetFromRow), next_cursor: nextCursor(rows.length, page) } };
 }
 
 async function getAsset(ctx, args = {}) {
@@ -247,7 +214,7 @@ async function createMaintTask(ctx, args = {}) {
   const { db, user } = ctx;
   const payload = { ...args };
   delete payload.idempotency_key;
-  const idem = await idemLookup(db, user.id, "create_maintenance_task", args.idempotency_key, payload);
+  const idem = await idempotency.lookup(db, user.id, "create_maintenance_task", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
   const asset = await getAssetRow(db, user.id, args.asset_id);
@@ -279,15 +246,16 @@ async function createMaintTask(ctx, args = {}) {
     deleted_at: null,
   };
   const body = { task, idempotent_replay: false };
-  await commitWrite(db, [
+  const replay = await idempotency.commit(db, [
     db.prepare(
       `INSERT INTO maint_tasks (id, user_id, asset_id, title, interval_value, interval_unit,
          last_completed_date, next_due, created_at, updated_at, deleted_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
     ).bind(task.id, user.id, task.asset_id, task.title, task.interval_value, task.interval_unit,
       task.last_completed_date, task.next_due, task.created_at, task.updated_at),
-    idemStatement(db, user.id, "create_maintenance_task", args.idempotency_key, idem?.hash, 201, body),
-  ]);
+    idempotency.statement(db, user.id, "create_maintenance_task", args.idempotency_key, idem?.hash, 201, body),
+  ], idem?.claim);
+  if (replay) return replay;
   return { status: 201, body };
 }
 
@@ -329,21 +297,30 @@ async function deleteMaintTask(ctx, args = {}) {
 async function getAssetMaintenance(ctx, args = {}) {
   const { db, user } = ctx;
   const asset = await getAssetRow(db, user.id, args.id);
+  // One page window applied to both lists (A8, #78): next_cursor is
+  // non-null when EITHER list filled its page.
+  const page = pageParams(args);
   const tasks = await all(
     db,
     `SELECT * FROM maint_tasks WHERE user_id = ? AND asset_id = ? AND deleted_at IS NULL
-      ORDER BY next_due ASC, created_at ASC`,
-    user.id, asset.id,
+      ORDER BY next_due ASC, created_at ASC
+      LIMIT ? OFFSET ?`,
+    user.id, asset.id, page.limit, page.offset,
   );
   const records = await all(
     db,
     `SELECT * FROM maint_records WHERE user_id = ? AND asset_id = ? AND deleted_at IS NULL
-      ORDER BY performed_at DESC, created_at DESC`,
-    user.id, asset.id,
+      ORDER BY performed_at DESC, created_at DESC
+      LIMIT ? OFFSET ?`,
+    user.id, asset.id, page.limit, page.offset,
   );
   return {
     status: 200,
-    body: { tasks: tasks.map(maintTaskFromRow), records: records.map(recordFromRow) },
+    body: {
+      tasks: tasks.map(maintTaskFromRow),
+      records: records.map(recordFromRow),
+      next_cursor: nextCursor(Math.max(tasks.length, records.length), page),
+    },
   };
 }
 
@@ -353,7 +330,7 @@ async function createRecord(ctx, args = {}) {
   const { db, user } = ctx;
   const payload = { ...args };
   delete payload.idempotency_key;
-  const idem = await idemLookup(db, user.id, "create_record", args.idempotency_key, payload);
+  const idem = await idempotency.lookup(db, user.id, "create_record", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
   const asset = await getAssetRow(db, user.id, args.asset_id);
@@ -406,8 +383,9 @@ async function createRecord(ctx, args = {}) {
   }
 
   const body = { record, task: updatedTask, idempotent_replay: false };
-  statements.push(idemStatement(db, user.id, "create_record", args.idempotency_key, idem?.hash, 201, body));
-  await commitWrite(db, statements);
+  statements.push(idempotency.statement(db, user.id, "create_record", args.idempotency_key, idem?.hash, 201, body));
+  const replay = await idempotency.commit(db, statements, idem?.claim);
+  if (replay) return replay;
   return { status: 201, body };
 }
 
@@ -450,7 +428,7 @@ async function recordMileage(ctx, args = {}) {
   const { db, user } = ctx;
   const payload = { ...args };
   delete payload.idempotency_key;
-  const idem = await idemLookup(db, user.id, "record_mileage", args.idempotency_key, payload);
+  const idem = await idempotency.lookup(db, user.id, "record_mileage", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
   const asset = await getAssetRow(db, user.id, args.asset_id);
@@ -473,13 +451,14 @@ async function recordMileage(ctx, args = {}) {
     deleted_at: null,
   };
   const body = { reading, idempotent_replay: false };
-  await commitWrite(db, [
+  const replay = await idempotency.commit(db, [
     db.prepare(
       `INSERT INTO maint_mileage_readings (id, user_id, asset_id, reading, recorded_on, created_at, deleted_at)
        VALUES (?, ?, ?, ?, ?, ?, NULL)`,
     ).bind(reading.id, user.id, reading.asset_id, reading.reading, reading.recorded_on, reading.created_at),
-    idemStatement(db, user.id, "record_mileage", args.idempotency_key, idem?.hash, 201, body),
-  ]);
+    idempotency.statement(db, user.id, "record_mileage", args.idempotency_key, idem?.hash, 201, body),
+  ], idem?.claim);
+  if (replay) return replay;
   return { status: 201, body };
 }
 
@@ -525,7 +504,7 @@ const TOOLS = [
     handler: createAsset,
   },
   {
-    def: { name: "list_assets", description: "List the user's assets.", inputSchema: { type: "object", properties: {} } },
+    def: { name: "list_assets", description: "List the user's assets (paginated: limit/cursor, see next_cursor).", inputSchema: { type: "object", properties: { ...PAGE_SCHEMA_PROPS } } },
     handler: listAssets,
   },
   {
@@ -598,8 +577,8 @@ const TOOLS = [
   {
     def: {
       name: "get_asset_maintenance",
-      description: "An asset's maintenance schedules (by next due) and service records (newest first).",
-      inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] },
+      description: "An asset's maintenance schedules (by next due) and service records (newest first). Both lists share one pagination window (limit/cursor, see next_cursor).",
+      inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 }, ...PAGE_SCHEMA_PROPS }, required: ["id"] },
     },
     handler: getAssetMaintenance,
   },
@@ -661,13 +640,21 @@ const TOOLS = [
 // identically.
 const S = (name) => TOOLS.find((t) => t.def.name === name).def.inputSchema;
 
+// List endpoints take limit/cursor as query parameters; limit is
+// coerced with Number(...) and the kernel then applies the same
+// integer rule an MCP caller faces (the calories search precedent).
+const pageQuery = (url) => ({
+  limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+  cursor: url.searchParams.get("cursor") ?? undefined,
+});
+
 const ROUTES = [
   { method: "POST", pattern: /^\/api\/v1\/maintenance\/assets$/, run: (ctx, m, body) => createAsset(ctx, validateArgs(S("create_asset"), body ?? {})) },
-  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets$/, run: (ctx) => listAssets(ctx) },
+  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets$/, run: (ctx, m, body, url) => listAssets(ctx, validateArgs(S("list_assets"), pageQuery(url))) },
   { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m) => getAsset(ctx, validateArgs(S("get_asset"), { id: decodeURIComponent(m[1]) })) },
   { method: "PATCH", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m, body) => updateAsset(ctx, validateArgs(S("update_asset"), { ...(body ?? {}), id: decodeURIComponent(m[1]) })) },
   { method: "DELETE", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)$/, run: (ctx, m) => deleteAsset(ctx, validateArgs(S("delete_asset"), { id: decodeURIComponent(m[1]) })) },
-  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)\/maintenance$/, run: (ctx, m) => getAssetMaintenance(ctx, validateArgs(S("get_asset_maintenance"), { id: decodeURIComponent(m[1]) })) },
+  { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)\/maintenance$/, run: (ctx, m, body, url) => getAssetMaintenance(ctx, validateArgs(S("get_asset_maintenance"), { id: decodeURIComponent(m[1]), ...pageQuery(url) })) },
   { method: "GET", pattern: /^\/api\/v1\/maintenance\/assets\/([^/]+)\/mileage$/, run: (ctx, m) => getMileage(ctx, validateArgs(S("get_mileage"), { id: decodeURIComponent(m[1]) })) },
   { method: "GET", pattern: /^\/api\/v1\/maintenance\/due$/, run: (ctx) => getDueMaintenance(ctx) },
   { method: "POST", pattern: /^\/api\/v1\/maintenance\/tasks$/, run: (ctx, m, body) => createMaintTask(ctx, validateArgs(S("create_maintenance_task"), body ?? {})) },
