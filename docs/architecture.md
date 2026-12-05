@@ -66,14 +66,16 @@ request -> src/worker.js|                 accepts an OAuth access token or a
                                           src/oauth.js; the rest is the app
 ```
 
-1. **Authenticate.** On `/mcp` the provider has already authenticated
-   the caller (OAuth grant or `tb_` token) and the handler loads the
-   user. On every other route the app authenticates itself: a `tb_`
-   bearer token (`src/core/auth.js`), an OAuth access token unwrapped
-   at the app layer through `env.OAUTH_PROVIDER`, or the browser
-   session cookie for the account endpoints and pages
-   (`src/core/sessions.js`). Public routes (`/health`, the magic-link
-   and invite endpoints, the landing and docs pages) skip this step.
+1. **Authenticate.** Every request is matched to exactly one entry of
+   the route table in `src/app.js` (`src/core/routes.js`), and the
+   route's declared auth class decides which credentials may reach it:
+   `public` (none), `session` (the browser session cookie only, plus the
+   `X-Toolbox-Page` header on writes), `data` (a `tb_` token, or an
+   OAuth access token with the `toolbox` scope issued for this
+   deployment) or `admin` (a session whose user is an admin). Bearer and
+   OAuth credentials are data-plane only: `/mcp`, the module REST routes
+   and the read endpoints. On `/mcp` the provider has already
+   authenticated the caller and `src/oauth.js` has checked the scope.
    Why the provider fronts only `/mcp` is explained in
    `docs/tenancy-and-auth.md`.
 2. **Observe.** Authenticated requests run inside one observability

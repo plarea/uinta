@@ -17,7 +17,7 @@ import { listFlagsWithTargets } from "../src/core/flags.js";
 import { setSetting } from "../src/core/observability.js";
 import { all, run } from "../src/core/db.js";
 import { encodeCursor } from "../src/core/pagination.js";
-import { makeClient } from "./helpers.js";
+import { makeClient, sessionCookie } from "./helpers.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 const NOW = "2026-12-04T00:00:00.000Z";
@@ -315,8 +315,10 @@ test("core list functions apply the shared bound", async () => {
 });
 
 test("admin invites/flags and account sessions endpoints page via query params", async () => {
-  const { db, users, tokens, client } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { db, users, client } = await setup();
+  // Admin and account endpoints are session-only (#39): browser sessions, not bearer tokens.
+  const { user: admin } = await makeAdmin(db);
+  const adminSession = await sessionCookie(db, admin.id);
 
   for (let i = 0; i < 12; i++) {
     await run(
@@ -331,23 +333,24 @@ test("admin invites/flags and account sessions endpoints page via query params",
       `adm-flag-${String(i).padStart(2, "0")}`, NOW, NOW,
     );
   }
-  const inv = await client.req("GET", "/api/v1/admin/invites?limit=5", { token: adminToken });
+  const inv = await client.req("GET", "/api/v1/admin/invites?limit=5", { session: adminSession });
   assert.equal(inv.status, 200);
   assert.equal(inv.json.invites.length, 5);
-  const inv2 = await client.req("GET", `/api/v1/admin/invites?limit=5&cursor=${inv.json.next_cursor}`, { token: adminToken });
+  const inv2 = await client.req("GET", `/api/v1/admin/invites?limit=5&cursor=${inv.json.next_cursor}`, { session: adminSession });
   assert.equal(inv2.json.invites.length, 5);
   assert.notEqual(inv2.json.invites[0].id, inv.json.invites[0].id);
 
-  const fl = await client.req("GET", "/api/v1/admin/flags?limit=5", { token: adminToken });
+  const fl = await client.req("GET", "/api/v1/admin/flags?limit=5", { session: adminSession });
   assert.equal(fl.json.flags.length, 5);
   assert.equal(typeof fl.json.next_cursor, "string");
 
   // Sessions for user A: seed 12, page by 5 through the account API.
   for (let i = 0; i < 12; i++) await createSession(db, users.a.id);
-  const s1 = await client.req("GET", "/api/v1/account/sessions?limit=5", { token: tokens.a });
+  const aSession = await sessionCookie(db, users.a.id);
+  const s1 = await client.req("GET", "/api/v1/account/sessions?limit=5", { session: aSession });
   assert.equal(s1.status, 200);
   assert.equal(s1.json.sessions.length, 5);
-  const s2 = await client.req("GET", `/api/v1/account/sessions?limit=5&cursor=${s1.json.next_cursor}`, { token: tokens.a });
+  const s2 = await client.req("GET", `/api/v1/account/sessions?limit=5&cursor=${s1.json.next_cursor}`, { session: aSession });
   assert.equal(s2.json.sessions.length, 5);
   assert.notEqual(s2.json.sessions[0].id, s1.json.sessions[0].id);
 });

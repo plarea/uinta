@@ -19,7 +19,7 @@
 
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
-import { setup, RITZ } from "./helpers.js";
+import { sessionCookie, setup, RITZ } from "./helpers.js";
 import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import { createApp, registry } from "../src/index.js";
 import { createUser, issueToken } from "../src/core/auth.js";
@@ -39,7 +39,10 @@ async function makeAdmin(db, email = "admin@example.com") {
   const user = await createUser(db, { name: "Admin", email });
   await run(db, "UPDATE core_users SET is_admin = 1 WHERE id = ?", user.id);
   const token = await issueToken(db, user.id, "test");
-  return { user: { ...user, is_admin: 1 }, token };
+  // Admin endpoints are session-only (issue #39); the tb_ token stays
+  // for the data plane (e.g. the daily-cap exemption) and to prove it
+  // is refused on admin routes.
+  return { user: { ...user, is_admin: 1 }, token, session: await sessionCookie(db, user.id) };
 }
 
 async function logRows(db, where = "", ...args) {
@@ -121,24 +124,27 @@ test("request log: failed-auth attempts are logged with a null user", async () =
 
 test("admin endpoints: admin reads all five; non-admin 404; anonymous 401", async () => {
   const { db, client, tokens } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { token: adminBearer, session: adminToken } = await makeAdmin(db);
+  const userSession = await sessionCookie(db, 1);
 
   for (const path of ["/api/v1/admin/overview", "/api/v1/admin/errors", "/api/v1/admin/usage", "/api/v1/admin/users", "/api/v1/admin/settings"]) {
-    const asAdmin = await client.req("GET", path, { token: adminToken });
+    const asAdmin = await client.req("GET", path, { session: adminToken });
     assert.equal(asAdmin.status, 200, `admin GET ${path}`);
-    const asUser = await client.req("GET", path, { token: tokens.a });
+    const asUser = await client.req("GET", path, { session: userSession });
     assert.equal(asUser.status, 404, `non-admin GET ${path} is 404`);
+    const asBearer = await client.req("GET", path, { token: adminBearer });
+    assert.equal(asBearer.status, 401, `admin's own bearer token GET ${path} is refused`);
     const anon = await client.req("GET", path, {});
     assert.equal(anon.status, 401, `anonymous GET ${path} is 401`);
   }
 
   const patched = await client.req("PATCH", "/api/v1/admin/settings", {
-    token: adminToken, body: { daily_call_cap: 1234 },
+    session: adminToken, body: { daily_call_cap: 1234 },
   });
   assert.equal(patched.status, 200);
   assert.equal(patched.json.settings.daily_call_cap, 1234);
   const badPatch = await client.req("PATCH", "/api/v1/admin/settings", {
-    token: adminToken, body: { nope: true },
+    session: adminToken, body: { nope: true },
   });
   assert.equal(badPatch.status, 400);
 });
@@ -217,6 +223,7 @@ test("admin promotion: the ADMIN_EMAIL account becomes admin at sign-in", async 
   const verify = await raw("GET", "/auth/verify?token=" + token);
   assert.equal(verify.status, 200);
   const { token: apiToken } = JSON.parse(await verify.text());
+  const adminCookie = verify.headers.get("set-cookie").split(";")[0];
   const user = await first(db, "SELECT * FROM core_users WHERE email = ?", "owner@example.com");
   assert.equal(user.is_admin, 1);
   const overview = await raw("GET", "/api/v1/admin/overview");
@@ -224,7 +231,11 @@ test("admin promotion: the ADMIN_EMAIL account becomes admin at sign-in", async 
   const withToken = await app.handle(new Request("http://test/api/v1/admin/overview", {
     headers: { authorization: `Bearer ${apiToken}` },
   }));
-  assert.equal(withToken.status, 200);
+  assert.equal(withToken.status, 401, "a bearer token is not an admin credential");
+  const withSession = await app.handle(new Request("http://test/api/v1/admin/overview", {
+    headers: { cookie: adminCookie },
+  }));
+  assert.equal(withSession.status, 200);
 
   // A different email on the same deployment is NOT promoted.
   await raw("POST", "/auth/magic-link", { email: "someone@example.com" });
@@ -236,7 +247,7 @@ test("admin promotion: the ADMIN_EMAIL account becomes admin at sign-in", async 
 
 test("overview aggregation math on seeded rows", async () => {
   const { db, client, users } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
   const today = denverDate();
   const yesterday = addDays(today, -1);
   // Today: A 3 calls (1 error), B 2 calls. Yesterday: A 5 calls (2 errors).
@@ -252,7 +263,7 @@ test("overview aggregation math on seeded rows", async () => {
     });
   }
 
-  const r = await client.req("GET", "/api/v1/admin/overview", { token: adminToken });
+  const r = await client.req("GET", "/api/v1/admin/overview", { session: adminSession });
   assert.equal(r.status, 200);
   assert.deepEqual(r.json.today, { calls: 5, errors: 1, active_users: 2 });
   assert.deepEqual(r.json.last_7d, { calls: 10, errors: 3, active_users: 2 });
@@ -267,7 +278,7 @@ test("overview aggregation math on seeded rows", async () => {
 
 test("usage aggregation: rollup rows plus today's live rows", async () => {
   const { db, client, users } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
   const today = denverDate();
   const yesterday = addDays(today, -1);
   await run(
@@ -278,7 +289,7 @@ test("usage aggregation: rollup rows plus today's live rows", async () => {
   );
   await seedLog(db, { userId: users.a.id, ts: denverTs(today), name: "GET /api/v1/tasks", module: "tasks" });
 
-  const r = await client.req("GET", "/api/v1/admin/usage?days=30", { token: adminToken });
+  const r = await client.req("GET", "/api/v1/admin/usage?days=30", { session: adminSession });
   assert.equal(r.status, 200);
   assert.equal(r.json.per_day.length, 30);
   const y = r.json.per_day.find((d) => d.date === yesterday);
@@ -294,12 +305,12 @@ test("usage aggregation: rollup rows plus today's live rows", async () => {
 
 test("admin users view: enablement, 30d calls, last active", async () => {
   const { db, client, users } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
   const today = denverDate();
   await seedLog(db, { userId: users.a.id, ts: denverTs(today, 3) });
   await seedLog(db, { userId: users.a.id, ts: denverTs(today, 9) });
 
-  const r = await client.req("GET", "/api/v1/admin/users", { token: adminToken });
+  const r = await client.req("GET", "/api/v1/admin/users", { session: adminSession });
   assert.equal(r.status, 200);
   const a = r.json.users.find((u) => u.id === users.a.id);
   assert.deepEqual(a.modules_enabled, ["calories"]);
@@ -312,9 +323,9 @@ test("admin users view: enablement, 30d calls, last active", async () => {
 
 test("daily cap: 429 past the cap, admin exempt, yesterday does not count", async () => {
   const { db, client, tokens, users } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { token: adminToken, session: adminSession } = await makeAdmin(db);
   const set = await client.req("PATCH", "/api/v1/admin/settings", {
-    token: adminToken, body: { daily_call_cap: 2 },
+    session: adminSession, body: { daily_call_cap: 2 },
   });
   assert.equal(set.status, 200);
 
@@ -337,8 +348,8 @@ test("daily cap: 429 past the cap, admin exempt, yesterday does not count", asyn
 
 test("kill switch: service_paused blocks API and MCP, not admin or health", async () => {
   const { db, client, tokens } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
-  await client.req("PATCH", "/api/v1/admin/settings", { token: adminToken, body: { service_paused: true } });
+  const { session: adminSession } = await makeAdmin(db);
+  await client.req("PATCH", "/api/v1/admin/settings", { session: adminSession, body: { service_paused: true } });
 
   const api = await client.req("GET", "/api/v1/tools", { token: tokens.a });
   assert.equal(api.status, 503);
@@ -348,13 +359,13 @@ test("kill switch: service_paused blocks API and MCP, not admin or health", asyn
   assert.equal(mcp.status, 503);
   assert.equal(mcp.json.error.code, "service_paused");
 
-  const admin = await client.req("GET", "/api/v1/admin/overview", { token: adminToken });
+  const admin = await client.req("GET", "/api/v1/admin/overview", { session: adminSession });
   assert.equal(admin.status, 200, "admin endpoints stay up while paused");
   const health = await client.req("GET", "/health", {});
   assert.equal(health.status, 200);
 
   // And the owner can unpause through the same exempt surface.
-  const un = await client.req("PATCH", "/api/v1/admin/settings", { token: adminToken, body: { service_paused: false } });
+  const un = await client.req("PATCH", "/api/v1/admin/settings", { session: adminSession, body: { service_paused: false } });
   assert.equal(un.status, 200);
   assert.equal((await client.req("GET", "/api/v1/tools", { token: tokens.a })).status, 200);
 });
@@ -383,13 +394,11 @@ test("kill switch: signups disabled refuses new accounts, existing users still s
 
   // Existing user created while signups are open.
   assert.equal((await signIn("existing@example.com")).status, 200);
-  const { user: adminUser } = await makeAdmin(db);
+  const { user: adminUser, session: adminSession } = await makeAdmin(db);
   assert.ok(adminUser);
-  const adminRow = await first(db, "SELECT id FROM core_users WHERE email = ?", "admin@example.com");
-  const adminToken = await issueToken(db, adminRow.id, "test");
   const off = await raw("PATCH", "/api/v1/admin/settings", {
     body: { signups_enabled: false },
-    headers: { authorization: `Bearer ${adminToken}` },
+    headers: { cookie: adminSession, "x-toolbox-page": "1" },
   });
   assert.equal(off.status, 200);
 
@@ -528,12 +537,13 @@ test("admin overview reports whether email delivery is configured (issue #79)", 
   const send = async () => {};
   for (const [env, configured] of [[{}, false], [{ EMAIL: { send } }, true]]) {
     const { db, app, client } = await setup({ env });
-    const { user: adminUser, token: adminToken } = await makeAdmin(db);
-    const r = await client.req("GET", "/api/v1/admin/overview", { token: adminToken });
+    const { user: adminUser } = await makeAdmin(db);
+    // The admin API is session-only (#39).
+    const session = await createSession(db, adminUser.id);
+    const r = await client.req("GET", "/api/v1/admin/overview", { session: `tb_session=${session.token}` });
     assert.equal(r.status, 200);
     assert.equal(r.json.email_delivery_configured, configured);
 
-    const session = await createSession(db, adminUser.id);
     const page = await app.handle(new Request("http://test/admin", {
       headers: { cookie: `tb_session=${session.token}` },
     }));
