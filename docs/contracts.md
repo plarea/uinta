@@ -45,9 +45,13 @@ contracts; the only changes are the Toolbox tenancy rules — see
   { "error": { "code": "validation_error", "message": "kcal must be >= 0", "request_id": "1d6b0c0e-6c0e-4f6e-9b3a-2f3c8a1e5d77" } }
   ```
   `code` is a stable snake_case string; `message` is human-readable and
-  not parsed by clients. Every error body also carries a `request_id`
-  (the id of that request in the service's request log): quote it when
-  reporting a failure. Over MCP, handler errors surface as a tool
+  not parsed by clients. Every error body the service produces for a
+  REST route or an MCP tool call also carries a `request_id` (the id of
+  that request in the service's request log): quote it when reporting a
+  failure. The OAuth layer in front of `/mcp` answers its own failures
+  without one: the provider's `401` challenge for a missing or invalid
+  bearer, and the `403 insufficient_scope` for a grant approved without
+  the `toolbox` scope. Over MCP, handler errors surface as a tool
   result with `isError: true` and the same object as its content.
 - Size limits (#50): request bodies are capped at 64 KB (65,536
   bytes). A larger body is rejected with 413 `payload_too_large`
