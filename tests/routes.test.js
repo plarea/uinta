@@ -169,6 +169,20 @@ test("PINNED: the core (non-module) routes and their auth classes", async () => 
   assert.ok(moduleRoutes.every((r) => r.auth.length === 1 && r.auth[0] === "data"));
 });
 
+test("PINNED: the OAuth connection endpoints (#76) are session-class, through the account route", async () => {
+  const { app } = await build();
+  for (const [method, path] of [
+    ["GET", "/api/v1/account/connections"],
+    ["DELETE", "/api/v1/account/connections/AAAAAAAAAAAAAAAA"],
+    ["POST", "/api/v1/account/sessions/revoke-all"],
+  ]) {
+    const claimants = matchRoutes(app.routes.table, method, path);
+    assert.equal(claimants.length, 1, `${method} ${path} has exactly one route`);
+    assert.equal(claimants[0].route.path, "/api/v1/account/*");
+    assert.deepEqual(claimants[0].route.auth, ["session"], `${method} ${path} accepts the session cookie only`);
+  }
+});
+
 test("no two routes claim the same request (matching never depends on table order)", async () => {
   const { app } = await build();
   const routes = app.routes.table;

@@ -1,7 +1,7 @@
 "use strict";
 // Account page (core/account-page.js): tab switching plus the
-// account API calls behind the Profile and Sessions tabs and the
-// Delete account panel. Writes carry the X-Toolbox-Page header (the
+// account API calls behind the Profile, Sessions and Connections tabs
+// and the Delete account panel. Writes carry the X-Toolbox-Page header (the
 // session CSRF guard).
 const statusEl = document.getElementById("status");
 function setStatus(msg) { statusEl.textContent = msg || ""; }
@@ -111,10 +111,90 @@ async function loadSessions() {
   }
 }
 
+// OAuth connections (#76). Client names come from the client's own
+// registration, which anyone can write: rendered as text only.
+const connectionsBox = document.getElementById("connections");
+const moreBtn = document.getElementById("connections-more");
+let connectionsCursor = null;
+
+function connectionRow(c) {
+  const tr = document.createElement("tr");
+  const name = document.createElement("td");
+  name.textContent = c.client_name || "Unnamed app";
+  const client = document.createElement("div");
+  client.className = "muted mono";
+  client.textContent = c.client_id;
+  name.append(client);
+  const scopes = document.createElement("td"); scopes.textContent = (c.scopes || []).join(", ");
+  const created = document.createElement("td"); created.textContent = fmtDate(c.created_at);
+  const action = document.createElement("td");
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = "Disconnect";
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      await api("DELETE", "/api/v1/account/connections/" + encodeURIComponent(c.id));
+      tr.remove();
+      if (!connectionsBox.querySelector("td")) loadConnections();
+    } catch (e) {
+      btn.disabled = false;
+      setStatus("Could not disconnect that app: " + e.message);
+    }
+  });
+  action.append(btn);
+  tr.append(name, scopes, created, action);
+  return tr;
+}
+
+async function loadConnections(more) {
+  try {
+    const path = "/api/v1/account/connections"
+      + (more && connectionsCursor ? "?cursor=" + encodeURIComponent(connectionsCursor) : "");
+    const data = await api("GET", path);
+    let table = connectionsBox.querySelector("table");
+    if (!more) {
+      connectionsBox.textContent = "";
+      table = null;
+    }
+    if (!table && data.connections.length === 0 && !data.next_cursor) {
+      const p = document.createElement("p");
+      p.textContent = "No connected assistants.";
+      connectionsBox.append(p);
+    } else {
+      if (!table) {
+        table = document.createElement("table");
+        const head = document.createElement("tr");
+        for (const label of ["App", "Access", "Connected", ""]) {
+          const th = document.createElement("th");
+          th.textContent = label;
+          head.append(th);
+        }
+        table.append(head);
+        connectionsBox.append(table);
+      }
+      for (const c of data.connections) table.append(connectionRow(c));
+    }
+    connectionsCursor = data.next_cursor;
+    moreBtn.hidden = !connectionsCursor;
+  } catch (e) {
+    setStatus("Could not load your connections: " + e.message);
+  }
+}
+
+moreBtn.addEventListener("click", () => loadConnections(true));
+
 document.getElementById("revoke-all").addEventListener("click", async () => {
   try {
     await api("POST", "/api/v1/account/sessions/revoke-all");
-  } catch (e) { /* every session is revoked either way */ }
+  } catch (e) {
+    // Every session is revoked either way; only a partial disconnect
+    // of the connections is worth stopping for.
+    if (e.status === 500) {
+      setStatus(e.message);
+      return;
+    }
+  }
   location = "/";
 });
 
@@ -136,3 +216,4 @@ deleteBtn.addEventListener("click", async () => {
 
 loadProfile();
 loadSessions();
+loadConnections(false);

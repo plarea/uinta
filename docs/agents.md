@@ -244,7 +244,9 @@ Things your human may ask you, and the answers the system supports:
   signs them in in the browser and, the first time, creates their
   account.
 - **"Where do I…?"** `/` is the landing and sign-in page. `/account`
-  is their profile, browser sessions, and account deletion. `/tools`
+  is their profile, browser sessions, connected assistants (they can
+  disconnect one there; "sign out everywhere" disconnects all of
+  them), and account deletion. `/tools`
   is module toggles and API tokens. `/connect` is the account page the
   OAuth flow uses. `/admin` is owner-only — do not send ordinary users
   there; it returns 404 for them.
