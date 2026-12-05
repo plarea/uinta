@@ -46,7 +46,7 @@ contracts; the only changes are the Toolbox tenancy rules — see
   ```
   `code` is a stable snake_case string; `message` is human-readable and
   not parsed by clients. Every error body also carries a `request_id`
-  (the same value as the `x-request-id` response header): quote it when
+  (the id of that request in the service's request log): quote it when
   reporting a failure. Over MCP, handler errors surface as a tool
   result with `isError: true` and the same object as its content.
 - Size limits (#50): request bodies are capped at 64 KB (65,536
