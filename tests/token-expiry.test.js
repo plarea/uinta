@@ -72,7 +72,7 @@ test("verify with `next` mints NO tb_ token (it would never be shown)", async ()
   const res = await signInAndRedeem(h, "redirect@example.com", { next: "/tools" });
   assert.equal(res.status, 302);
   assert.equal(res.headers.get("location"), "/tools");
-  assert.match(res.headers.get("set-cookie"), /^tb_session=/, "the session is still created");
+  assert.match(res.headers.get("set-cookie"), /^__Host-tb_session=/, "the session is still created");
   assert.equal(await tokenCount(h.db), 0, "no api token was minted on the redirect path");
   const body = await res.text();
   assert.ok(!body.includes("tb_"), "and nothing shows one");
