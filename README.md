@@ -117,7 +117,8 @@ access token**: OAuth is provided by Cloudflare's
 instead of pasting a token, with the magic link as its login step and
 module enablement as the permission layer for every credential kind.
 Email is sent via the Cloudflare Email Sending binding (`env.EMAIL`);
-in local dev the link is logged to the console instead. See
+in local dev (a localhost `APP_BASE_URL`) the link is logged to the
+console instead. See
 [`docs/tenancy-and-auth.md`](docs/tenancy-and-auth.md).
 
 ## Env
@@ -127,6 +128,10 @@ in local dev the link is logged to the console instead. See
   Food Facts (no key needed). Search results are cached in
   `cal_foods_cache` before being returned; `log_entry` never calls an
   upstream source.
+- `ALLOW_LOG_SIGNIN_LINKS` (optional, never in production): `1` lets
+  the app print sign-in and invite links to the console when there is
+  no `EMAIL` binding even though `APP_BASE_URL` is not a local origin.
+  Local origins print them without it.
 
 ## Layout
 

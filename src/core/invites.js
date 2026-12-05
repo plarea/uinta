@@ -37,7 +37,7 @@ import { createUser, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader } from "./sessions.js";
 import { promoteAdminIfMatches } from "./observability.js";
 import { badRequest, HttpError, jsonResponse, notFound } from "./errors.js";
-import { baseUrl, EMAIL_RE, escapeHtml, FROM_EMAIL } from "./magic-links.js";
+import { baseUrl, EMAIL_RE, escapeHtml, FROM_EMAIL, mayLogSignInLinks } from "./magic-links.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { htmlPage, pageShell } from "./page-style.js";
 
@@ -98,7 +98,8 @@ async function findInviteByToken(db, token) {
 // ---------- email ----------
 
 // Send the invite email via the EMAIL send_email binding when present;
-// otherwise (local dev) log the link. Modeled on sendMagicLinkEmail.
+// otherwise log the link in local dev only (mayLogSignInLinks), or a
+// loud error without it anywhere else. Modeled on sendMagicLinkEmail.
 // When TEST_OUTBOX=1 (staging only, issue #23) a copy is also stored
 // in core_test_outbox, like the sign-in mail.
 export async function sendInviteEmail(env, email, link, db = null) {
@@ -143,7 +144,11 @@ If you weren't expecting it, you can ignore this email.</p>
       html,
     });
   } else {
-    console.log(`[invite] EMAIL binding not configured; invite link for ${email}: ${link}`);
+    if (mayLogSignInLinks(env)) {
+      console.log(`[invite] EMAIL binding not configured; invite link for ${email}: ${link}`);
+    } else {
+      console.error("[invite] EMAIL binding not configured: invite email NOT sent. Configure the send_email binding EMAIL.");
+    }
   }
 }
 

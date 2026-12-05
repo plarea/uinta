@@ -21,14 +21,16 @@
 //      the row. It never changes the generic response.
 //
 // Email goes through the Cloudflare Email Sending binding (env.EMAIL,
-// see wrangler.toml). Without the binding (local dev) the link is logged
-// to the console instead. The token NEVER appears in an API response.
+// see wrangler.toml). Without the binding the link is logged to the
+// console instead, but ONLY in local dev (mayLogSignInLinks below);
+// anywhere else a loud error without the link is logged. The token
+// NEVER appears in an API response.
 
 import { first, run, all } from "./db.js";
 import { createUser, issueToken, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
-import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
+import { isLocalOrigin, recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { badRequest, jsonResponse } from "./errors.js";
 import { pageShell } from "./page-style.js";
 
@@ -55,9 +57,19 @@ export function baseUrl(env) {
   return (env?.APP_BASE_URL ?? "https://toolbox.txe.app").replace(/\/+$/, "");
 }
 
+// Whether a sign-in or invite link may be written to the console when
+// the EMAIL binding is missing (issue #79). Only for a local
+// APP_BASE_URL, or with the explicit ALLOW_LOG_SIGNIN_LINKS=1 opt-in:
+// deployed Workers ship console output to Workers Logs, and a missing
+// binding there must not turn the logs into a store of live links.
+export function mayLogSignInLinks(env) {
+  return env?.ALLOW_LOG_SIGNIN_LINKS === "1" || isLocalOrigin(env?.APP_BASE_URL);
+}
+
 // Send the sign-in email via the EMAIL send_email binding when present;
-// otherwise (local dev) log the link so it can be copy-pasted from the
-// console. Never throws for a missing binding. When TEST_OUTBOX=1
+// otherwise log the link for copy-paste in local dev only (see
+// mayLogSignInLinks), or a loud error without it anywhere else.
+// Never throws for a missing binding. When TEST_OUTBOX=1
 // (staging only, issue #23) a copy is also stored in core_test_outbox
 // so the smoke suite can complete this real flow deterministically.
 export async function sendMagicLinkEmail(env, email, link, db = null) {
@@ -98,7 +110,11 @@ If you did not request it, you can ignore this email.</p>
       html,
     });
   } else {
-    console.log(`[magic-link] EMAIL binding not configured; sign-in link for ${email}: ${link}`);
+    if (mayLogSignInLinks(env)) {
+      console.log(`[magic-link] EMAIL binding not configured; sign-in link for ${email}: ${link}`);
+    } else {
+      console.error("[magic-link] EMAIL binding not configured: sign-in email NOT sent. Configure the send_email binding EMAIL.");
+    }
   }
 }
 

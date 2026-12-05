@@ -220,9 +220,15 @@ test("per-IP rate limit: 21st request from one IP sends nothing but still return
   assert.equal(stub.sent.length, 21);
 });
 
-test("without an EMAIL binding the request still succeeds (link logged, not returned)", async () => {
+test("without an EMAIL binding the request still succeeds (link neither returned nor logged)", async (t) => {
   const { client } = await setup({ env: {} });
+  const lines = [];
+  const sink = (...args) => { lines.push(args.join(" ")); };
+  t.mock.method(console, "log", sink);
+  t.mock.method(console, "error", sink);
   const r = await client.req("POST", "/auth/magic-link", { body: { email: "local@example.com" } });
   assert.equal(r.status, 200);
   assert.deepEqual(r.json, { ok: true });
+  // Non-local APP_BASE_URL (unset = production default): issue #79.
+  assert.ok(lines.every((l) => !l.includes("token=")), "no link in the logs");
 });

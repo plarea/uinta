@@ -120,8 +120,13 @@ There are no passwords. Email is the identity proof
    expiry. The plaintext travels only in the emailed link
    (`https://toolbox.txe.app/auth/verify?token=...`), sent from
    `auth@txe.app` via the Cloudflare Email Sending binding
-   (`env.EMAIL`; without the binding, local dev logs the link to the
-   console instead). The token never appears in an API response.
+   (`env.EMAIL`). Without the binding, the link (sign-in or invite) is
+   logged to the console only when `APP_BASE_URL` is a local origin
+   (localhost, 127.0.0.1, [::1], *.localhost) or
+   `ALLOW_LOG_SIGNIN_LINKS=1` is set; anywhere else a loud error
+   without the link or email is logged instead, because deployed
+   console output goes to Workers Logs (issue #79). The token never
+   appears in an API response.
 3. Rate limits: at most 5 links per email per hour and 20 per request
    IP per hour. Over the limit the response is still the generic 200,
    but nothing is created or sent.
