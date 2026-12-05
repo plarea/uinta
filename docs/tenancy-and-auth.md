@@ -188,6 +188,13 @@ both; the numbers are constants at the top of that file.
   the public per-client budget (`429`). `/oauth/token` is deliberately
   not budgeted: hosted connectors refresh tokens from shared egress IPs,
   and a `429` in the app's error shape is not an RFC 6749 token error.
+- **What the throttle is and is not.** The `429` is a client signal and
+  a bound on log and D1 *writes* (the log bound); it is not a load
+  limiter. The throttle decision follows the credential check, so a
+  throttled request still costs one D1 token lookup (and, for a non-`tb_`
+  bearer, one KV read), and a non-`tb_` bearer is never answered `429`
+  (see above). Capping read load on `/api/v1/*` and `/mcp` is the job of
+  an edge rule (Cloudflare WAF rate limiting, not in this repo).
 - **"Client"** is `cf-connecting-ip` (IPv6 reduced to its /64), kept in
   memory only: the log has no IP column and never stores one. A request
   without it (local dev, tests) is never throttled.
