@@ -268,6 +268,43 @@ test("full flow: consent approve -> code + PKCE exchange -> /mcp, REST, refresh"
   assert.equal(relist.res.status, 200);
 });
 
+test("consent page shows the full, escaped redirect URI and when the client first registered (#88)", async () => {
+  const h = await harness();
+  const { cookie } = await makeUser(h);
+  const redirect = "https://client.example.com/cb?x=1&y='2'";
+  const reg = await h.call(new Request(`${BASE}/oauth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Uri Client", redirect_uris: [redirect],
+      grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none",
+    }),
+  }));
+  assert.equal(reg.status, 201);
+  const client = await reg.json();
+  const { challenge } = pkce();
+  const url = authorizeUrl(client.client_id, challenge);
+  url.searchParams.set("redirect_uri", redirect);
+  const page = await h.call(new Request(url, { headers: { cookie } }));
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.ok(html.includes("https://client.example.com/cb?x=1&amp;y=&#39;2&#39;"), "the full URI is shown, HTML-escaped");
+  assert.ok(!html.includes("cb?x=1&y="), "no unescaped copy of the URI");
+  const registeredOn = new Date(client.client_id_issued_at * 1000).toISOString().slice(0, 10);
+  assert.ok(html.includes(`first registered with Toolbox on <strong>${registeredOn}</strong>`));
+  assert.ok(html.includes("less than a day ago"), "a client registered just now is flagged");
+});
+
+test("registrationNotice: date only for an older client, flagged under a day, empty when unknown (#88)", async () => {
+  const { registrationNotice } = await import("../src/oauth.js");
+  const now = Date.UTC(2026, 11, 5, 12, 0, 0);
+  assert.equal(registrationNotice(null, now), "");
+  const old = registrationNotice(Date.UTC(2026, 10, 1), now);
+  assert.ok(old.includes("<strong>2026-11-01</strong>"));
+  assert.ok(!old.includes("less than a day ago"));
+  assert.ok(registrationNotice(now - 3600_000, now).includes("less than a day ago"));
+});
+
 test("consent deny redirects with error=access_denied and the client's state", async () => {
   const h = await harness();
   const { cookie } = await makeUser(h);
