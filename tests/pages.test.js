@@ -105,6 +105,48 @@ test("page-style: htmlPage wraps a body with status and HTML content type", asyn
   assert.equal(await res.text(), "<p>teapot</p>");
 });
 
+// ---------- mobile (issue #158) ----------
+
+test("mobile: every public page serves the viewport meta (#158)", async () => {
+  const db = await harness();
+  const user = await createUser(db, { name: "M", email: "mobile@example.com" });
+  const meta = `<meta name="viewport" content="width=device-width, initial-scale=1">`;
+  const pages = [
+    await (await handleLandingPage(db, new Request(`${BASE}/`))).text(),
+    await (await handleLandingPage(db, await sessionRequest(db, user.id, "/"))).text(),
+    await (await handleConnectPage(db, new Request(`${BASE}/connect`), registry)).text(),
+    await (await handleConnectPage(db, await sessionRequest(db, user.id, "/connect"), registry)).text(),
+    await (await handleToolsPage(db, new Request(`${BASE}/tools`))).text(),
+    await (await handleAccountPage(db, await sessionRequest(db, user.id, "/account"))).text(),
+  ];
+  for (const body of pages) assert.ok(body.includes(meta), "viewport meta present");
+});
+
+test("mobile: the shared stylesheet carries the phone-width treatment (#158)", () => {
+  assert.ok(TOOLBOX_CSS.includes("@media (max-width: 760px)"), "phone breakpoint present");
+  assert.ok(TOOLBOX_CSS.includes("min-height: 44px"), "44px tap targets");
+  assert.ok(TOOLBOX_CSS.includes("font-size: 16px"), "16px inputs (no iOS focus zoom)");
+  assert.ok(TOOLBOX_CSS.includes("attr(data-label)"), "stacked tables label their cells");
+  assert.ok(TOOLBOX_CSS.includes("body:not(.wide)"), "scoped off the wide (admin/docs) pages");
+});
+
+test("mobile: stacked-table cells carry data labels (#158)", async () => {
+  const db = await harness();
+  const user = await createUser(db, { name: "M", email: "labels@example.com" });
+  await issueToken(db, user.id, "phone");
+  const res = await handleConnectPage(db, await sessionRequest(db, user.id, "/connect"), registry);
+  const body = await res.text();
+  for (const label of ["Created", "Last used", "Status"]) {
+    assert.ok(body.includes(`data-label="${label}"`), `connect token cell labelled ${label}`);
+  }
+  assert.ok(PAGE_ASSETS["tools.js"].includes(`dataset.label = "Last used"`),
+    "the tools page script labels its token cells the same way");
+  assert.ok(PAGE_ASSETS["account.js"].includes(`dataset.label = "Signed in"`),
+    "the account page script labels its session cells");
+  assert.ok(PAGE_ASSETS["account.js"].includes(`dataset.label = "Connected"`),
+    "the account page script labels its connection cells");
+});
+
 // ---------- landing page ----------
 
 test("landing: anonymous visitors get the sign-in form", async () => {

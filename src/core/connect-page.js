@@ -79,9 +79,9 @@ cannot sign in with OAuth.</p>`
 <tbody>${tokens.map((t) => `
 <tr>
 <td><strong>${escapeHtml(t.label)}</strong> <span class="mono muted">${escapeHtml(t.id.slice(0, 8))}…</span></td>
-<td>${escapeHtml(t.created_at.slice(0, 10))}</td>
-<td>${t.last_used_at ? escapeHtml(t.last_used_at.slice(0, 10)) : "Never"}</td>
-<td>${t.revoked_at ? `<span class="tag">Revoked</span>` : `<span class="tag on">Active</span>`}</td>
+<td data-label="Created">${escapeHtml(t.created_at.slice(0, 10))}</td>
+<td data-label="Last used">${t.last_used_at ? escapeHtml(t.last_used_at.slice(0, 10)) : "Never"}</td>
+<td data-label="Status">${t.revoked_at ? `<span class="tag">Revoked</span>` : `<span class="tag on">Active</span>`}</td>
 <td>${t.revoked_at ? "" : `<button type="button" data-revoke="${escapeHtml(t.id)}">Revoke</button>`}</td>
 </tr>`).join("")}
 </tbody></table>`;
