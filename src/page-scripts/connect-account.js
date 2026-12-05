@@ -70,6 +70,45 @@ document.getElementById("create-token").addEventListener("submit", async (e) => 
   }
 });
 
+// "Set up with your AI" (#156): the Copy button next to the Muse
+// line copies the bare instruction (its data-copy attribute) so the
+// user can paste it straight into Muse, which has no deep link.
+const museCopyBtn = document.getElementById("copy-muse");
+if (museCopyBtn) {
+  museCopyBtn.addEventListener("click", async () => {
+    const text = museCopyBtn.dataset.copy || "";
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch (e) {
+      // Fallback for contexts without the async clipboard API: select
+      // the payload in a scratch textarea and use the legacy command.
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.append(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        ta.remove();
+      } catch (e2) { /* leave copied false; the status line explains */ }
+    }
+    if (copied) {
+      const original = museCopyBtn.textContent;
+      museCopyBtn.textContent = "Copied";
+      museCopyBtn.disabled = true;
+      setTimeout(() => {
+        museCopyBtn.textContent = original;
+        museCopyBtn.disabled = false;
+      }, 2000);
+    } else {
+      setStatus("Copy failed — select the Muse instruction above and copy it manually.");
+    }
+  });
+}
+
 document.getElementById("logout").addEventListener("click", async () => {
   try { await api("POST", "/auth/logout"); } catch (e) { /* session is gone either way */ }
   location = "/connect";
