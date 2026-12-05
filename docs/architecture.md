@@ -103,6 +103,13 @@ admin surface.
 
 Core infrastructure in `src/core/`, always on, no module registration:
 
+- **Configuration**: every config var the service reads is listed,
+  validated and normalized in `config.js` (`parseConfig(env)`).
+  `APP_BASE_URL` is required, and a deployment with missing or invalid
+  config answers 500 on every request rather than falling back to the
+  production origin (see `docs/infrastructure.md`, "Configuration").
+  Bindings stay raw on `env`.
+
 - **Sign-in and sessions**: magic links, browser sessions and OAuth
   (`magic-links.js`, `sessions.js`, `oauth.js`; see
   `docs/tenancy-and-auth.md`).

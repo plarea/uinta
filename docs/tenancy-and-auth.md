@@ -394,8 +394,10 @@ this file, this section is the correction.
   .unwrapToken`), and one OAuth token still works identically on
   `/mcp` and `/api/v1/*`.
 - **The canonical resource is the deployment's own origin, not a fixed
-  production URL.** `src/oauth.js` derives it from the `APP_BASE_URL`
-  var (default `https://toolbox.txe.app`). This corrects the
+  production URL.** `src/oauth.js` derives it from the required
+  `APP_BASE_URL` var (parsed by `src/core/config.js`; there is no
+  default, and a deployment without it answers 500 on every request
+  instead of binding tokens to production, issue #80). This corrects the
   "canonical resource is the bare origin (`https://toolbox.txe.app`)"
   wording in the OAuth section above: the library also checks a
   token's audience against the actual request URL, so a pinned

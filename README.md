@@ -127,6 +127,20 @@ console instead. See
 
 ## Env
 
+Every var is listed and validated in `src/core/config.js`; the full
+table, with what production and staging set, is in
+[`docs/infrastructure.md`](docs/infrastructure.md#configuration).
+
+- `APP_BASE_URL` (**required**): this deployment's own origin, e.g.
+  `https://toolbox.txe.app`. Absolute links and the OAuth resource are
+  built from it. There is no fallback: without it, or with an invalid
+  value, the Worker answers 500 on every request and logs the
+  variable's name. The production and staging wrangler templates set
+  it; the local dev servers default it to `http://localhost:<port>`.
+- `ADMIN_EMAIL` (optional, Worker secret): the owner's email; that
+  account becomes admin at sign-in.
+- `AUTH_SENDER_EMAIL` (optional): From address for auth mail
+  (default `auth@txe.app`).
 - `USDA_API_KEY` (optional): enables USDA FoodData Central in
   `search_food`. Without it, search falls back to the foods cache + Open
   Food Facts (no key needed). Search results are cached in
@@ -144,7 +158,7 @@ src/worker.js           deployed Worker entry: the OAuth provider wrapping the a
 src/index.js            app entry for local dev/tests (REST routing + MCP endpoint)
 src/app.js              the application (routes, account API, MCP)
 src/oauth.js            OAuth 2.1 provider wiring + authorize/consent endpoint
-src/core/               auth, sessions, registry, db helpers, time (America/Denver), errors
+src/core/               config (every env var, validated), auth, sessions, registry, db helpers, time (America/Denver), errors
 src/tools/calories/     calories module (+ upstream providers)
 src/tools/tasks/        tasks module
 src/tools/maintenance/  maintenance module
