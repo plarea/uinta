@@ -126,13 +126,18 @@ test("PINNED: the exact set of public routes", async () => {
   ], "adding a public route is a deliberate, reviewed change to this list");
 });
 
-test("PINNED: GET /__test__/outbox is public ONLY when TEST_OUTBOX=1", async () => {
+test("PINNED: GET /__test__/outbox is public ONLY when TEST_OUTBOX=1 on a non-production origin", async () => {
   const off = await build();
   assert.ok(!off.app.routes.describe().some((r) => r.path === "/__test__/outbox"));
   const unset = await off.app.handle(new Request("http://test/__test__/outbox?email=a@example.com"));
   assert.equal(unset.status, 401, "without the var the path is just an unknown route");
 
-  const on = await build({ TEST_OUTBOX: "1" });
+  // TEST_OUTBOX=1 alone is not enough: the runtime guard (#55) keeps
+  // the route off on the production origin.
+  const prod = await build({ TEST_OUTBOX: "1", APP_BASE_URL: "https://toolbox.txe.app" });
+  assert.ok(!prod.app.routes.describe().some((r) => r.path === "/__test__/outbox"));
+
+  const on = await build({ TEST_OUTBOX: "1", APP_BASE_URL: "https://staging.toolbox.txe.app" });
   const publicRoutes = on.app.routes.describe().filter((r) => r.auth.includes("public"))
     .map((r) => `${r.method} ${r.path}`);
   assert.deepEqual(publicRoutes.filter((r) => r.includes("outbox")), ["GET /__test__/outbox"]);

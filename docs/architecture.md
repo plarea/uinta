@@ -9,7 +9,8 @@ endpoint, and pick up where they left off.
 ## Shape: modular monolith, not microservices
 
 - One Cloudflare Worker, one MCP endpoint (`POST /mcp`), one REST API
-  (`/api/v1/...`), one D1 (SQLite) database.
+  (`/api/v1/...`), one D1 (SQLite) database, one KV namespace (OAuth
+  grants only).
 - Tools are **modules** in `src/tools/<key>/`. Each module registers:
   - a list of MCP tools (name, terse description, input schema, handler), and
   - a list of REST routes implementing the same operations.
@@ -37,21 +38,95 @@ The key design constraint is that Toolbox be cheap for an agent to use:
 - Responses are plain data in the contract shapes — no envelopes beyond
   what the contracts specify.
 
-## Request flow
+## Entry points and request flow
 
-1. Every request is matched to one entry of the route table in
-   `src/app.js` (`src/core/routes.js`), which declares its auth class
-   (`public`, `session`, `data`, `admin`). Data-plane requests (REST
-   modules and MCP) resolve the bearer through `authenticate()` in
-   `src/core/auth.js` (or an OAuth token with the `toolbox` scope).
-2. The registry (`src/core/registry.js`) checks which modules that user
-   has enabled (`core_user_tools`).
-3. REST: the router matches the path against enabled modules' routes.
-   MCP: `tools/list` is built from enabled modules only; `tools/call`
-   dispatches to the owning module's handler, or errors if that module
-   is not enabled for the user.
-4. Handlers receive a context `{ db, user, env, foodProviders }` and
-   return `{ status, body }`. All data access is scoped by `user.id`.
+There are two entry points over the same application:
+
+- `src/worker.js` is the **deployed** Worker entry (`wrangler.toml`
+  `main`). It wraps the app with the OAuth 2.1 provider
+  (`@cloudflare/workers-oauth-provider`, wired in `src/oauth.js`) and
+  also carries the daily `scheduled` handler (see "Platform services").
+  The provider package imports `cloudflare:workers`, so only this entry
+  can run in the Workers runtime alone.
+- `src/index.js` is the **app-only** entry (`createApp()` in
+  `src/app.js`) used by `npm run dev` and most tests. It has no OAuth
+  wrapper. `npm run dev:full` serves the real `src/worker.js` locally
+  (with an in-memory KV) for provider-path checks.
+
+Inside the deployed Worker a request takes one of two paths:
+
+```
+                       +-> /mcp -----> OAuth provider (src/oauth.js)
+request -> src/worker.js|                 accepts an OAuth access token or a
+                       |                 tb_ token (resolveExternalToken), else
+                       |                 answers the RFC 9728 401 challenge;
+                       |                 then the API handler -> app
+                       +-> everything -> default handler -> app (src/app.js)
+                          else            /oauth/authorize is handled in
+                                          src/oauth.js; the rest is the app
+```
+
+1. **Authenticate.** Every request is matched to exactly one entry of
+   the route table in `src/app.js` (`src/core/routes.js`), and the
+   route's declared auth class decides which credentials may reach it:
+   `public` (none), `session` (the browser session cookie only, plus the
+   `X-Toolbox-Page` header on writes), `data` (a `tb_` token, or an
+   OAuth access token with the `toolbox` scope issued for this
+   deployment) or `admin` (a session whose user is an admin). Bearer and
+   OAuth credentials are data-plane only: `/mcp`, the module REST routes
+   and the read endpoints. On `/mcp` the provider has already
+   authenticated the caller and `src/oauth.js` has checked the scope.
+   Why the provider fronts only `/mcp` is explained in
+   `docs/tenancy-and-auth.md`.
+2. **Observe.** Authenticated requests run inside one observability
+   wrapper in `src/app.js` that stamps a request id into every JSON
+   error, enforces the kill switches (service pause, per-user daily
+   call cap) and writes a request-log row.
+3. **Enablement.** The registry (`src/core/registry.js`) resolves which
+   modules this user may use: their `core_user_tools` rows, further
+   narrowed by feature flags named `module:<key>`. Every surface reads
+   enablement through that one place.
+4. **Dispatch.** REST: the router matches the path against enabled
+   modules' routes (a disabled module's route is `404
+   tool_not_enabled`). MCP: `tools/list` is built from enabled modules
+   only; `tools/call` dispatches to the owning module's handler, or
+   errors if that module is not enabled.
+5. **Handle.** Handlers receive a context `{ db, user, env,
+   foodProviders }` and return `{ status, body }`. All data access is
+   scoped by `user.id`.
+
+Admin (`/admin`, `/api/v1/admin/*`) is REST and a session-gated page
+only. It is never exposed over MCP, and non-admins get `404` on every
+admin surface.
+
+## Platform services
+
+Core infrastructure in `src/core/`, always on, no module registration:
+
+- **Sign-in and sessions**: magic links, browser sessions and OAuth
+  (`magic-links.js`, `sessions.js`, `oauth.js`; see
+  `docs/tenancy-and-auth.md`).
+- **Observability and admin**: per-request log rows (metadata only,
+  never bodies or token material), daily usage rollups, an owner page
+  and API, and the kill switches (`signups_enabled`, `service_paused`,
+  `daily_call_cap`). A daily Cron Trigger (production only) runs the
+  rollup and prunes log rows older than 90 days (`observability.js`,
+  `admin.js`, `admin-page.js`).
+- **Entitlements**: signups are open or invite-only; the admin batch
+  invite flow lives in `invites.js`.
+- **Feature flags**: D1-backed flags with user, group and percentage
+  targeting (`flags.js`), administered by the owner only. A flag named
+  `module:<key>` gates that module per user.
+- **Account self-service**: account pages, session management, and
+  account deletion with a full data cascade, including OAuth KV grants
+  (`account.js`).
+
+## Tenancy and tokens
+
+Every user-data table carries `user_id` and every query is scoped by
+it; cross-tenant access is indistinguishable from absence. Only SHA-256
+hashes of API tokens, magic-link tokens, invite tokens and session
+tokens are stored. See `docs/tenancy-and-auth.md`.
 
 ## Storage
 
@@ -68,7 +143,24 @@ UTC.
 
 ## Deployment
 
-One Worker with a custom-domain route (`toolbox.txe.app`) and one D1
-binding (`DB`). GitHub Actions deploys on push to `main` (or manually):
-D1 migrations are applied first, then `wrangler deploy`. See the README
-for required secrets and `wrangler.toml` for the config.
+Two isolated deployments of the same code, both on Cloudflare, with
+resources declared in Terraform (`infra/`) and code and migrations
+shipped by wrangler:
+
+- **Production**: Worker `toolbox` on `toolbox.txe.app`, D1 `toolbox`
+  (binding `DB`), KV `toolbox-oauth` (binding `OAUTH_KV`), the email
+  sending binding (`EMAIL`), and a daily Cron Trigger.
+- **Staging**: Worker `toolbox-staging` on `staging.toolbox.txe.app`
+  behind Cloudflare Access, with its own D1 `toolbox-staging` and KV
+  `toolbox-oauth-staging`, no cron, and a test outbox so a smoke suite
+  can run the real magic-link login.
+
+One GitHub Actions workflow (`.github/workflows/deploy.yml`) is the
+only path to production: verify (tests), Terraform apply when infra
+inputs changed, deploy to staging, run the smoke suite against staging
+(`scripts/smoke.mjs`), then promote the same commit to production. D1
+migrations run before each Worker deploy. The committed `wrangler.toml`
+carries placeholder ids for local dev only; CI renders the real config
+from `wrangler.toml.template` / `wrangler.staging.toml.template` with
+ids from Terraform state. Details, secrets and bootstrap steps:
+`docs/infrastructure.md`.
