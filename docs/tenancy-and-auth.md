@@ -101,7 +101,7 @@ data flows through the authenticated endpoints).
   (`{ "error": { "code": "unauthorized", "message": "..." } }`).
 - Tokens can be revoked by setting `revoked_at`.
 - Tokens may expire: `core_api_tokens.expires_at` (migration
-  `0013_token_expiry.sql`) is nullable, `NULL` meaning never (every
+  `0016_token_expiry.sql`) is nullable, `NULL` meaning never (every
   token minted before the migration). `authenticate()` refuses a token
   whose `expires_at` is at or before now, with the same `401
   invalid token` as an unknown or revoked one. The OAuth provider's

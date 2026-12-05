@@ -206,7 +206,7 @@ test("parseTokenExpiry: null when absent", () => {
   assert.equal(parseTokenExpiry({ expires_in_days: null, expires_at: null }), null);
 });
 
-test("migration 0013 adds a nullable expires_at; pre-existing rows stay NULL", async () => {
+test("migration 0016 adds a nullable expires_at; pre-existing rows stay NULL", async () => {
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);
   const cols = await all(db, "PRAGMA table_info(core_api_tokens)");
