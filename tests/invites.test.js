@@ -162,8 +162,10 @@ test("a revoked or expired invite is left as it was by magic-link signup (#147)"
   assert.equal((await client.req("PATCH", "/api/v1/admin/settings", {
     session: adminSession, body: { signups_enabled: true } })).status, 200);
 
-  await magicLinkVerify(app, stub, "rev@example.com");
-  await magicLinkVerify(app, stub, "exp@example.com");
+  // Both sign-ins must succeed (signups are open), or the spend step
+  // is never reached and the assertion below would pass vacuously.
+  assert.equal((await magicLinkVerify(app, stub, "rev@example.com")).status, 200);
+  assert.equal((await magicLinkVerify(app, stub, "exp@example.com")).status, 200);
   const rows = await all(db, "SELECT email, accepted_at, revoked_at FROM core_invites WHERE email IN ('rev@example.com','exp@example.com') ORDER BY email");
   assert.ok(rows.every((r) => r.accepted_at === null), "neither dead invite is marked accepted");
 });
