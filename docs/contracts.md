@@ -399,6 +399,13 @@ follow in creation order.
       "created_at": "2026-12-05T19:39:02.623Z",
       "updated_at": "2026-12-05T19:39:02.623Z",
       "deleted_at": null
+    },
+    {
+      "id": "dd857f2b-e9fb-4b57-bfd9-c9abbfe5d05a",
+      "name": "Errands",
+      "created_at": "2026-12-05T19:39:02.622Z",
+      "updated_at": "2026-12-05T19:39:02.622Z",
+      "deleted_at": null
     }
   ],
   "next_cursor": null

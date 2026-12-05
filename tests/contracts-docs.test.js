@@ -37,9 +37,10 @@ function docExamples() {
 
 // Does `real` have the structure of the documented `example`? Object
 // keys must be identical (recursively); primitives must have the same
-// type and the same null-ness; arrays must both be empty or both
-// non-empty, and EVERY element on either side must match the first
-// element of the other (so a missing field on any item fails).
+// type and the same null-ness; arrays must have the same length (the
+// scenario is deterministic, so a trimmed example is drift), and EVERY
+// element on either side must match the first element of the other (so
+// a missing field on any item fails).
 function matches(example, real, path = "$") {
   const fail = (why) => { throw new assert.AssertionError({ message: `${path}: ${why}` }); };
   if (example === null || real === null) {
@@ -48,7 +49,7 @@ function matches(example, real, path = "$") {
   }
   if (Array.isArray(example) || Array.isArray(real)) {
     if (!Array.isArray(example) || !Array.isArray(real)) fail("array vs non-array");
-    if ((example.length === 0) !== (real.length === 0)) fail("one array is empty and the other is not");
+    if (example.length !== real.length) fail(`documented array has ${example.length} element(s), the real one ${real.length}`);
     for (const [i, r] of real.entries()) matches(example[0], r, `${path}[real ${i}]`);
     for (const [i, e] of example.entries()) matches(e, real[0], `${path}[doc ${i}]`);
     return;
@@ -196,4 +197,10 @@ test("the guard catches drift: the stale /api/v1/tools example and a missing fie
   second.overdue.push({ ...second.overdue[0] });
   delete second.overdue[1].asset_name;
   assert.throws(() => matches(due, second));
+  // A trimmed example (one list where the real response has two) is caught.
+  const lists = real["tasks/list_lists"].response;
+  assert.ok(lists.lists.length >= 2, "the scenario lists the Inbox and the list it created");
+  const trimmed = structuredClone(lists);
+  trimmed.lists.pop();
+  assert.throws(() => matches(trimmed, lists), /documented array has 1 element/);
 });
