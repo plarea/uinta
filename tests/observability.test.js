@@ -12,7 +12,9 @@
 //     /health; signups_enabled=false refuses new accounts at verify
 //     but existing users still sign in;
 //   - the daily job rolls yesterday into core_usage_daily (idempotent,
-//     unauthenticated rows excluded) and prunes rows older than 90 days;
+//     unauthenticated rows excluded) and prunes rows older than 90 days,
+//     plus retention pruning for sessions, magic links, the test outbox,
+//     and dead invites (issue #52);
 //   - /admin page: session-gated, admin only, 404 for everyone else.
 
 import { test } from "node:test";
@@ -428,6 +430,75 @@ test("daily job: rollup is idempotent, excludes unauthenticated, prunes >90d", a
   const remaining = await logRows(db);
   assert.ok(!remaining.some((r) => r.name === "GET /api/v1/old"), "rows older than 90 days are pruned");
   assert.ok(remaining.some((r) => r.name === "GET /api/v1/tools"), "recent rows survive the prune");
+});
+
+test("daily job: retention pruning for sessions, magic links, outbox, invites (fixed now)", async () => {
+  const { db, users } = await setup();
+  const NOW = new Date("2026-06-15T12:00:00.000Z");
+  const ago = (days) => new Date(NOW.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
+  const ahead = (days) => new Date(NOW.getTime() + days * 24 * 60 * 60 * 1000).toISOString();
+
+  // core_sessions: 30-day grace after expiry or revocation.
+  const seedSession = (id, { created, expires, revoked = null }) =>
+    run(db, "INSERT INTO core_sessions (id, user_id, token_hash, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?)",
+      id, users.a.id, `hash-${id}`, created, expires, revoked);
+  await seedSession("s-live", { created: ago(1), expires: ahead(29) });
+  await seedSession("s-expired-recent", { created: ago(40), expires: ago(10) });
+  await seedSession("s-expired-old", { created: ago(70), expires: ago(40) });
+  await seedSession("s-revoked-recent", { created: ago(20), expires: ahead(10), revoked: ago(5) });
+  await seedSession("s-revoked-old", { created: ago(40), expires: ahead(10), revoked: ago(31) });
+
+  // core_magic_links: deleted 7 days after creation.
+  const seedLink = (id, created) =>
+    run(db, "INSERT INTO core_magic_links (id, email, token_hash, created_at, expires_at, request_ip) VALUES (?, ?, ?, ?, ?, ?)",
+      id, "someone@example.com", `hash-${id}`, created, created, "203.0.113.7");
+  await seedLink("m-fresh", ago(1));
+  await seedLink("m-inside", ago(6));
+  await seedLink("m-old", ago(8));
+
+  // core_test_outbox: deleted 1 day after creation.
+  const seedOutbox = (id, created) =>
+    run(db, "INSERT INTO core_test_outbox (id, to_email, subject, body, created_at) VALUES (?, ?, ?, ?, ?)",
+      id, "smoke@example.com", "Sign in", "link", created);
+  await seedOutbox("o-fresh", ago(0.5));
+  await seedOutbox("o-old", ago(2));
+
+  // core_invites: 90 days after revocation, or 90 days after expiry when
+  // never accepted. Accepted invites are kept (account provenance).
+  const seedInvite = (id, { created, expires, accepted = null, revoked = null }) =>
+    run(db, `INSERT INTO core_invites (id, email, token_hash, created_by, created_at, expires_at, accepted_at, accepted_user_id, revoked_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, "invitee@example.com", `hash-${id}`, users.a.id, created, expires, accepted, accepted ? users.b.id : null, revoked);
+  await seedInvite("i-pending", { created: ago(5), expires: ahead(25) });
+  await seedInvite("i-expired-recent", { created: ago(40), expires: ago(10) });
+  await seedInvite("i-expired-old", { created: ago(130), expires: ago(100) });
+  await seedInvite("i-revoked-recent", { created: ago(20), expires: ahead(10), revoked: ago(10) });
+  await seedInvite("i-revoked-old", { created: ago(120), expires: ago(90), revoked: ago(95) });
+  await seedInvite("i-accepted-old", { created: ago(130), expires: ago(100), accepted: ago(120) });
+
+  const ids = async (table) => (await all(db, `SELECT id FROM ${table} ORDER BY id`)).map((r) => r.id);
+
+  const result = await runDailyMaintenance(db, NOW);
+  assert.equal(result.pruned_sessions, 2);
+  assert.equal(result.pruned_magic_links, 1);
+  assert.equal(result.pruned_test_outbox, 1);
+  assert.equal(result.pruned_invites, 2);
+
+  assert.deepEqual(await ids("core_sessions"), ["s-expired-recent", "s-live", "s-revoked-recent"]);
+  assert.deepEqual(await ids("core_magic_links"), ["m-fresh", "m-inside"]);
+  assert.deepEqual(await ids("core_test_outbox"), ["o-fresh"]);
+  assert.deepEqual(await ids("core_invites"), ["i-accepted-old", "i-expired-recent", "i-pending", "i-revoked-recent"]);
+
+  // Idempotent: a second run at the same `now` deletes nothing more.
+  const again = await runDailyMaintenance(db, NOW);
+  assert.equal(again.pruned_sessions, 0);
+  assert.equal(again.pruned_magic_links, 0);
+  assert.equal(again.pruned_test_outbox, 0);
+  assert.equal(again.pruned_invites, 0);
+  assert.deepEqual(await ids("core_sessions"), ["s-expired-recent", "s-live", "s-revoked-recent"]);
+  assert.deepEqual(await ids("core_magic_links"), ["m-fresh", "m-inside"]);
+  assert.deepEqual(await ids("core_test_outbox"), ["o-fresh"]);
+  assert.deepEqual(await ids("core_invites"), ["i-accepted-old", "i-expired-recent", "i-pending", "i-revoked-recent"]);
 });
 
 test("/admin page: admin session renders; non-admin and anonymous get 404", async () => {
