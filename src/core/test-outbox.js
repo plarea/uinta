@@ -2,7 +2,8 @@
 // email flows deterministically testable.
 //
 // Real email delivery cannot be asserted in CI, so on staging — and
-// ONLY where the TEST_OUTBOX=1 var is set — the mail senders
+// ONLY where the TEST_OUTBOX=1 var is set AND APP_BASE_URL is a staging
+// or local origin (never production; see testOutboxEnabled) — the mail senders
 // (core/magic-links.js, core/invites.js) additionally store a copy of
 // each outgoing message in core_test_outbox, and the app registers
 // GET /__test__/outbox?email=<addr> returning the latest message for
@@ -20,8 +21,37 @@
 import { first, run } from "./db.js";
 import { badRequest, jsonResponse, notFound } from "./errors.js";
 
+// Origins where the outbox may be enabled: the staging deployment, plus
+// loopback hosts for local dev (src/local/server-full.js, the smoke
+// suite). Anything else — in particular the production origin, or an
+// unset APP_BASE_URL — keeps the outbox off even when TEST_OUTBOX=1.
+export const STAGING_ORIGIN = "https://staging.toolbox.txe.app";
+const LOCAL_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+export function isNonProductionOrigin(value) {
+  if (typeof value !== "string" || !value.trim()) return false;
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    return false;
+  }
+  // Credentials in the URL, or anything beyond a bare origin (path
+  // other than "/", query, fragment), is not a deliberate staging/local
+  // config; refuse rather than guess.
+  if (url.username || url.password || url.search || url.hash) return false;
+  if (url.pathname !== "/") return false;
+  if (url.origin === STAGING_ORIGIN) return true;
+  return (url.protocol === "http:" || url.protocol === "https:")
+    && LOCAL_HOSTNAMES.has(url.hostname);
+}
+
+// Runtime guard (issue #55): the production wrangler template forbids
+// TEST_OUTBOX, but a dashboard var or `wrangler secret put` bypasses
+// the template. The outbox exposes every magic link, so it is also
+// gated on an explicitly non-production APP_BASE_URL (allowlist above).
 export function testOutboxEnabled(env) {
-  return env?.TEST_OUTBOX === "1";
+  return env?.TEST_OUTBOX === "1" && isNonProductionOrigin(env?.APP_BASE_URL);
 }
 
 // Store one outgoing message. Called by the mail senders only when

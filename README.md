@@ -52,20 +52,31 @@ after release. The spec is public too — see [`docs/`](docs/).
   connects and what it should tell its human. Also served at
   <https://toolbox.txe.app/docs> (summary: `/llms.txt`).
 - [`docs/architecture.md`](docs/architecture.md) — modular monolith,
-  token-minimal design, request flow, storage, deployment shape.
+  token-minimal design, entry points and request flow (including the
+  OAuth wrapper), platform services, storage, deployment shape.
 - [`docs/contracts.md`](docs/contracts.md) — the full MCP/REST contracts
-  for core + calories, including invariants.
+  for core + calories, including invariants. Tasks and maintenance do
+  not have contract documents yet; their tools and routes are listed in
+  the module catalog of [`docs/agents.md`](docs/agents.md), and the code
+  in `src/tools/` is the source of truth.
 - [`docs/tenancy-and-auth.md`](docs/tenancy-and-auth.md) — tenancy rules,
   tool enablement, magic-link sign-in, browser sessions, and OAuth 2.1.
 - [`docs/infrastructure.md`](docs/infrastructure.md) — the Cloudflare
-  resources, how to bootstrap them, and how to re-run setup safely.
+  resources, Terraform, the deploy pipeline, and the staging lane
+  (including its Cloudflare Access setup).
+- [`AGENTS.md`](AGENTS.md) — instructions for coding agents (and humans)
+  contributing to this repo: commands, layout, invariants, how to add a
+  module, definition of done.
+- [`docs/history/`](docs/history/) — archived builder hand-off reports
+  and specs. Point-in-time records, not current docs.
 
 ## Run locally (no dependencies, Node >= 22)
 
 ```sh
-npm test          # 161 tests: contracts, tenant isolation, registry/auth, magic links, module enablement, sessions, OAuth, tasks, maintenance, observability, account UX, invites, docs
+npm test          # the full suite: contracts, tenant isolation, auth, OAuth, modules, observability, docs drift, ...
 npm run seed      # creates ./toolbox-dev.db, prints local dev tokens
-npm run dev       # http://localhost:8787 (PORT / TOOLBOX_DB overridable)
+npm run dev       # http://localhost:8787 (PORT / TOOLBOX_DB overridable); the app without the OAuth wrapper
+npm run dev:full  # the deployed entry (OAuth provider included) locally; see scripts/smoke.mjs
 ```
 
 Example:
@@ -131,15 +142,21 @@ src/tools/calories/     calories module (+ upstream providers)
 src/tools/tasks/        tasks module
 src/tools/maintenance/  maintenance module
 src/tools/expenses/     stub (registered, not implemented)
-src/local/              node:sqlite D1 adapter, in-memory KV stub, dev server, seed script
-migrations/             D1 migrations (core_ plus per-module prefixed tables)
+src/local/              node:sqlite D1 adapter, in-memory KV stub, dev servers, seed script
+migrations/             D1 migrations (core_ plus per-module prefixed tables); append-only
 tests/                  node:test suites
 docs/                   agents guide, architecture, contracts, tenancy/auth, infrastructure
+docs/history/           archived builder reports and specs (point-in-time, not current)
+AGENTS.md               contributor instructions for coding agents (CLAUDE.md points to it)
 scripts/build-docs.mjs  regenerates src/core/agents-guide-content.js from docs/agents.md (the served guide's single source of truth; a test fails if they drift)
-infra/                  Terraform: D1 + KV resources, shared R2 state backend
-scripts/terraform-import.sh  idempotent one-time import of the existing D1/KV into Terraform state
-.github/workflows/      CI (tests on PR/push) + Deploy (verify → Terraform → wrangler) + Terraform PR checks
+scripts/smoke.mjs       the staging smoke suite (`npm run smoke`), the production promotion gate
+scripts/render-wrangler.mjs  renders a wrangler config from a template (fails on unresolved placeholders or a forbidden string)
+scripts/staging-settings.sql  staging's asserted settings, applied on every staging deploy
+scripts/terraform-import.sh  idempotent one-time import of existing resources into Terraform state
+infra/                  Terraform: production + staging D1 and KV, shared R2 state backend
+.github/workflows/      CI (tests on PR/push) + Deploy (verify → Terraform → staging → smoke → production) + Terraform PR checks
 wrangler.toml           Worker route (toolbox.txe.app) + D1 and KV bindings (placeholder ids; local dev only — CI renders wrangler.toml.template with Terraform outputs)
+wrangler.toml.template, wrangler.staging.toml.template  the production and staging configs CI renders
 ```
 
 ## CI/CD
@@ -148,14 +165,19 @@ wrangler.toml           Worker route (toolbox.txe.app) + D1 and KV bindings (pla
   install, syntax check (no typechecker is configured; the codebase is
   plain ESM JavaScript with no build step), and the full test suite.
 - **Deploy** (`.github/workflows/deploy.yml`): on push to `main` or
-  manual dispatch — one pipeline with ordered jobs: **verify** (tests)
-  → **infra** (Terraform apply, only when `infra/**`,
-  `wrangler.toml.template`, `migrations/**`, or the workflow changed)
-  → **deploy** (renders `wrangler.toml` from `wrangler.toml.template`
-  using Terraform outputs, applies D1 migrations with
-  `wrangler d1 migrations apply toolbox --remote`, deploys the Worker
-  with the official `cloudflare/wrangler-action`, health-checks). A
-  failed infra job blocks the deploy; a skipped one does not.
+  manual dispatch — the only path to production, one pipeline with
+  ordered jobs: **verify** (tests) → **infra** (Terraform apply, only
+  when `infra/**`, either wrangler template, the import or render
+  scripts, or the workflow changed) → **deploy-staging** (render the
+  staging config, migrate and deploy `toolbox-staging`, health-check)
+  → **smoke** (`scripts/smoke.mjs` against
+  `https://staging.toolbox.txe.app`) → **deploy-production** (render
+  `wrangler.toml` from `wrangler.toml.template` using Terraform
+  outputs, apply D1 migrations, deploy the Worker with the official
+  `cloudflare/wrangler-action`, health-check), plus a **gate-check**
+  job that fails the run if the gate was silently skipped. A failed
+  infra job blocks the deploy; a skipped one does not. See
+  [`docs/infrastructure.md`](docs/infrastructure.md).
 - **Terraform plan checks** (`.github/workflows/terraform-plan.yml`):
   on PRs touching `infra/**` — credential-free `terraform fmt -check`,
   `init -backend=false`, and `validate` (no secrets, no state access).
@@ -168,6 +190,8 @@ wrangler.toml           Worker route (toolbox.txe.app) + D1 and KV bindings (pla
 | `CLOUDFLARE_ACCOUNT_ID` | The Cloudflare account ID that owns the Worker and D1 database |
 | `TF_STATE_R2_ACCESS_KEY_ID` | Access Key ID of the bucket-scoped R2 token for the shared `terraform-state` bucket (Terraform state backend only) |
 | `TF_STATE_R2_SECRET_ACCESS_KEY` | Secret Access Key of the same R2 token |
+| `CF_ACCESS_CLIENT_ID` | Client ID of the Cloudflare Access service token (`toolbox-staging-ci`) that lets the staging health check and smoke job through Access |
+| `CF_ACCESS_CLIENT_SECRET` | Client Secret of the same service token |
 
 These can be set at repository or organization level (organization
 level recommended — every project in the account shares the state
@@ -193,14 +217,17 @@ project in the account, each with its own state key (this project's is
 
 The existing production D1 database is adopted by one-time import
 (`scripts/terraform-import.sh`, run automatically by the Deploy
-workflow before apply) — never recreated. The `toolbox-oauth` KV
-namespace does not exist yet, so the import script skips it and the
-first apply creates it. The committed
+workflow before apply) — never recreated. The KV namespaces and the
+staging D1 are Terraform-native: the import script skips them when
+absent and the apply creates them. The committed
 `wrangler.toml` keeps placeholder ids for local dev; CI renders its
-own from `wrangler.toml.template` with the ids from Terraform state.
+own from `wrangler.toml.template` (production) or
+`wrangler.staging.toml.template` (staging) with the ids from Terraform
+state.
 Terraform owns resource creation only; wrangler owns code deploys and
-migrations; Cloudflare-managed email DNS is never in Terraform. Full
-details: [`docs/infrastructure.md`](docs/infrastructure.md).
+migrations; Cloudflare-managed email DNS is never in Terraform. Staging
+sits behind Cloudflare Access; its setup steps are in the infrastructure
+doc. Full details: [`docs/infrastructure.md`](docs/infrastructure.md).
 
 ## License
 

@@ -1,4 +1,4 @@
-// Tasks module: to-do lists and tasks (uinta issue #12, TASKS_SPEC.md).
+// Tasks module: to-do lists and tasks (uinta issue #12).
 // Follows the calories module's patterns exactly: every query scoped by
 // user_id with cross-tenant access returning 404, soft deletes via
 // deleted_at, the shared idempotency convention on creates, and REST/MCP
@@ -90,7 +90,7 @@ async function getListRow(db, userId, listId) {
 
 // The default list is the Inbox, identified by name. It is created lazily
 // the first time a task is created without a list_id, and by list_lists
-// if none exists. (Spec: TASKS_SPEC.md. Consequence: if a user renames
+// if none exists. (Consequence: if a user renames
 // their Inbox, a fresh Inbox appears on the next list_lists; the renamed
 // list keeps its tasks and stays fully usable.)
 async function ensureInbox(db, userId) {

@@ -3,7 +3,7 @@
 # resources into Terraform state.
 #
 # The D1 database `toolbox` was created before Terraform managed this
-# project's infrastructure (by the retired scripts/setup-infra.sh).
+# project's infrastructure (by a since-retired setup script).
 # Terraform must adopt it, never recreate it: recreating it would
 # orphan all production data. The KV namespace `toolbox-oauth` does not
 # exist yet (verified 2026-12-04 — the Dec 4 Setup run died before
