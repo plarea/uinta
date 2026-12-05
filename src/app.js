@@ -60,7 +60,7 @@
 // carries its request_id so a failure can be quoted and found.
 
 import { authenticate, listUserTokens, mintToken, parseTokenExpiry, revokeUserToken, userForGrantProps } from "./core/auth.js";
-import { MAX_MCP_BATCH, negotiateProtocolVersion, SERVER_VERSION } from "./core/version.js";
+import { negotiateProtocolVersion, SERVER_VERSION } from "./core/version.js";
 import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
@@ -700,43 +700,18 @@ async function finalizeError(response, obs) {
 
 async function handleMcp(ctx, request, obs) {
   if (request.method !== "POST") throw new HttpError(400, "validation_error", "MCP endpoint requires POST");
-  const body = await readJson(request);
-  if (!Array.isArray(body)) {
-    if (!isJsonRpcMessage(body)) throw new HttpError(400, "validation_error", "invalid JSON-RPC request");
-    if (obs) obs.name = body.method;
-    return handleMcpMessage(ctx, body, obs);
+  const msg = await readJson(request);
+  // JSON-RPC batches are deliberately not implemented (issue #70): one
+  // HTTP request is one call for the daily cap, the request log and
+  // retry safety, and no known client sends them (protocol 2025-06-18
+  // removed them). See docs/contracts.md.
+  if (Array.isArray(msg)) {
+    throw new HttpError(400, "validation_error", "JSON-RPC batches are not supported; send one message per request");
   }
-
-  // JSON-RPC batch (required to be accepted by protocol 2025-03-26,
-  // dropped from 2025-06-18 on; accepted for every supported version).
-  // Messages run in order. Notifications and other 202s add no entry;
-  // an all-notification batch is a bare 202. A malformed member gets
-  // its own invalid-request entry rather than failing the batch.
-  if (body.length === 0) throw new HttpError(400, "validation_error", "empty JSON-RPC batch");
-  if (body.length > MAX_MCP_BATCH) {
-    throw new HttpError(400, "validation_error", `a JSON-RPC batch holds at most ${MAX_MCP_BATCH} messages`);
+  if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    throw new HttpError(400, "validation_error", "invalid JSON-RPC request");
   }
-  if (obs) obs.name = "batch";
-  const entries = [];
-  for (const msg of body) {
-    if (!isJsonRpcMessage(msg)) {
-      entries.push({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid JSON-RPC request" } });
-      continue;
-    }
-    const res = await handleMcpMessage(ctx, msg, null);
-    if (res.status === 202) continue;
-    entries.push(await res.json());
-  }
-  return entries.length === 0 ? new Response(null, { status: 202 }) : jsonResponse(200, entries);
-}
-
-function isJsonRpcMessage(msg) {
-  return Boolean(msg) && typeof msg === "object" && msg.jsonrpc === "2.0" && typeof msg.method === "string";
-}
-
-// One JSON-RPC message. `obs` is the request-log record for a single
-// message, or null inside a batch (the batch is logged as one request).
-async function handleMcpMessage(ctx, msg, obs) {
+  if (obs) obs.name = msg.method;
   const reply = (result) => jsonResponse(200, { jsonrpc: "2.0", id: msg.id ?? null, result });
   const rpcError = (code, message) => {
     // JSON-RPC errors ride an HTTP 200; record them on obs so the

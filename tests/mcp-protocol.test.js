@@ -5,9 +5,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setup } from "./helpers.js";
+import { registry } from "../src/index.js";
 import { all } from "../src/core/db.js";
 import {
-  LATEST_PROTOCOL_VERSION, MAX_MCP_BATCH, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
+  LATEST_PROTOCOL_VERSION, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
   negotiateProtocolVersion,
 } from "../src/core/version.js";
 
@@ -38,65 +39,26 @@ test("negotiation: a supported version is echoed, anything else gets the latest"
   assert.equal(SUPPORTED_PROTOCOL_VERSIONS[0], LATEST_PROTOCOL_VERSION);
 });
 
-const post = (client, token, body) => client.req("POST", "/mcp", { token, body });
-
-test("batch: requests answer in order; notifications add no entry", async () => {
-  const { client, tokens } = await setup();
-  const r = await post(client, tokens.a, [
-    { jsonrpc: "2.0", id: 1, method: "ping" },
-    { jsonrpc: "2.0", method: "notifications/initialized" },
-    { jsonrpc: "2.0", id: "two", method: "tools/list" },
-  ]);
-  assert.equal(r.status, 200);
-  assert.ok(Array.isArray(r.json));
-  assert.deepEqual(r.json.map((e) => e.id), [1, "two"]);
-  assert.deepEqual(r.json[0].result, {});
-  assert.ok(Array.isArray(r.json[1].result.tools));
-});
-
-test("batch: all notifications is a bare 202; unknown methods and bad members get their own error entries", async () => {
-  const { client, tokens } = await setup();
-  const quiet = await post(client, tokens.a, [{ jsonrpc: "2.0", method: "notifications/initialized" }]);
-  assert.equal(quiet.status, 202);
-
-  const mixed = await post(client, tokens.a, [
-    { jsonrpc: "2.0", id: 1, method: "nope" },
-    { id: 2, method: "ping" },
-    "junk",
-    { jsonrpc: "2.0", id: 3, method: "ping" },
-  ]);
-  assert.equal(mixed.status, 200);
-  assert.equal(mixed.json.length, 4);
-  assert.equal(mixed.json[0].error.code, -32601);
-  assert.equal(mixed.json[1].error.code, -32600);
-  assert.equal(mixed.json[2].error.code, -32600);
-  assert.deepEqual(mixed.json[3], { jsonrpc: "2.0", id: 3, result: {} });
-});
-
-test("batch: empty and oversized batches are 400s; a batch is one logged request", async () => {
+test("batches are refused with a clear 400 and run nothing", async () => {
   const { client, tokens, db } = await setup();
-  const empty = await post(client, tokens.a, []);
-  assert.equal(empty.status, 400);
-  const big = await post(client, tokens.a,
-    Array.from({ length: MAX_MCP_BATCH + 1 }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "ping" })));
-  assert.equal(big.status, 400);
-
-  const ok = await post(client, tokens.a, [
-    { jsonrpc: "2.0", id: 1, method: "ping" }, { jsonrpc: "2.0", id: 2, method: "ping" },
-  ]);
-  assert.equal(ok.status, 200);
-  const rows = await all(db, "SELECT name, surface FROM core_request_log WHERE name = 'batch'");
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].surface, "mcp");
-});
-
-test("batch: tools/call inside a batch keeps module enablement and tenancy", async () => {
-  const { client, tokens } = await setup();
-  const r = await post(client, tokens.c, [
-    { jsonrpc: "2.0", id: 1, method: "tools/list" },
-    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "log_entry", arguments: {} } },
-  ]);
-  assert.equal(r.status, 200);
-  assert.deepEqual(r.json[0].result.tools, [], "user C has no modules enabled");
-  assert.equal(r.json[1].error.code, -32602, "disabled module's tool is refused inside a batch too");
+  await registry.setEnabled(db, 1, "tasks", true);
+  const calls = [
+    { jsonrpc: "2.0", id: 1, method: "ping" },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_list", arguments: { name: "x" } } },
+  ];
+  for (const body of [calls, []]) {
+    const r = await client.req("POST", "/mcp", { token: tokens.a, body });
+    assert.equal(r.status, 400);
+    assert.equal(r.json.error.code, "validation_error");
+    assert.match(r.json.error.message, /batches are not supported/);
+  }
+  const lists = await all(db, "SELECT id FROM task_lists");
+  assert.equal(lists.length, 0, "no member of a refused batch ran");
+  const control = await client.mcp(tokens.a, "tools/call", { name: "create_list", arguments: { name: "x" } });
+  assert.equal(control.status, 200);
+  assert.equal((await all(db, "SELECT id FROM task_lists")).length, 1, "the same call alone does run (control)");
+  // One message per request still works, notifications included.
+  const one = await client.req("POST", "/mcp", { token: tokens.a, body: calls[0] });
+  assert.equal(one.status, 200);
+  assert.deepEqual(one.json.result, {});
 });

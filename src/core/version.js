@@ -7,8 +7,9 @@ export const SERVER_VERSION = "0.1.0";
 
 // Newest first. The first entry is what a client is offered when it
 // asks for a version this server does not know. Each is spoken with
-// the same tools-only surface; JSON-RPC batches (required by
-// 2025-03-26, removed from 2025-06-18) are accepted for all of them.
+// the same tools-only surface. JSON-RPC batches (which 2025-03-26
+// requires servers to receive, and 2025-06-18 removed) are NOT
+// implemented for any of them; see handleMcp in src/app.js.
 export const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
   "2025-11-25",
   "2025-06-18",
@@ -26,6 +27,3 @@ export function negotiateProtocolVersion(requested) {
     ? requested
     : LATEST_PROTOCOL_VERSION;
 }
-
-// Most messages accepted in one JSON-RPC batch.
-export const MAX_MCP_BATCH = 20;

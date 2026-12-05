@@ -120,13 +120,12 @@ Protocol versions and batches (`src/core/version.js`):
   (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) is echoed
   back; anything else, or a missing value, gets the latest supported
   one (`2025-11-25`) and the client decides whether to continue.
-- JSON-RPC batches (a JSON array body, up to 20 messages) are accepted
-  for every version, because `2025-03-26` requires servers to receive
-  them even though later revisions dropped them. Responses come back in
-  order as one array; notifications add no entry, and a batch of only
-  notifications is a bare `202`. A malformed member gets its own
-  `-32600` entry. An empty or oversized batch is a `400`. A batch counts
-  as one request for the daily call cap and the request log.
+- JSON-RPC **batches are not supported**: an array body is a `400
+  validation_error` and nothing in it runs. Protocol `2025-03-26` has
+  servers receive batches and `2025-06-18` removed them; this server
+  stays on one message per HTTP request so that each request is one
+  call for the daily cap, one row in the request log and one unit for
+  retries. No known client sends batches. Send one message per `POST`.
 - The service version in `/health` and `serverInfo.version` is one
   constant, `SERVER_VERSION`, pinned to `package.json` by a test.
 
