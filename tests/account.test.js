@@ -16,9 +16,10 @@ import { setup } from "./helpers.js";
 import { createUser, sha256Hex } from "../src/core/auth.js";
 import { createSession, validateNextPath } from "../src/core/sessions.js";
 import { createMemoryKv } from "../src/local/kv-stub.js";
-import { all, run } from "../src/core/db.js";
+import { all, first, run } from "../src/core/db.js";
 import { TOOLBOX_CSS } from "../src/core/page-style.js";
 import { PAGE_ASSETS } from "../src/core/page-assets-content.js";
+import { deleteUserAccount, USER_DATA_TABLES, USER_DATA_TABLES_ALLOWLIST } from "../src/core/account.js";
 
 async function raw(app, method, path, { headers = {}, body } = {}) {
   const init = { method, headers: { ...headers } };
@@ -302,4 +303,132 @@ test("token last_used_at: stamped on use, null before", async () => {
   assert.equal(after.status, 200);
   const list = await raw(app, "GET", "/api/v1/tokens", { headers: bearerOf(tokens.a) });
   assert.ok(list.json.tokens.find((t) => t.id === fresh.id).last_used_at, "fresh token stamped after use");
+});
+
+// --- H2 (#40): child-first ordering, atomic batch, schema guard ---
+
+// Seed one row for `userId` in EVERY table that carries a user_id
+// column, including child rows (task_items, maint_tasks,
+// maint_records, maint_mileage_readings) whose parents are also
+// seeded — the shape that used to 500 account deletion.
+async function seedEveryUserTable(db, userId, tag) {
+  const now = new Date().toISOString();
+  const uuid = () => crypto.randomUUID();
+  await run(db, `INSERT INTO cal_entries (id, user_id, date, occurred_at, meal, description,
+    quantity, serving_label, kcal, protein_g, carbs_g, fat_g, source, created_at)
+    VALUES (?, ?, '2026-12-01', ?, 'snack', ?, 1, '1 item', 100, 1, 1, 1, 'manual', ?)`,
+    uuid(), userId, now, tag, now);
+  await run(db, "INSERT INTO cal_weights (user_id, date, weight_lb, created_at, updated_at) VALUES (?, '2026-12-01', 180, ?, ?)", userId, now, now);
+  await run(db, "INSERT INTO cal_settings (user_id, target_kcal) VALUES (?, 2000)", userId);
+  await run(db, `INSERT INTO cal_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
+    VALUES (?, 'log_entry', ?, 'h', 200, '{}', ?)`, userId, `k-${tag}`, now);
+  const listId = uuid();
+  await run(db, "INSERT INTO task_lists (id, user_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", listId, userId, tag, now, now);
+  await run(db, `INSERT INTO task_items (id, user_id, list_id, title, position, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 0, ?, ?)`, uuid(), userId, listId, tag, now, now);
+  await run(db, `INSERT INTO task_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
+    VALUES (?, 'create_task', ?, 'h', 200, '{}', ?)`, userId, `k-${tag}`, now);
+  const assetId = uuid();
+  const maintTaskId = uuid();
+  await run(db, "INSERT INTO maint_assets (id, user_id, name, type, created_at, updated_at) VALUES (?, ?, ?, 'home', ?, ?)", assetId, userId, tag, now, now);
+  await run(db, `INSERT INTO maint_tasks (id, user_id, asset_id, title, interval_value, interval_unit, next_due, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 6, 'month', '2027-01-01', ?, ?)`, maintTaskId, userId, assetId, tag, now, now);
+  await run(db, `INSERT INTO maint_records (id, user_id, asset_id, task_id, title, performed_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, '2026-12-01', ?, ?)`, uuid(), userId, assetId, maintTaskId, tag, now, now);
+  await run(db, `INSERT INTO maint_mileage_readings (id, user_id, asset_id, reading, recorded_on, created_at)
+    VALUES (?, ?, ?, 1000, '2026-12-01', ?)`, uuid(), userId, assetId, now);
+  await run(db, `INSERT INTO maint_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
+    VALUES (?, 'create_asset', ?, 'h', 200, '{}', ?)`, userId, `k-${tag}`, now);
+  await run(db, `INSERT INTO core_api_tokens (id, user_id, token_hash, label, created_at)
+    VALUES (?, ?, ?, 'seed', ?)`, uuid(), userId, `hash-${tag}`, now);
+  await run(db, `INSERT INTO core_sessions (id, user_id, token_hash, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?)`, uuid(), userId, `sess-${tag}`, now, now);
+  await run(db, "INSERT OR IGNORE INTO core_user_tools (user_id, tool_key, enabled) VALUES (?, 'tasks', 1)", userId);
+  await run(db, `INSERT INTO core_request_log (request_id, ts, user_id, surface, name, status, duration_ms)
+    VALUES (?, ?, ?, 'rest', 'GET /seed', 200, 1)`, uuid(), now, userId);
+  await run(db, `INSERT INTO core_usage_daily (date, user_id, surface, name, calls, errors)
+    VALUES ('2026-12-01', ?, 'rest', 'GET /seed', 1, 0)`, userId);
+  // Shared flag + group; per-user membership and user target.
+  await run(db, "INSERT OR IGNORE INTO core_flags (id, key, description, default_enabled, created_at, updated_at) VALUES (9001, 'seed-flag', NULL, 0, ?, ?)", now, now);
+  await run(db, "INSERT OR IGNORE INTO core_groups (id, name, created_at) VALUES (9001, 'seed-group', ?)", now);
+  await run(db, "INSERT OR IGNORE INTO core_group_members (group_id, user_id) VALUES (9001, ?)", userId);
+  await run(db, `INSERT INTO core_flag_targets (flag_id, target_type, user_id, enabled, created_at)
+    VALUES (9001, 'user', ?, 1, ?)`, userId, now);
+}
+
+const countUserRows = async (db, table, userId) =>
+  (await all(db, `SELECT COUNT(*) AS n FROM ${table} WHERE user_id = ?`, userId))[0].n;
+
+test("H2: deletion succeeds with child rows in every user table and removes only that user", async () => {
+  const { db, users } = await setup();
+  const A = users.a.id;
+  const B = users.b.id;
+  await run(db, "UPDATE core_users SET email = 'a@example.com' WHERE id = ?", A);
+  await run(db, "UPDATE core_users SET email = 'b@example.com' WHERE id = ?", B);
+  await seedEveryUserTable(db, A, "a-full");
+  await seedEveryUserTable(db, B, "b-full");
+  const now = new Date().toISOString();
+  await run(db, `INSERT INTO core_magic_links (id, email, token_hash, created_at, expires_at, request_ip)
+    VALUES (?, 'a@example.com', 'ml-a', ?, ?, NULL)`, crypto.randomUUID(), now, now);
+
+  const bCountsBefore = {};
+  for (const table of USER_DATA_TABLES) bCountsBefore[table] = await countUserRows(db, table, B);
+  for (const table of USER_DATA_TABLES) {
+    assert.ok(bCountsBefore[table] >= 1, `seed covers ${table}`);
+  }
+
+  const userRow = await first(db, "SELECT id, email FROM core_users WHERE id = ?", A);
+  const result = await deleteUserAccount(db, {}, userRow);
+  assert.equal(result.oauthKeysDeleted, 0);
+
+  for (const table of USER_DATA_TABLES) {
+    assert.equal(await countUserRows(db, table, A), 0, `${table} empty for A`);
+    assert.equal(await countUserRows(db, table, B), bCountsBefore[table], `${table} untouched for B`);
+  }
+  assert.equal((await all(db, "SELECT COUNT(*) AS n FROM core_users WHERE id = ?", A))[0].n, 0);
+  assert.equal((await all(db, "SELECT COUNT(*) AS n FROM core_magic_links WHERE email = 'a@example.com'"))[0].n, 0);
+  // The shared flag and group themselves survive; only A's links went.
+  assert.equal((await all(db, "SELECT COUNT(*) AS n FROM core_groups WHERE id = 9001"))[0].n, 1);
+  assert.equal((await all(db, "SELECT COUNT(*) AS n FROM core_flags WHERE id = 9001"))[0].n, 1);
+});
+
+test("H2: deletion is atomic — a failing statement mid-batch deletes nothing", async () => {
+  const { db, users } = await setup();
+  const A = users.a.id;
+  await run(db, "UPDATE core_users SET email = 'a@example.com' WHERE id = ?", A);
+  await seedEveryUserTable(db, A, "a-atomic");
+
+  const failingDb = {
+    prepare: (sql) => db.prepare(sql),
+    batch: (statements) => db.batch([
+      ...statements,
+      db.prepare("DELETE FROM table_that_does_not_exist WHERE user_id = ?").bind(A),
+    ]),
+  };
+  const userRow = await first(db, "SELECT id, email FROM core_users WHERE id = ?", A);
+  await assert.rejects(() => deleteUserAccount(failingDb, {}, userRow));
+
+  assert.equal((await all(db, "SELECT COUNT(*) AS n FROM core_users WHERE id = ?", A))[0].n, 1);
+  for (const table of ["cal_entries", "task_items", "task_lists", "maint_records", "maint_assets", "core_flag_targets"]) {
+    assert.ok(await countUserRows(db, table, A) >= 1, `${table} survived the rolled-back deletion`);
+  }
+});
+
+test("H2: schema guard — every table with a user_id column is deleted or allowlisted", async () => {
+  const { db } = await setup();
+  const raw = db._raw;
+  const tables = raw.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+  ).all().map((r) => r.name);
+  const withUserId = tables.filter((name) =>
+    raw.prepare(`PRAGMA table_info(${name})`).all().some((c) => c.name === "user_id"));
+  assert.ok(withUserId.length > 0, "guard found user_id tables");
+  const covered = new Set([...USER_DATA_TABLES, ...USER_DATA_TABLES_ALLOWLIST]);
+  for (const name of withUserId) {
+    assert.ok(covered.has(name), `${name} has a user_id column but is in neither USER_DATA_TABLES nor the allowlist`);
+  }
+  // And the delete list names only real tables.
+  for (const name of USER_DATA_TABLES) {
+    assert.ok(tables.includes(name), `USER_DATA_TABLES names missing table ${name}`);
+  }
 });

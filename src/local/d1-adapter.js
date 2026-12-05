@@ -34,6 +34,26 @@ export function createLocalDb(path = ":memory:") {
   return {
     prepare: (sql) => new Statement(raw, sql),
     exec: (sql) => raw.exec(sql),
+    // D1 batch semantics: every statement runs in a single transaction
+    // that rolls back in full if any statement fails.
+    batch: async (statements) => {
+      raw.exec("BEGIN");
+      try {
+        const results = [];
+        for (const st of statements) {
+          const info = raw.prepare(st.sql).run(...st.args);
+          results.push({
+            success: true,
+            meta: { last_row_id: Number(info.lastInsertRowid), changes: info.changes },
+          });
+        }
+        raw.exec("COMMIT");
+        return results;
+      } catch (err) {
+        raw.exec("ROLLBACK");
+        throw err;
+      }
+    },
     close: () => raw.close(),
     _raw: raw,
   };
