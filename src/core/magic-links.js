@@ -136,7 +136,15 @@ If you did not request it, you can ignore this email.</p>
   }
 }
 
-async function countSince(db, column, value, sinceIso) {
+// Columns countSince may filter on. The column name is interpolated
+// into the SQL (identifiers cannot be bound), so it is checked against
+// this allowlist and anything else throws (issue #90).
+const COUNT_SINCE_COLUMNS = new Set(["email", "request_ip"]);
+
+export async function countSince(db, column, value, sinceIso) {
+  if (!COUNT_SINCE_COLUMNS.has(column)) {
+    throw new Error(`countSince: column not allowed: ${String(column)}`);
+  }
   if (value === null || value === undefined) return 0;
   const rows = await all(
     db,
