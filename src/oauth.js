@@ -228,6 +228,13 @@ async function handleAuthorizeShow(request, env, helpers) {
     return Response.redirect(to.toString(), 302);
   }
   const details = await helpers.describeConsent(authRequest);
+  // First seen (#88): a dynamically registered client records when it
+  // registered. A CIMD client has no registration (its identity is the
+  // domain it publishes), and looking it up would refetch its document.
+  if (!details.clientDomain) {
+    const client = await helpers.lookupClient(authRequest.clientId);
+    details.registeredAt = client?.registrationDate ? client.registrationDate * 1000 : null;
+  }
   const enabledNames = (await registry.enabledKeys(env.DB, resolved.user.id))
     .map((key) => registry.get(key)?.name ?? key);
   const tx = await helpers.beginConsent(authRequest);
@@ -272,6 +279,20 @@ async function handleAuthorizeDecision(request, env, helpers) {
   return new Response(null, { status: 302, headers });
 }
 
+// "First seen" line for a self-registered client (#88). Anyone can
+// register a client with any name, so how long ago it appeared is a
+// useful signal: a brand-new client with a familiar name is the
+// social-engineering case. Only the date is shown; nothing is a clock
+// read at render time except the "recently" flag.
+const NEW_CLIENT_MS = 24 * 60 * 60 * 1000;
+export function registrationNotice(registeredAtMs, now = Date.now()) {
+  if (!registeredAtMs) return "";
+  const date = new Date(registeredAtMs).toISOString().slice(0, 10);
+  const recent = now - registeredAtMs < NEW_CLIENT_MS;
+  return `<p>This app first registered with Toolbox on <strong>${escapeHtml(date)}</strong> (UTC).${
+    recent ? " <strong>That was less than a day ago.</strong> Only continue if you just set it up yourself." : ""}</p>`;
+}
+
 function consentPageHtml(details, handle, user, enabledNames) {
   // Every client-derived string is escaped: client names and scopes
   // come from DCR/CIMD metadata, which anyone can register.
@@ -297,6 +318,9 @@ function consentPageHtml(details, handle, user, enabledNames) {
     ? `Published by <strong>${escapeHtml(details.clientDomain)}</strong>.`
     : "This app registered itself; its name is not verified."}
 Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
+<p>Full redirect address, check it is where you expect:
+<code style="overflow-wrap: anywhere;">${escapeHtml(details.redirectUri)}</code></p>
+${registrationNotice(details.registeredAt)}
 ${details.redirectIsLoopback ? `<p><strong>This sends access to an app on your own computer.</strong>
 Continue only if you just started signing in from it.</p>` : ""}
 <p>You are signed in as <strong>${escapeHtml(user.email ?? user.name ?? "")}</strong>.
