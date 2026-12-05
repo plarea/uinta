@@ -209,6 +209,8 @@ bundle dry run, the migration guard). Claude reads their results with
 `gh pr checks` and spends its effort on what they cannot see: logic
 bugs, `AGENTS.md` invariants, missing or non-deterministic tests, and
 standards drift. Findings are inline comments plus one summary comment.
+The job runs the action in agent mode (no `track_progress`): the prompt
+is used as written and the action's own progress comment is not added.
 
 - **Secret**: the repository (or plarea org) secret `CLAUDE_TOKEN`, an
   OAuth token created with `claude setup-token`.
@@ -219,8 +221,12 @@ standards drift. Findings are inline comments plus one summary comment.
   skips them by default).
 - **Read-only**: the tool allowlist permits file reads, the `gh pr`
   subcommands view, diff, checks and comment, and `git` diff, log and
-  show. It cannot run `npm` or `node`, so PR code never executes beside
-  the token. The job holds `pull-requests: write` for comments and
+  show. The action defaults to `--permission-mode auto`, where a
+  classifier can approve commands outside the allowlist, so the workflow
+  sets `--permission-mode dontAsk` (deny anything not allowlisted) and
+  disallows the edit tools. Claude cannot run `npm` or `node`, so PR code
+  never executes beside the token. Keep both flags when editing
+  `claude_args`. The job holds `pull-requests: write` for comments and
   `checks: read`.
 - **Auth path**: `github_token` is passed instead of the Claude GitHub
   App, so the job needs no `id-token` permission and does not depend on

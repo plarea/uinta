@@ -14,9 +14,14 @@ name: Claude review
 #   - Fork PRs are skipped by the action (allow_fork_prs defaults to
 #     false) and Dependabot runs get no repository secrets, so both
 #     are skipped here rather than failing.
-#   - The tool allowlist is read-only. Claude cannot run npm or node,
-#     so PR code never executes next to the token; CI already
-#     executes it without that secret.
+#   - The tool allowlist is read-only and enforced: the action defaults
+#     to `--permission-mode auto`, where a classifier may approve
+#     commands outside the allowlist, so claude_args sets
+#     `--permission-mode dontAsk` (deny anything not allowlisted) and
+#     disallows the edit tools. Claude cannot run npm or node, so PR
+#     code never executes next to the token; CI already executes it
+#     without that secret. After changing claude_args, check a run's
+#     log shows a non-allowlisted command being denied.
 #   - The token is passed to the one step that needs it, and
 #     github_token (not the Claude GitHub App) is used so the job needs
 #     no `id-token` permission and works on the PR that adds it.
@@ -109,7 +114,6 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          track_progress: true
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
@@ -217,4 +221,6 @@ jobs:
             --fallback-model claude-sonnet-5-5
             --effort high
             --max-turns ${{ steps.size.outputs.turns }}
+            --permission-mode dontAsk
+            --disallowedTools "Edit,MultiEdit,Write,NotebookEdit"
             --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr comment:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
