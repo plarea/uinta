@@ -180,7 +180,7 @@ jobs:
                to say "needs owner review"; flag it if missing. Workflow
                changes: actions pinned to full SHAs, least-privilege
                `permissions`, secrets scoped to the step that needs
-               them, no untrusted `${{ }}` interpolated into `run:`.
+               them, and no untrusted expression interpolated into `run:` text.
             5. **PR hygiene**: the description says what changed, how it
                was tested and any follow-ups, and links the issue.
 
