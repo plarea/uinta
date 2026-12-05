@@ -521,6 +521,10 @@ export const caloriesModule = {
   name: "Calories",
   description: "Log meals, search foods, and track calories and weight against daily targets.",
   implemented: true,
+  // User-data tables this module owns (A5, #58), deleted with the
+  // account. The shared foods cache is deliberately absent: it holds
+  // public nutrition data, not user data.
+  userTables: ["cal_entries", "cal_weights", "cal_settings", "cal_idempotency"],
   mcpTools: TOOLS,
   routes: ROUTES,
 };

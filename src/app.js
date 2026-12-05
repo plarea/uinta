@@ -220,7 +220,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // Account self-service (core/account.js owns the sub-routes).
     { method: "*", path: "/api/v1/account/*", auth: SESSION,
       handler: async ({ request, url, user }) =>
-        handleAccountEndpoints(db, env, request, url, user, await currentSessionId(request, user)) },
+        handleAccountEndpoints(db, env, request, url, user, await currentSessionId(request, user), registry) },
     { method: "PATCH", path: "/api/v1/modules", auth: SESSION,
       handler: async ({ request, user }) => {
         const body = await readJson(request);

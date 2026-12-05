@@ -703,6 +703,10 @@ export const maintenanceModule = {
   name: "Maintenance",
   description: "Maintenance reminders for your home, vehicles, and equipment.",
   implemented: true,
+  // User-data tables this module owns (A5, #58), CHILD-FIRST: records
+  // and mileage readings reference assets, and records also reference
+  // maintenance tasks; foreign keys are enforced.
+  userTables: ["maint_records", "maint_mileage_readings", "maint_tasks", "maint_assets", "maint_idempotency"],
   mcpTools: TOOLS,
   routes: ROUTES,
 };
