@@ -56,7 +56,7 @@ async function signIn(h, email, { next, acceptJson = false } = {}) {
   const mail = h.sent[h.sent.length - 1];
   const token = /token=(ml_[0-9a-f]+)/.exec(mail.text ?? mail.html)[1];
   const headers = acceptJson ? { accept: "application/json" } : {};
-  return req(h.app, "GET", `/auth/verify?token=${token}`, { headers });
+  return req(h.app, "POST", "/auth/verify", { body: { token }, headers });
 }
 
 test("validateNextPath: only allowlisted same-origin paths survive", () => {
@@ -167,14 +167,15 @@ test("cookie auth: PATCH requires the X-Toolbox-Page header (CSRF guard)", async
   assert.equal((await after.json()).modules.find((m) => m.key === "tasks").enabled, true, "change persisted");
 });
 
-test("bearer auth on the account endpoints is unchanged (no page header needed)", async () => {
+test("bearer tokens read modules but cannot change them (PATCH is session-only, issue #39)", async () => {
   const h = await harness();
   const user = await createUser(h.db, { name: "Bearer", email: "bearer@example.com" });
   const token = await issueToken(h.db, user.id, "test");
   const headers = { authorization: `Bearer ${token}` };
   assert.equal((await req(h.app, "GET", "/api/v1/modules", { headers })).status, 200);
   const patch = await req(h.app, "PATCH", "/api/v1/modules", { headers, body: { key: "tasks", enabled: true } });
-  assert.equal(patch.status, 200);
+  assert.equal(patch.status, 401);
+  assert.equal((await patch.json()).error.code, "unauthorized");
 });
 
 test("tokens API: list shows no material, mint shows the token exactly once, revoke is idempotent", async () => {
@@ -185,7 +186,7 @@ test("tokens API: list shows no material, mint shows the token exactly once, rev
   const list1 = await (await req(h.app, "GET", "/api/v1/tokens", { headers: { cookie } })).json();
   assert.equal(list1.tokens.length, 1, "the magic-link token from sign-in is listed");
   for (const t of list1.tokens) {
-    assert.deepEqual(Object.keys(t).sort(), ["created_at", "id", "label", "last_used_at", "revoked_at"]);
+    assert.deepEqual(Object.keys(t).sort(), ["created_at", "expires_at", "id", "label", "last_used_at", "revoked_at"]);
     assert.equal(t.label, "magic-link");
     assert.equal(t.revoked_at, null);
   }

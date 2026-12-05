@@ -13,6 +13,7 @@
 
 import { batch, first } from "./db.js";
 import { jsonResponse, notFound } from "./errors.js";
+import { pageParams, nextCursor } from "./pagination.js";
 import { isAdmin } from "./observability.js";
 import {
   clearSessionCookieHeader, listUserSessions, revokeAllUserSessions, revokeUserSession,
@@ -32,7 +33,7 @@ const SESSION_PATH = /^\/api\/v1\/account\/sessions\/([^/]+)$/;
 // they are this user's data and the deletion promise is "all of it".
 export const CORE_USER_DATA_TABLES = [
   "core_api_tokens", "core_sessions", "core_user_tools",
-  "core_request_log", "core_usage_daily",
+  "core_request_log", "core_usage_daily", "core_usage_counter",
   // feature flags (issue #22): the user's group memberships and the
   // flag targets that name the user. Group/percent targets name no
   // user (user_id NULL) and are not this user's data.
@@ -157,11 +158,15 @@ export async function handleAccountEndpoints(db, env, request, url, user, curren
   }
 
   if (url.pathname === "/api/v1/account/sessions" && request.method === "GET") {
-    const sessions = (await listUserSessions(db, user.id)).map((s) => ({
+    const page = pageParams({
+      limit: url.searchParams.get("limit") ?? undefined,
+      cursor: url.searchParams.get("cursor") ?? undefined,
+    });
+    const sessions = (await listUserSessions(db, user.id, page)).map((s) => ({
       ...s,
       current: currentSessionId !== null && s.id === currentSessionId,
     }));
-    return jsonResponse(200, { sessions });
+    return jsonResponse(200, { sessions, next_cursor: nextCursor(sessions.length, page) });
   }
 
   if (url.pathname === "/api/v1/account/sessions/revoke-all" && request.method === "POST") {

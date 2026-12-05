@@ -9,9 +9,13 @@ contracts; the only changes are the Toolbox tenancy rules — see
 ## Conventions
 
 - Base: `https://<domain>/api/v1` (REST), `POST https://<domain>/mcp` (MCP, JSON-RPC 2.0).
-- Auth: every request requires `Authorization: Bearer <token>`. The
-  token identifies the user; there is no `user_id` in any body.
-  Unauthenticated requests return 401.
+- Auth: every module route and `/mcp` requires `Authorization: Bearer
+  <token>` (a `tb_` API token, or an OAuth access token with the
+  `toolbox` scope). The token identifies the user; there is no
+  `user_id` in any body. Unauthenticated requests return 401; an OAuth
+  token without the `toolbox` scope returns 403 `insufficient_scope`.
+  Account, token, module-toggle and admin endpoints take the browser
+  session only (docs/tenancy-and-auth.md).
 - Timezone: `America/Denver` for all day boundaries.
 - Dates: `date` is `YYYY-MM-DD` (local). Timestamps are RFC 3339 UTC.
 - Numbers: kcal is an integer >= 0. Macros are numbers >= 0 in grams,
@@ -49,6 +53,19 @@ contracts; the only changes are the Toolbox tenancy rules — see
   enums, numeric ranges, and `YYYY-MM-DD` date formats. Unknown
   arguments are rejected. The same violation produces the same
   message on REST and MCP.
+- Pagination (#78): every list operation is bounded. List operations
+  accept `limit` (default 50, maximum 200) and `cursor` (an opaque
+  string; pass back the previous response's `next_cursor` verbatim,
+  never construct one) and return `next_cursor` alongside the list:
+  non-null when the returned page is full (a full page may be
+  followed by one empty final page), null when the list is
+  exhausted. This applies to `list_lists`, `list_tasks`,
+  `list_assets`, and `get_asset_maintenance` (whose two lists share
+  one pagination window) on both surfaces, and to the core lists
+  (API tokens, account sessions, admin invites, admin flags) with
+  the same bounds. A `limit` outside 1–200 is rejected with 400
+  `validation_error` (MCP: `-32602`); an undecodable `cursor` is a
+  400 on both surfaces.
 - Soft delete: deletes are soft. Deleted entries never appear in totals,
   lists, or `undo_last` eligibility.
 - Enablement: a module's routes and tools exist only for users who have

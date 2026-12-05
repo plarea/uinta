@@ -136,8 +136,9 @@ async function requestMagicLink(app, stub, email) {
   return /token=(ml_[0-9a-f]+)/.exec(msg.text)[1];
 }
 
+// GET only shows the confirmation page (#44); POST redeems.
 function verify(app, token) {
-  return raw(app, "GET", `/auth/verify?token=${token}`, { headers: { accept: "application/json" } });
+  return raw(app, "POST", "/auth/verify", { headers: { accept: "application/json" }, body: { token } });
 }
 
 async function tokenUserId(db, apiToken) {
@@ -217,9 +218,10 @@ test("concurrent magic-link verify and invite accept for one email yield exactly
   await setSetting(db, "signups_enabled", "true");
   const admin = await createUser(db, { name: "Admin", email: "admin@example.com" });
   await run(db, "UPDATE core_users SET is_admin = 1 WHERE id = ?", admin.id);
-  const adminToken = await issueToken(db, admin.id, "test");
+  // The admin API is session-only (#39).
+  const { token: adminSession } = await createSession(db, admin.id);
   const inv = await client.req("POST", "/api/v1/admin/invites", {
-    token: adminToken, body: { emails: ["both@example.com"] },
+    session: `tb_session=${adminSession}`, body: { emails: ["both@example.com"] },
   });
   assert.equal(inv.status, 200);
   const inviteMsg = stub.sent.find((m) => m.subject === "You're invited to Toolbox");
@@ -354,8 +356,9 @@ async function mcpStatus(h, accessToken) {
   return res.status;
 }
 
+// A data-plane REST read (the account API is session-only since #39).
 async function restStatus(h, accessToken) {
-  const res = await h.call(new Request(`${BASE}/api/v1/account`, {
+  const res = await h.call(new Request(`${BASE}/api/v1/modules`, {
     headers: { authorization: `Bearer ${accessToken}` },
   }));
   return { status: res.status, json: res.status === 200 ? await res.json() : null };
@@ -405,9 +408,11 @@ test("reused id: a grant that survived account deletion is rejected for the next
   // The new account's own connection works and resolves to them.
   const mine = await connect(h, client, next);
   assert.equal(await mcpStatus(h, mine.access_token), 200);
+  // Only the new account has tasks enabled, so this proves whose data it is.
+  await registry.setEnabled(h.db, next.id, "tasks", true);
   const account = await restStatus(h, mine.access_token);
   assert.equal(account.status, 200);
-  assert.equal(account.json.email, "new@example.com");
+  assert.equal(account.json.modules.find((m) => m.key === "tasks").enabled, true);
 });
 
 // ---------- OAuth: legacy grants (no uid in props) ----------

@@ -27,6 +27,7 @@ register("../../tests/cloudflare-workers-hook.mjs", import.meta.url);
 
 // CIMD support is gated on this compatibility flag in the Workers
 // runtime; the library reads it off the global. Mirror it here.
+// @ts-expect-error — issue #63: the Workers runtime injects this global; the local full server mirrors it deliberately.
 globalThis.Cloudflare = { compatibilityFlags: { global_fetch_strictly_public: true } };
 
 const { createServer } = await import("node:http");
@@ -55,6 +56,7 @@ createServer(async (req, res) => {
   const body = chunks.length ? Buffer.concat(chunks) : undefined;
   const request = new Request(`http://localhost:${port}${req.url}`, {
     method: req.method,
+    // @ts-expect-error — issue #63: Node's IncomingHttpHeaders bridged to the Workers HeadersInit shape on purpose in the local dev server.
     headers: req.headers,
     body: ["GET", "HEAD"].includes(req.method) ? undefined : body,
   });

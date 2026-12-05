@@ -6,16 +6,24 @@
 //      in core_magic_links) and emails it. Rate limits: 5 links per
 //      email per hour, 20 per request IP per hour; over the limit the
 //      response is still the generic 200, but nothing is created/sent.
-//   GET /auth/verify?token=...       -> on success marks the link used,
-//      find-or-creates the user by email, and issues a normal API token
-//      (core/auth.js issueToken, label "magic-link") shown exactly once:
-//      an HTML page by default, or JSON when the request asks for JSON
-//      (Accept: application/json). authenticate() is unchanged: it only
-//      ever resolves token -> user, no matter how the token was issued.
-//      Verify ALSO creates a browser session (core/sessions.js) and
-//      sets its cookie, and — when the link was requested with a valid
-//      `next` continuation — redirects there instead of showing the
-//      token page.
+//   GET /auth/verify?token=...       -> VALIDATES the link WITHOUT claiming
+//      it and renders a "Continue signing in as <email>" page with a POST
+//      form (JSON clients get {ok, email} instead). Any number of GETs
+//      leave the link redeemable: mail scanners (Outlook Safe Links,
+//      Mimecast, ...) pre-fetch GET links, so GET must never consume
+//      the link or hand out a session. Mirrors GET /invite/<token>.
+//   POST /auth/verify { token }      -> claims the link atomically (single
+//      use), find-or-creates the user by email, and issues a normal API
+//      token (core/auth.js issueToken, label "magic-link") shown exactly
+//      once: an HTML page by default, or JSON when the request asks for
+//      JSON (Accept: application/json). The token is read from a form
+//      field (application/x-www-form-urlencoded, what the GET page
+//      posts) or a JSON body ({"token": "ml_..."}). authenticate() is
+//      unchanged: it only ever resolves token -> user, no matter how the
+//      token was issued. POST ALSO creates a browser session
+//      (core/sessions.js) and sets its cookie, and — when the link was
+//      requested with a valid `next` continuation — redirects there
+//      instead of showing the token page.
 //   POST /auth/magic-link accepts an optional `next` (same-origin
 //      allowlisted path, see sessions.js validateNextPath), stored on
 //      the row. It never changes the generic response.
@@ -25,7 +33,7 @@
 // to the console instead. The token NEVER appears in an API response.
 
 import { first, run, all } from "./db.js";
-import { findOrCreateUserByEmail, findUserByEmail, issueToken, sha256Hex } from "./auth.js";
+import { findOrCreateUserByEmail, findUserByEmail, mintToken, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
@@ -35,6 +43,9 @@ import { pageShell } from "./page-style.js";
 export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000;
 export const MAGIC_LINK_PER_EMAIL_PER_HOUR = 5;
 export const MAGIC_LINK_PER_IP_PER_HOUR = 20;
+// Tokens issued at sign-in (only ever when the token is displayed) are
+// not forever: they expire after this long.
+export const MAGIC_LINK_TOKEN_TTL_DAYS = 90;
 
 // Sender address for sign-in mail; overridable via env.AUTH_SENDER_EMAIL.
 export const FROM_EMAIL = "auth@txe.app";
@@ -64,7 +75,7 @@ export async function sendMagicLinkEmail(env, email, link, db = null) {
   const text = [
     "Sign in to Toolbox",
     "",
-    "Open this link to sign in and get your access token:",
+    "Open this link, then confirm to sign in:",
     "",
     link,
     "",
@@ -75,7 +86,7 @@ export async function sendMagicLinkEmail(env, email, link, db = null) {
   const html = `<!doctype html>
 <html><body style="font-family: system-ui, sans-serif; line-height: 1.5;">
 <h1 style="font-size: 1.25rem;">Sign in to Toolbox</h1>
-<p>Open this link to sign in and get your access token:</p>
+<p>Open this link, then confirm to sign in:</p>
 <p><a href="${escapeHtml(link)}">Sign in to Toolbox</a></p>
 <p>The link expires in 15 minutes and can only be used once.<br>
 If you did not request it, you can ignore this email.</p>
@@ -197,19 +208,109 @@ an account, sign in with the email address you used before.</p>`,
   }));
 }
 
-// GET /auth/verify handler (public, like /health). Returns an HTML page
-// by default, or JSON when the request asks for JSON. A brand-new user
-// gets the calories module enabled by default (registry.setEnabled) so
-// their first tools/list is not empty; an existing user's toggles are
-// never touched here.
-export async function handleMagicLinkVerify(db, request, registry, env = {}) {
-  const url = new URL(request.url);
-  const wantsJson = (request.headers.get("accept") ?? "").includes("application/json");
-  const token = url.searchParams.get("token") ?? "";
-  if (!token) return verifyErrorPage(wantsJson);
+// The pending (unused, unexpired) link row for a plaintext token, or
+// null for every unusable case (unknown, used, expired): the caller
+// shows one generic error for all of them (no oracle detail).
+async function pendingLinkForToken(db, token) {
+  if (!token) return null;
   const row = await first(db, "SELECT * FROM core_magic_links WHERE token_hash = ?", await sha256Hex(token));
+  if (!row || row.used_at !== null || row.expires_at <= new Date().toISOString()) return null;
+  return row;
+}
+
+function wantsJsonResponse(request) {
+  return (request.headers.get("accept") ?? "").includes("application/json");
+}
+
+// Verify pages carry a credential in the URL (GET) or mint one (POST):
+// never cache them, and never leak the URL as a Referer.
+function noStore(res) {
+  res.headers.set("cache-control", "no-store");
+  res.headers.set("referrer-policy", "no-referrer");
+  return res;
+}
+
+// GET /auth/verify handler (public, like /health). VALIDATES the link
+// without claiming it, so a mail scanner's pre-fetch (or any number of
+// GETs) leaves it redeemable; the claim happens on POST /auth/verify.
+// Renders a confirmation page with a POST form, or JSON ({ ok, email })
+// when the request asks for JSON.
+async function showMagicLinkConfirm(db, request) {
+  const url = new URL(request.url);
+  const wantsJson = wantsJsonResponse(request);
+  const token = url.searchParams.get("token") ?? "";
+  const row = await pendingLinkForToken(db, token);
+  if (!row) return noStore(verifyErrorPage(wantsJson));
+  if (wantsJson) {
+    return noStore(jsonResponse(200, {
+      ok: true,
+      email: row.email,
+      redeem: { method: "POST", path: "/auth/verify" },
+    }));
+  }
+  return noStore(htmlResponse(200, pageShell({
+    title: "Toolbox sign-in",
+    content: `
+<h1>Continue signing in</h1>
+<p>Sign in to Toolbox as <strong>${escapeHtml(row.email)}</strong>.</p>
+<form method="post" action="/auth/verify">
+<input type="hidden" name="token" value="${escapeHtml(token)}">
+<p><button class="primary" type="submit">Continue signing in as ${escapeHtml(row.email)}</button></p>
+</form>
+<p class="muted">This link expires in 15 minutes and can only be used once.
+If you did not request it, close this page.</p>`,
+  })));
+}
+
+// The token from a POST /auth/verify body: a form field (the GET page's
+// form) or JSON. Anything unreadable is just "no token".
+async function tokenFromBody(request) {
+  try {
+    const type = request.headers.get("content-type") ?? "";
+    if (type.includes("application/json")) {
+      const body = await request.json();
+      return typeof body?.token === "string" ? body.token : "";
+    }
+    const value = (await request.formData()).get("token");
+    return typeof value === "string" ? value : "";
+  } catch {
+    return "";
+  }
+}
+
+// Mint the sign-in API token for a response that DISPLAYS it (the JSON
+// response and the no-`next` token page). Never call this on a path
+// that does not show the plaintext.
+async function mintDisplayedToken(db, userId) {
+  const expiresAt = new Date(Date.now() + MAGIC_LINK_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const { token } = await mintToken(db, userId, "magic-link", { expiresAt });
+  return { token, expiresAt };
+}
+
+// POST /auth/verify handler (public; the link token is the credential).
+// Claims the link atomically, then signs the user in. Returns an HTML
+// page by default, or JSON when the request asks for JSON. A brand-new
+// user gets the calories module enabled by default (registry.setEnabled)
+// so their first tools/list is not empty; an existing user's toggles
+// are never touched here.
+async function handleMagicLinkRedeem(db, request, registry, env) {
+  return noStore(await redeemMagicLink(db, request, registry, env));
+}
+
+// Entry point for /auth/verify (public): GET validates and shows the
+// confirmation page, POST redeems. One export so the router needs only
+// a method check, not a second handler.
+export async function handleMagicLinkVerify(db, request, registry, env = {}) {
+  return request.method === "POST"
+    ? handleMagicLinkRedeem(db, request, registry, env)
+    : showMagicLinkConfirm(db, request);
+}
+
+async function redeemMagicLink(db, request, registry, env) {
+  const wantsJson = wantsJsonResponse(request);
+  const row = await pendingLinkForToken(db, await tokenFromBody(request));
+  if (!row) return verifyErrorPage(wantsJson);
   const nowIso = new Date().toISOString();
-  if (!row || row.used_at !== null || row.expires_at <= nowIso) return verifyErrorPage(wantsJson);
 
   // Single use: claim the link atomically; if someone else claimed it
   // first, the update touches no rows and the link is dead.
@@ -258,23 +359,23 @@ export async function handleMagicLinkVerify(db, request, registry, env = {}) {
   // it to admin at sign-in (covers both first creation and later
   // sign-ins after the var is set). No-op when the var is unset.
   user = await promoteAdminIfMatches(db, user, env);
-  const apiToken = await issueToken(db, user.id, "magic-link");
 
-  // Sign the browser in too: a session cookie lets the account pages
-  // (/connect, /tools) recognize this user without a pasted token. The
-  // API token above is still issued and shown exactly as before.
+  // Sign the browser in: a session cookie lets the account pages
+  // (/connect, /tools) recognize this user without a pasted token.
   const session = await createSession(db, user.id);
   const cookie = sessionCookieHeader(session.token);
 
   if (wantsJson) {
-    const res = jsonResponse(200, { ok: true, email: row.email, token: apiToken });
+    const { token: apiToken, expiresAt } = await mintDisplayedToken(db, user.id);
+    const res = jsonResponse(200, { ok: true, email: row.email, token: apiToken, expires_at: expiresAt });
     res.headers.set("set-cookie", cookie);
     return res;
   }
   // Continuation: if this link was requested with a `next`, send the
   // browser there (re-validated now; the session cookie is what the
-  // destination uses). The token page is skipped in that case — the
-  // destination page can mint/display tokens itself.
+  // destination uses). NO token is minted in that case: it would never
+  // be shown, leaving a live credential nobody holds. The destination
+  // page can mint one on demand.
   const next = validateNextPath(row.next);
   if (next) {
     return new Response(null, {
@@ -282,14 +383,17 @@ export async function handleMagicLinkVerify(db, request, registry, env = {}) {
       headers: { location: next, "set-cookie": cookie },
     });
   }
+  const { token: apiToken, expiresAt } = await mintDisplayedToken(db, user.id);
   const page = htmlResponse(200, pageShell({
     title: "Toolbox sign-in",
     content: `
 <h1>You are signed in</h1>
 <p>Signed in as <strong>${escapeHtml(row.email)}</strong>. Your Toolbox access token is:</p>
 <pre class="token-box">${escapeHtml(apiToken)}</pre>
-<p><strong>Copy this token now. It will not be shown again.</strong></p>
-<p><a href="/tools#token=${escapeHtml(apiToken)}">Choose your tools</a> —
+<p><strong>Copy this token now. It will not be shown again.</strong>
+It expires on ${escapeHtml(expiresAt.slice(0, 10))}; after that, request a new
+sign-in link or create a token on the tools page.</p>
+<p><a href="/tools">Choose your tools</a> —
 pick which Toolbox modules your assistant can use. The calories module is
 enabled for new accounts; you can turn modules on or off at any time.</p>
 <p>Add it to your assistant's configuration as the bearer token for the

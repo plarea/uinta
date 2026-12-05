@@ -1,0 +1,381 @@
+// Direct tests for the server-rendered page modules (issue #81):
+// page-style, landing, account, connect, tools, docs, admin, and the
+// test-outbox seam. These modules were previously reached only
+// indirectly through app-level routing tests; here each handler is
+// called directly, and — the point of the exercise — every
+// user-controlled string that reaches a page is seeded hostile and
+// asserted to come out escaped. Pages are tested as they are: a raw
+// (unescaped) hostile string in the output is a failure of this test,
+// i.e. a real XSS bug, not something to fix by editing expectations.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
+import { createUser, issueToken } from "../src/core/auth.js";
+import { createSession } from "../src/core/sessions.js";
+import { first, run } from "../src/core/db.js";
+import { registry } from "../src/index.js";
+import {
+  ASSET_VERSION, assetUrl, htmlPage, pageShell, scriptTag, siteHeader, TOOLBOX_CSS,
+} from "../src/core/page-style.js";
+import { handleLandingPage } from "../src/core/landing-page.js";
+import { handleAccountPage } from "../src/core/account-page.js";
+import { handleConnectPage } from "../src/core/connect-page.js";
+import { handleToolsPage } from "../src/core/tools-page.js";
+import { handleAdminPage } from "../src/core/admin-page.js";
+import { LLMS_TXT, handleDocsPage, handleLlmsTxt, renderMarkdown } from "../src/core/docs-page.js";
+import {
+  STAGING_ORIGIN, handleTestOutbox, isNonProductionOrigin, recordOutboxMessage, testOutboxEnabled,
+} from "../src/core/test-outbox.js";
+
+const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
+const BASE = "http://test";
+
+// Hostile strings and their exactly-escaped forms (the escaper maps
+// & < > " ' to &amp; &lt; &gt; &quot; &#39;).
+const XSS = `<script>alert("xss")</script>`;
+const XSS_ESCAPED = `&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;`;
+const ATTR = `"><svg onload=alert(1)>`;
+const ATTR_ESCAPED = `&quot;&gt;&lt;svg onload=alert(1)&gt;`;
+
+async function harness() {
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, MIGRATIONS);
+  return db;
+}
+
+// A user whose stored name/email are hostile. Seeded past validation
+// on purpose: the render layer must escape whatever is in the row.
+async function hostileUser(db, { admin = false, tag = "" } = {}) {
+  const user = await createUser(db, { name: "Victim", email: `victim${tag}@example.com` });
+  // Emails are unique (#48): `tag` keeps two hostile users apart.
+  const email = `${XSS}${tag}@example.com`;
+  await run(db, "UPDATE core_users SET name = ?, email = ?, is_admin = ? WHERE id = ?",
+    XSS, email, admin ? 1 : 0, user.id);
+  return { ...user, name: XSS, email, is_admin: admin ? 1 : 0 };
+}
+
+async function sessionRequest(db, userId, path) {
+  const { token } = await createSession(db, userId);
+  return new Request(`${BASE}${path}`, { headers: { cookie: `tb_session=${token}` } });
+}
+
+function assertEscaped(body, raw, escaped) {
+  assert.ok(body.includes(escaped), `escaped form present: ${escaped}`);
+  assert.ok(!body.includes(raw), `raw hostile string absent: ${raw}`);
+}
+
+// ---------- page-style ----------
+
+test("page-style: pageShell escapes the title and wires the versioned stylesheet", () => {
+  const html = pageShell({ title: XSS, content: "<p>body</p>" });
+  assert.ok(html.startsWith("<!doctype html>"));
+  assert.ok(html.includes(`<title>${XSS_ESCAPED}</title>`));
+  assert.ok(!html.includes(`<title>${XSS}</title>`));
+  assert.ok(html.includes(`href="${assetUrl("pages.css")}"`));
+  assert.ok(html.includes("<p>body</p>"), "content is trusted HTML and passes through");
+  assert.match(assetUrl("pages.css"), /^\/assets\/pages\.css\?v=[0-9a-f]{8}$/);
+  assert.match(ASSET_VERSION, /^[0-9a-f]{8}$/);
+  assert.equal(scriptTag("site.js"), `<script src="${assetUrl("site.js")}" defer></script>`);
+  assert.ok(TOOLBOX_CSS.includes("--accent: #3d5a80"), "the shared stylesheet is the design system");
+  const wide = pageShell({ title: "t", wide: true, content: "" });
+  assert.ok(wide.includes(`<body class="wide">`));
+});
+
+test("page-style: siteHeader variants (anonymous, user, admin, current page)", () => {
+  const anon = siteHeader();
+  assert.ok(anon.includes(`<a href="/">Sign in</a>`));
+  assert.ok(!anon.includes("/admin"));
+
+  const user = siteHeader({ user: { is_admin: 0 }, current: "tools" });
+  assert.ok(user.includes(`<a href="/account">Account</a>`));
+  assert.ok(user.includes(`<a href="/tools" aria-current="page">Modules &amp; tokens</a>`));
+  assert.ok(!user.includes(`<a href="/admin"`), "no admin link for non-admins");
+
+  const admin = siteHeader({ user: { is_admin: 1 }, current: "admin" });
+  assert.ok(admin.includes(`<a href="/admin" aria-current="page">Admin</a>`));
+});
+
+test("page-style: htmlPage wraps a body with status and HTML content type", async () => {
+  const res = htmlPage(418, "<p>teapot</p>");
+  assert.equal(res.status, 418);
+  assert.match(res.headers.get("content-type") ?? "", /text\/html/);
+  assert.equal(await res.text(), "<p>teapot</p>");
+});
+
+// ---------- landing page ----------
+
+test("landing: anonymous visitors get the sign-in form", async () => {
+  const db = await harness();
+  const res = await handleLandingPage(db, new Request(`${BASE}/`));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(body.includes(`<form id="signin">`));
+  assert.ok(!body.includes("Signed in as"));
+});
+
+test("landing: account-deleted notice renders; unknown notices do not", async () => {
+  const db = await harness();
+  const deleted = await (await handleLandingPage(db,
+    new Request(`${BASE}/?notice=account-deleted`))).text();
+  assert.ok(deleted.includes("Your account has been deleted."));
+  const other = await (await handleLandingPage(db,
+    new Request(`${BASE}/?notice=${encodeURIComponent(XSS)}`))).text();
+  assert.ok(!other.includes(XSS) && !other.includes("notice\">"), "no notice block for unknown values");
+});
+
+test("landing: signed-in user's email is escaped", async () => {
+  const db = await harness();
+  const user = await hostileUser(db);
+  const res = await handleLandingPage(db, await sessionRequest(db, user.id, "/"));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(body.includes("Signed in as"));
+  assertEscaped(body, user.email, `${XSS_ESCAPED}@example.com`);
+});
+
+// ---------- account page ----------
+
+test("account: anonymous visitors are redirected to the landing page", async () => {
+  const db = await harness();
+  const res = await handleAccountPage(db, new Request(`${BASE}/account`));
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get("location"), "/");
+});
+
+test("account: signed-in page renders tabs with the email escaped", async () => {
+  const db = await harness();
+  const user = await hostileUser(db);
+  const res = await handleAccountPage(db, await sessionRequest(db, user.id, "/account"));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  for (const tab of ["profile", "sessions", "billing", "delete"]) {
+    assert.ok(body.includes(`data-tab="${tab}"`), `tab ${tab} present`);
+  }
+  assertEscaped(body, user.email, `${XSS_ESCAPED}@example.com`);
+});
+
+// ---------- connect page ----------
+
+test("connect: signed-out visitors get the email form", async () => {
+  const db = await harness();
+  const res = await handleConnectPage(db, new Request(`${BASE}/connect`), registry);
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(body.includes("Sign in to Toolbox"));
+  assert.ok(body.includes(`<form id="signin">`));
+});
+
+test("connect: account view escapes the user email and token labels", async () => {
+  const db = await harness();
+  const user = await hostileUser(db);
+  await issueToken(db, user.id, XSS);
+  await registry.setEnabled(db, user.id, "calories", true);
+  const res = await handleConnectPage(db, await sessionRequest(db, user.id, "/connect"), registry);
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(body.includes("Your Toolbox account"));
+  assert.ok(body.includes("Your tools"), "module list renders");
+  assertEscaped(body, user.email, `${XSS_ESCAPED}@example.com`);
+  assertEscaped(body, XSS, XSS_ESCAPED);
+});
+
+// ---------- tools page ----------
+
+test("tools: public shell renders with and without a session", async () => {
+  const db = await harness();
+  const anon = await handleToolsPage(db, new Request(`${BASE}/tools`));
+  assert.equal(anon.status, 200);
+  const anonBody = await anon.text();
+  assert.ok(anonBody.includes("Choose your tools"));
+  assert.ok(anonBody.includes(`<a href="/">Sign in</a>`), "no user in the header when anonymous");
+
+  const user = await createUser(db, { name: "Tyler", email: "t@example.com" });
+  const signed = await handleToolsPage(db, await sessionRequest(db, user.id, "/tools"));
+  assert.equal(signed.status, 200);
+  const signedBody = await signed.text();
+  assert.ok(signedBody.includes(`<a href="/tools" aria-current="page">Modules &amp; tokens</a>`));
+
+  const bare = await handleToolsPage(null, null);
+  assert.equal(bare.status, 200, "the shell renders even with no db/request");
+});
+
+// ---------- docs page ----------
+
+test("docs: /docs renders the agent guide inside the shell; /llms.txt is plain text", async () => {
+  const res = handleDocsPage();
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(body.includes("<title>Toolbox — Agent guide</title>"));
+  assert.ok(body.includes("<h1>Toolbox — Agent Guide</h1>"), "guide markdown rendered to HTML");
+
+  const llms = handleLlmsTxt();
+  assert.equal(llms.status, 200);
+  assert.match(llms.headers.get("content-type") ?? "", /text\/plain/);
+  assert.equal(await llms.text(), LLMS_TXT);
+  assert.ok(LLMS_TXT.includes("https://toolbox.txe.app/mcp"));
+});
+
+test("docs: renderMarkdown escapes hostile content in every construct", () => {
+  assert.equal(renderMarkdown(`# Hello ${XSS}`), `<h1>Hello ${XSS_ESCAPED}</h1>`);
+  assert.equal(renderMarkdown(`a ${XSS} b`), `<p>a ${XSS_ESCAPED} b</p>`);
+  assert.equal(
+    renderMarkdown("```\n</pre>" + XSS + "\n```"),
+    `<pre>&lt;/pre&gt;${XSS_ESCAPED}</pre>`,
+    "fenced code cannot break out of the <pre>",
+  );
+  assert.equal(renderMarkdown("use `<b>bold</b>` here"),
+    "<p>use <code>&lt;b&gt;bold&lt;/b&gt;</code> here</p>");
+  assert.equal(renderMarkdown("- one\n- " + XSS), `<ul><li>one</li><li>${XSS_ESCAPED}</li></ul>`);
+  assert.equal(
+    renderMarkdown("| H |\n| - |\n| " + XSS + " |"),
+    `<table><thead><tr><th>H</th></tr></thead><tbody><tr><td>${XSS_ESCAPED}</td></tr></tbody></table>`,
+  );
+});
+
+test("docs: renderMarkdown inline formatting and links", () => {
+  assert.equal(renderMarkdown("**bold** and *em*"),
+    "<p><strong>bold</strong> and <em>em</em></p>");
+  assert.equal(renderMarkdown("[guide](https://example.com/docs)"),
+    `<p><a href="https://example.com/docs">guide</a></p>`);
+  assert.equal(renderMarkdown(`[${XSS}](https://example.com)`),
+    `<p><a href="https://example.com">${XSS_ESCAPED}</a></p>`,
+    "link labels are escaped");
+});
+
+// ---------- admin page ----------
+
+test("admin: signed-out and non-admin users get the plain 404 page", async () => {
+  const db = await harness();
+  const anon = await handleAdminPage(db, new Request(`${BASE}/admin`));
+  assert.equal(anon.status, 404);
+  assert.ok((await anon.text()).includes("Not found"));
+
+  const user = await createUser(db, { name: "Plain", email: "p@example.com" });
+  const nonAdmin = await handleAdminPage(db, await sessionRequest(db, user.id, "/admin"));
+  assert.equal(nonAdmin.status, 404);
+});
+
+test("admin: empty state renders for an admin", async () => {
+  const db = await harness();
+  const admin = await hostileUser(db, { admin: true });
+  const res = await handleAdminPage(db, await sessionRequest(db, admin.id, "/admin"));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(body.includes("Toolbox admin"));
+  assert.ok(body.includes("No errors in the last 30 days."));
+  assert.ok(body.includes("No invites yet."));
+  assert.ok(body.includes("No flags yet."));
+  assert.ok(body.includes("No groups yet."));
+  assertEscaped(body, admin.email, `${XSS_ESCAPED}@example.com`);
+});
+
+test("admin: seeded hostile data is escaped in every table", async () => {
+  const db = await harness();
+  const admin = await hostileUser(db, { admin: true, tag: "admin" });
+  const member = await hostileUser(db);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const futureIso = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+
+  // Invite: email, note, and the id (rendered inside data-* attributes).
+  await run(db, `INSERT INTO core_invites
+    (id, email, token_hash, note, created_by, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ATTR, XSS, "hash-1", XSS, admin.id, nowIso, futureIso);
+  // Error row: name, error_message, and the request_id prefix.
+  await run(db, `INSERT INTO core_request_log
+    (request_id, ts, user_id, surface, name, module, status, duration_ms, error_code, error_message)
+    VALUES (?, ?, ?, 'rest', ?, ?, 500, 5, 'boom', ?)`,
+    `${XSS}rest`, nowIso, admin.id, XSS, XSS, XSS);
+  // A usage row whose module name is hostile.
+  await run(db, `INSERT INTO core_request_log
+    (request_id, ts, user_id, surface, name, module, status, duration_ms)
+    VALUES ('req-ok', ?, ?, 'mcp', 'get_today', ?, 200, 5)`,
+    nowIso, admin.id, XSS);
+  // Flag + group + membership + a user target at the hostile member.
+  await run(db, `INSERT INTO core_flags (key, description, default_enabled, created_at, updated_at)
+    VALUES (?, ?, 0, ?, ?)`, XSS, XSS, nowIso, nowIso);
+  const flag = await first(db, "SELECT id FROM core_flags WHERE key = ?", XSS);
+  await run(db, `INSERT INTO core_groups (name, description, created_at) VALUES (?, ?, ?)`,
+    XSS, XSS, nowIso);
+  const group = await first(db, "SELECT id FROM core_groups WHERE name = ?", XSS);
+  await run(db, "INSERT INTO core_group_members (group_id, user_id) VALUES (?, ?)",
+    group.id, member.id);
+  await run(db, `INSERT INTO core_flag_targets
+    (flag_id, target_type, user_id, group_id, percent, enabled, created_at)
+    VALUES (?, 'user', ?, NULL, NULL, 1, ?)`, flag.id, member.id, nowIso);
+
+  const res = await handleAdminPage(db, await sessionRequest(db, admin.id, "/admin"));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assertEscaped(body, XSS, XSS_ESCAPED);
+  assertEscaped(body, ATTR, ATTR_ESCAPED);
+  assert.ok(!body.includes(member.email), "member email never appears raw");
+  assert.ok(body.includes(`${XSS_ESCAPED}@example.com`), "member email appears escaped");
+});
+
+// ---------- test outbox ----------
+
+test("test-outbox: origin allowlist (staging + loopback only)", () => {
+  assert.equal(STAGING_ORIGIN, "https://staging.toolbox.txe.app");
+  assert.equal(isNonProductionOrigin(STAGING_ORIGIN), true);
+  assert.equal(isNonProductionOrigin("http://localhost:8791"), true);
+  assert.equal(isNonProductionOrigin("http://127.0.0.1:8791"), true);
+  assert.equal(isNonProductionOrigin("https://toolbox.txe.app"), false, "production stays off");
+  assert.equal(isNonProductionOrigin("https://evil.example.com"), false);
+  assert.equal(isNonProductionOrigin("https://user:pass@localhost"), false, "credentials refused");
+  assert.equal(isNonProductionOrigin("http://localhost/some/path"), false, "paths refused");
+  assert.equal(isNonProductionOrigin("not a url"), false);
+  assert.equal(isNonProductionOrigin(""), false);
+  assert.equal(isNonProductionOrigin(undefined), false);
+  assert.equal(isNonProductionOrigin(null), false);
+});
+
+test("test-outbox: enabled only with TEST_OUTBOX=1 on a non-production origin", () => {
+  assert.equal(testOutboxEnabled({ TEST_OUTBOX: "1", APP_BASE_URL: STAGING_ORIGIN }), true);
+  assert.equal(testOutboxEnabled({ TEST_OUTBOX: "1", APP_BASE_URL: "https://toolbox.txe.app" }), false);
+  assert.equal(testOutboxEnabled({ TEST_OUTBOX: "0", APP_BASE_URL: STAGING_ORIGIN }), false);
+  assert.equal(testOutboxEnabled({ APP_BASE_URL: STAGING_ORIGIN }), false);
+  assert.equal(testOutboxEnabled({}), false);
+  assert.equal(testOutboxEnabled(undefined), false);
+});
+
+test("test-outbox: record + read back the latest message; errors for bad queries", async () => {
+  const db = await harness();
+  await recordOutboxMessage(db, { to: "user@example.com", subject: "Sign in", body: "link one" });
+  const res = await handleTestOutbox(db, new URL(`${BASE}/__test__/outbox?email=user@example.com`));
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type") ?? "", /application\/json/);
+  const got = await res.json();
+  assert.equal(got.to, "user@example.com");
+  assert.equal(got.subject, "Sign in");
+  assert.equal(got.body, "link one");
+
+  // The lookup trims and lowercases the query parameter.
+  const normalized = await handleTestOutbox(db,
+    new URL(`${BASE}/__test__/outbox?email=${encodeURIComponent("  USER@example.com ")}`));
+  assert.equal(normalized.status, 200);
+
+  // Latest stored message wins (separate address, seeded directly for
+  // distinct timestamps).
+  await run(db, `INSERT INTO core_test_outbox (id, to_email, subject, body, created_at)
+    VALUES ('m-old', 'multi@example.com', 'Old', 'old body', '2026-01-01T00:00:00.000Z')`);
+  await run(db, `INSERT INTO core_test_outbox (id, to_email, subject, body, created_at)
+    VALUES ('m-new', 'multi@example.com', 'New', 'new body', '2026-01-02T00:00:00.000Z')`);
+  const latest = await (await handleTestOutbox(db,
+    new URL(`${BASE}/__test__/outbox?email=multi@example.com`))).json();
+  assert.equal(latest.subject, "New");
+  assert.equal(latest.body, "new body");
+
+  await assert.rejects(
+    () => handleTestOutbox(db, new URL(`${BASE}/__test__/outbox`)),
+    (err) => err.status === 400,
+    "missing email is a 400",
+  );
+  await assert.rejects(
+    () => handleTestOutbox(db, new URL(`${BASE}/__test__/outbox?email=nobody@example.com`)),
+    (err) => err.status === 404 && err.code === "outbox_empty",
+    "an empty outbox is a 404 with the outbox_empty code",
+  );
+});

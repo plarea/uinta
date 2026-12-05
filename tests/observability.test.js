@@ -17,16 +17,19 @@
 //     and dead invites (issue #52);
 //   - /admin page: session-gated, admin only, 404 for everyone else.
 
-import { test } from "node:test";
+import { test, mock } from "node:test";
 import assert from "node:assert/strict";
-import { setup, RITZ } from "./helpers.js";
+import { sessionCookie, setup, RITZ } from "./helpers.js";
 import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
-import { createApp } from "../src/index.js";
+import { createApp, registry } from "../src/index.js";
 import { createUser, issueToken } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { all, first, run } from "../src/core/db.js";
 import { addDays, denverDate, denverDayRangeUtc } from "../src/core/time.js";
-import { getSettings, parseSettings, runDailyMaintenance, setSetting } from "../src/core/observability.js";
+import {
+  countUserCallsToday, getSettings, logRequest, parseSettings,
+  runDailyMaintenance, setSetting, SETTINGS_CACHE_TTL_MS,
+} from "../src/core/observability.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 
@@ -36,7 +39,10 @@ async function makeAdmin(db, email = "admin@example.com") {
   const user = await createUser(db, { name: "Admin", email });
   await run(db, "UPDATE core_users SET is_admin = 1 WHERE id = ?", user.id);
   const token = await issueToken(db, user.id, "test");
-  return { user: { ...user, is_admin: 1 }, token };
+  // Admin endpoints are session-only (issue #39); the tb_ token stays
+  // for the data plane (e.g. the daily-cap exemption) and to prove it
+  // is refused on admin routes.
+  return { user: { ...user, is_admin: 1 }, token, session: await sessionCookie(db, user.id) };
 }
 
 async function logRows(db, where = "", ...args) {
@@ -118,24 +124,27 @@ test("request log: failed-auth attempts are logged with a null user", async () =
 
 test("admin endpoints: admin reads all five; non-admin 404; anonymous 401", async () => {
   const { db, client, tokens } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { token: adminBearer, session: adminToken } = await makeAdmin(db);
+  const userSession = await sessionCookie(db, 1);
 
   for (const path of ["/api/v1/admin/overview", "/api/v1/admin/errors", "/api/v1/admin/usage", "/api/v1/admin/users", "/api/v1/admin/settings"]) {
-    const asAdmin = await client.req("GET", path, { token: adminToken });
+    const asAdmin = await client.req("GET", path, { session: adminToken });
     assert.equal(asAdmin.status, 200, `admin GET ${path}`);
-    const asUser = await client.req("GET", path, { token: tokens.a });
+    const asUser = await client.req("GET", path, { session: userSession });
     assert.equal(asUser.status, 404, `non-admin GET ${path} is 404`);
+    const asBearer = await client.req("GET", path, { token: adminBearer });
+    assert.equal(asBearer.status, 401, `admin's own bearer token GET ${path} is refused`);
     const anon = await client.req("GET", path, {});
     assert.equal(anon.status, 401, `anonymous GET ${path} is 401`);
   }
 
   const patched = await client.req("PATCH", "/api/v1/admin/settings", {
-    token: adminToken, body: { daily_call_cap: 1234 },
+    session: adminToken, body: { daily_call_cap: 1234 },
   });
   assert.equal(patched.status, 200);
   assert.equal(patched.json.settings.daily_call_cap, 1234);
   const badPatch = await client.req("PATCH", "/api/v1/admin/settings", {
-    token: adminToken, body: { nope: true },
+    session: adminToken, body: { nope: true },
   });
   assert.equal(badPatch.status, 400);
 });
@@ -159,7 +168,8 @@ test("signups fail closed on a fresh database (#47)", async () => {
 
   await raw("POST", "/auth/magic-link", { email: "newcomer@example.com" });
   const token = /token=(ml_[0-9a-f]+)/.exec(sent[0].text)[1];
-  const verify = await raw("GET", "/auth/verify?token=" + token);
+  // GET only shows the confirmation page (#44); the POST redeems.
+  const verify = await raw("POST", "/auth/verify", { token });
   assert.equal(verify.status, 403);
   assert.equal(JSON.parse(await verify.text()).error.code, "signups_disabled");
 });
@@ -211,9 +221,10 @@ test("admin promotion: the ADMIN_EMAIL account becomes admin at sign-in", async 
 
   await raw("POST", "/auth/magic-link", { email: "owner@example.com" });
   const token = /token=(ml_[0-9a-f]+)/.exec(sent[0].text)[1];
-  const verify = await raw("GET", "/auth/verify?token=" + token);
+  const verify = await raw("POST", "/auth/verify", { token });
   assert.equal(verify.status, 200);
   const { token: apiToken } = JSON.parse(await verify.text());
+  const adminCookie = verify.headers.get("set-cookie").split(";")[0];
   const user = await first(db, "SELECT * FROM core_users WHERE email = ?", "owner@example.com");
   assert.equal(user.is_admin, 1);
   const overview = await raw("GET", "/api/v1/admin/overview");
@@ -221,19 +232,23 @@ test("admin promotion: the ADMIN_EMAIL account becomes admin at sign-in", async 
   const withToken = await app.handle(new Request("http://test/api/v1/admin/overview", {
     headers: { authorization: `Bearer ${apiToken}` },
   }));
-  assert.equal(withToken.status, 200);
+  assert.equal(withToken.status, 401, "a bearer token is not an admin credential");
+  const withSession = await app.handle(new Request("http://test/api/v1/admin/overview", {
+    headers: { cookie: adminCookie },
+  }));
+  assert.equal(withSession.status, 200);
 
   // A different email on the same deployment is NOT promoted.
   await raw("POST", "/auth/magic-link", { email: "someone@example.com" });
   const token2 = /token=(ml_[0-9a-f]+)/.exec(sent[1].text)[1];
-  await raw("GET", "/auth/verify?token=" + token2);
+  await raw("POST", "/auth/verify", { token: token2 });
   const other = await first(db, "SELECT * FROM core_users WHERE email = ?", "someone@example.com");
   assert.equal(other.is_admin, 0);
 });
 
 test("overview aggregation math on seeded rows", async () => {
   const { db, client, users } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
   const today = denverDate();
   const yesterday = addDays(today, -1);
   // Today: A 3 calls (1 error), B 2 calls. Yesterday: A 5 calls (2 errors).
@@ -249,7 +264,7 @@ test("overview aggregation math on seeded rows", async () => {
     });
   }
 
-  const r = await client.req("GET", "/api/v1/admin/overview", { token: adminToken });
+  const r = await client.req("GET", "/api/v1/admin/overview", { session: adminSession });
   assert.equal(r.status, 200);
   assert.deepEqual(r.json.today, { calls: 5, errors: 1, active_users: 2 });
   assert.deepEqual(r.json.last_7d, { calls: 10, errors: 3, active_users: 2 });
@@ -264,7 +279,7 @@ test("overview aggregation math on seeded rows", async () => {
 
 test("usage aggregation: rollup rows plus today's live rows", async () => {
   const { db, client, users } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
   const today = denverDate();
   const yesterday = addDays(today, -1);
   await run(
@@ -275,7 +290,7 @@ test("usage aggregation: rollup rows plus today's live rows", async () => {
   );
   await seedLog(db, { userId: users.a.id, ts: denverTs(today), name: "GET /api/v1/tasks", module: "tasks" });
 
-  const r = await client.req("GET", "/api/v1/admin/usage?days=30", { token: adminToken });
+  const r = await client.req("GET", "/api/v1/admin/usage?days=30", { session: adminSession });
   assert.equal(r.status, 200);
   assert.equal(r.json.per_day.length, 30);
   const y = r.json.per_day.find((d) => d.date === yesterday);
@@ -291,12 +306,12 @@ test("usage aggregation: rollup rows plus today's live rows", async () => {
 
 test("admin users view: enablement, 30d calls, last active", async () => {
   const { db, client, users } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { session: adminSession } = await makeAdmin(db);
   const today = denverDate();
   await seedLog(db, { userId: users.a.id, ts: denverTs(today, 3) });
   await seedLog(db, { userId: users.a.id, ts: denverTs(today, 9) });
 
-  const r = await client.req("GET", "/api/v1/admin/users", { token: adminToken });
+  const r = await client.req("GET", "/api/v1/admin/users", { session: adminSession });
   assert.equal(r.status, 200);
   const a = r.json.users.find((u) => u.id === users.a.id);
   assert.deepEqual(a.modules_enabled, ["calories"]);
@@ -309,9 +324,9 @@ test("admin users view: enablement, 30d calls, last active", async () => {
 
 test("daily cap: 429 past the cap, admin exempt, yesterday does not count", async () => {
   const { db, client, tokens, users } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
+  const { token: adminToken, session: adminSession } = await makeAdmin(db);
   const set = await client.req("PATCH", "/api/v1/admin/settings", {
-    token: adminToken, body: { daily_call_cap: 2 },
+    session: adminSession, body: { daily_call_cap: 2 },
   });
   assert.equal(set.status, 200);
 
@@ -334,8 +349,8 @@ test("daily cap: 429 past the cap, admin exempt, yesterday does not count", asyn
 
 test("kill switch: service_paused blocks API and MCP, not admin or health", async () => {
   const { db, client, tokens } = await setup();
-  const { token: adminToken } = await makeAdmin(db);
-  await client.req("PATCH", "/api/v1/admin/settings", { token: adminToken, body: { service_paused: true } });
+  const { session: adminSession } = await makeAdmin(db);
+  await client.req("PATCH", "/api/v1/admin/settings", { session: adminSession, body: { service_paused: true } });
 
   const api = await client.req("GET", "/api/v1/tools", { token: tokens.a });
   assert.equal(api.status, 503);
@@ -345,13 +360,13 @@ test("kill switch: service_paused blocks API and MCP, not admin or health", asyn
   assert.equal(mcp.status, 503);
   assert.equal(mcp.json.error.code, "service_paused");
 
-  const admin = await client.req("GET", "/api/v1/admin/overview", { token: adminToken });
+  const admin = await client.req("GET", "/api/v1/admin/overview", { session: adminSession });
   assert.equal(admin.status, 200, "admin endpoints stay up while paused");
   const health = await client.req("GET", "/health", {});
   assert.equal(health.status, 200);
 
   // And the owner can unpause through the same exempt surface.
-  const un = await client.req("PATCH", "/api/v1/admin/settings", { token: adminToken, body: { service_paused: false } });
+  const un = await client.req("PATCH", "/api/v1/admin/settings", { session: adminSession, body: { service_paused: false } });
   assert.equal(un.status, 200);
   assert.equal((await client.req("GET", "/api/v1/tools", { token: tokens.a })).status, 200);
 });
@@ -375,18 +390,16 @@ test("kill switch: signups disabled refuses new accounts, existing users still s
     await raw("POST", "/auth/magic-link", { body: { email } });
     assert.equal(sent.length, before + 1);
     const token = /token=(ml_[0-9a-f]+)/.exec(sent[sent.length - 1].text)[1];
-    return raw("GET", "/auth/verify?token=" + token, { headers: { accept: "application/json" } });
+    return raw("POST", "/auth/verify", { body: { token }, headers: { accept: "application/json" } });
   }
 
   // Existing user created while signups are open.
   assert.equal((await signIn("existing@example.com")).status, 200);
-  const { user: adminUser } = await makeAdmin(db);
+  const { user: adminUser, session: adminSession } = await makeAdmin(db);
   assert.ok(adminUser);
-  const adminRow = await first(db, "SELECT id FROM core_users WHERE email = ?", "admin@example.com");
-  const adminToken = await issueToken(db, adminRow.id, "test");
   const off = await raw("PATCH", "/api/v1/admin/settings", {
     body: { signups_enabled: false },
-    headers: { authorization: `Bearer ${adminToken}` },
+    headers: { cookie: adminSession, "x-toolbox-page": "1" },
   });
   assert.equal(off.status, 200);
 
@@ -550,4 +563,161 @@ test("A6 (#59): a settings patch is atomic — an injected mid-batch failure app
   const after = await updateSettings(db, { signups_enabled: false, daily_call_cap: 42 }, badRequest);
   assert.equal(after.signups_enabled, false);
   assert.equal(after.daily_call_cap, 42);
+});
+
+// ---------- issue #51 (M8): per-request D1 overhead ----------
+
+test("settings cache: same-isolate writes invalidate at once; outside writes lag at most the TTL, then the cache expires", async () => {
+  const { db } = await setup();
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    // Prime the cache.
+    assert.equal(parseSettings(await getSettings(db)).service_paused, false);
+
+    // A write that bypasses this isolate's write paths (another
+    // isolate, direct SQL) is NOT visible within the TTL — the
+    // documented kill-switch lag.
+    await run(db, "UPDATE core_settings SET value = 'true' WHERE key = 'service_paused'");
+    assert.equal(parseSettings(await getSettings(db)).service_paused, false,
+      "cached value is served within the TTL");
+
+    // After the TTL the cache expires and the new value is read.
+    mock.timers.tick(SETTINGS_CACHE_TTL_MS + 1);
+    assert.equal(parseSettings(await getSettings(db)).service_paused, true,
+      "expired cache re-reads the settings");
+
+    // A write through setSetting (the admin path) invalidates
+    // immediately: no TTL wait for the owner's own change.
+    await setSetting(db, "service_paused", "false");
+    assert.equal(parseSettings(await getSettings(db)).service_paused, false,
+      "setSetting invalidates the cache in the same isolate");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("kill switch lag is bounded by the settings TTL end to end", async () => {
+  const { db, client, tokens } = await setup();
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    assert.equal((await client.req("GET", "/api/v1/tools", { token: tokens.a })).status, 200);
+    // Pause behind the app's back (as another isolate's admin write
+    // would appear here): still served from the cache within the TTL.
+    await run(db, "UPDATE core_settings SET value = 'true' WHERE key = 'service_paused'");
+    assert.equal((await client.req("GET", "/api/v1/tools", { token: tokens.a })).status, 200,
+      "pause not yet visible within the TTL");
+    mock.timers.tick(SETTINGS_CACHE_TTL_MS + 1);
+    const blocked = await client.req("GET", "/api/v1/tools", { token: tokens.a });
+    assert.equal(blocked.status, 503);
+    assert.equal(blocked.json.error.code, "service_paused");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("daily cap counter: maintained with the log, exact against it", async () => {
+  const { db, client, tokens, users } = await setup();
+  const today = denverDate();
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await client.req("GET", "/api/v1/tools", { token: tokens.a })).status, 200);
+  }
+  const counter = await first(db,
+    "SELECT calls FROM core_usage_counter WHERE user_id = ? AND date = ?", users.a.id, today);
+  assert.equal(counter.calls, 3, "counter row tracks the logged calls");
+  const { start, end } = denverDayRangeUtc(today);
+  const logged = await first(db,
+    "SELECT COUNT(*) AS n FROM core_request_log WHERE user_id = ? AND ts >= ? AND ts < ?",
+    users.a.id, start, end);
+  assert.equal(counter.calls, logged.n, "counter equals the exact log count");
+  assert.equal(await countUserCallsToday(db, users.a.id), 3);
+});
+
+test("daily cap counter: rows logged before the counter existed still count exactly", async () => {
+  const { db, client, tokens, users } = await setup();
+  const today = denverDate();
+  // Pre-counter state: log rows with no counter row (the deploy-day
+  // shape). The first cap read must count them in full and seed the
+  // counter from the log.
+  for (let i = 0; i < 4; i++) {
+    await seedLog(db, { userId: users.a.id, ts: denverTs(today, i) });
+  }
+  assert.equal(await countUserCallsToday(db, users.a.id), 4, "seeded from the exact log count");
+  const counter = await first(db,
+    "SELECT calls FROM core_usage_counter WHERE user_id = ? AND date = ?", users.a.id, today);
+  assert.equal(counter.calls, 4, "counter seeded");
+
+  // Enforcement is exact against the seeded value: cap 5 leaves room
+  // for exactly one more call.
+  await setSetting(db, "daily_call_cap", "5");
+  assert.equal((await client.req("GET", "/api/v1/tools", { token: tokens.a })).status, 200);
+  const over = await client.req("GET", "/api/v1/tools", { token: tokens.a });
+  assert.equal(over.status, 429);
+  assert.equal(over.json.error.code, "daily_cap_exceeded");
+
+  // Unauthenticated log rows never touch the counter.
+  await logRequest(db, {
+    request_id: crypto.randomUUID(), ts: new Date().toISOString(), user_id: null,
+    surface: "rest", name: "GET /nope", module: null, status: 401,
+    duration_ms: 1, error_code: "unauthorized", error_message: null,
+  });
+  const after = await first(db,
+    "SELECT calls FROM core_usage_counter WHERE user_id = ? AND date = ?", users.a.id, today);
+  assert.equal(after.calls, 6, "only the two app-logged calls were added (4 seeded + 2)");
+});
+
+// A db wrapper that records the SQL of every prepared statement, for
+// the statement-budget test below.
+function countingDb(raw, seen) {
+  return {
+    prepare(sql) { seen.push(sql.replace(/\s+/g, " ").trim()); return raw.prepare(sql); },
+    batch: (stmts) => raw.batch(stmts),
+    exec: (sql) => raw.exec(sql),
+    close: () => raw.close(),
+    _raw: raw._raw,
+  };
+}
+
+test("statement budget: a warm tools/call runs no settings/flag-definition SELECT and no cap COUNT", async () => {
+  const raw = createLocalDb(":memory:");
+  await applyMigrations(raw, MIGRATIONS);
+  const seen = [];
+  const db = countingDb(raw, seen);
+  await setSetting(db, "signups_enabled", "true");
+  const user = await createUser(db, { id: 1, name: "Tyler" });
+  await registry.setEnabled(db, user.id, "calories", true);
+  const token = await issueToken(db, user.id, "test");
+  const app = createApp({ db, foodProviders: [], env: {} });
+  const call = () => app.handle(new Request("http://test/mcp", {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_today", arguments: {} } }),
+  }));
+
+  assert.equal((await call()).status, 200); // warm-up: fills both caches, seeds the counter
+  seen.length = 0;
+  assert.equal((await call()).status, 200);
+
+  const isSettings = (s) => /FROM core_settings/i.test(s);
+  const isFlagDefs = (s) => /FROM core_flags/i.test(s);
+  const isCapCount = (s) => /COUNT\(\*\).*FROM core_request_log/i.test(s);
+  assert.equal(seen.filter(isSettings).length, 0, "settings served from the isolate cache");
+  assert.equal(seen.filter(isFlagDefs).length, 0, "flag definitions served from the isolate cache");
+  assert.equal(seen.filter(isCapCount).length, 0, "cap reads the counter, never a log COUNT");
+  assert.equal(seen.filter((s) => /FROM core_usage_counter/i.test(s)).length, 1,
+    "cap check is one primary-key counter read");
+  // The pipeline overhead (everything except auth and the handler's
+  // own queries): counter read + enablement read + the atomic
+  // log/counter write pair — exactly 4 statements. Before #51 this
+  // was 5, including a settings SELECT, a flag-definitions SELECT,
+  // and a COUNT over the day's log rows.
+  const overhead = seen.filter((s) =>
+    /core_settings|core_request_log|core_usage_counter|core_user_tools|core_flags/i.test(s));
+  const kinds = overhead.map((s) => {
+    if (/INSERT INTO core_request_log/i.test(s)) return "log insert";
+    if (/INSERT INTO core_usage_counter/i.test(s)) return "counter upsert";
+    if (/FROM core_usage_counter/i.test(s)) return "counter read";
+    if (/FROM core_user_tools/i.test(s)) return "enablement read";
+    return `other: ${s}`;
+  }).sort();
+  assert.deepEqual(kinds, ["counter read", "counter upsert", "enablement read", "log insert"]);
 });

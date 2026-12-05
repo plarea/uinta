@@ -5,17 +5,22 @@
 // tokens and encrypted props) is the library's, not hand-rolled here.
 //
 // Topology (chosen against the installed version's behavior, see
-// OAUTH_REPORT.md):
+// docs/tenancy-and-auth.md, appendix: OAuth topology):
 //   - The provider fronts ONLY /mcp (apiRoute). Requests there need a
 //     bearer token the provider accepts; without one it answers the
 //     RFC 9728 401 challenge itself — that is where MCP clients
 //     (Claude) start their sign-in.
 //   - Everything else goes to defaultHandler: /oauth/authorize (below)
 //     and the app (src/app.js). The app accepts OAuth access tokens on
-//     the REST surface by unwrapping them via env.OAUTH_PROVIDER, so an
-//     OAuth token works for REST and MCP identically — while the
-//     session-cookie account endpoints are never shadowed by the
-//     provider's bearer challenge.
+//     the DATA-PLANE REST routes only (module routes, GET /api/v1/tools,
+//     the read endpoints), by unwrapping them via env.OAUTH_PROVIDER and
+//     checking scope + audience; the session-cookie account endpoints
+//     are never shadowed by the provider's bearer challenge, and an
+//     OAuth token is refused on token, account, module-toggle and admin
+//     routes (issue #39).
+//   - The provider's `requiredScopes` does NOT block /mcp for a grant
+//     lacking `toolbox` (reproduced against 1.4.0), so the `toolbox`
+//     scope is enforced in apiHandler below and in app.js.
 //   - The canonical resource is the deployment's own bare origin:
 //     the library treats an origin audience as covering every path, so
 //     one token audience covers /mcp and /api/v1/* alike. The resource
@@ -37,25 +42,17 @@
 // `next` continuation, landing back here after the email round trip.
 
 import { OAuthProvider, AuthorizationError, CimdFetchError, OAuthError } from "@cloudflare/workers-oauth-provider";
-import { createApp, registry } from "./app.js";
+import { createApp, insufficientScopeChallenge, registry } from "./app.js";
+import { DATA_SCOPE, RESOURCE, SCOPES_SUPPORTED, resourceFromEnv, scopeList } from "./core/resource.js";
 import { first } from "./core/db.js";
 import { ensureUserUid, sha256Hex, userForGrantProps, userRowForGrantProps } from "./core/auth.js";
 import { escapeHtml } from "./core/magic-links.js";
 import { resolveSession } from "./core/sessions.js";
 import { pageShell } from "./core/page-style.js";
 
-export const RESOURCE = "https://toolbox.txe.app";
-export const SCOPES_SUPPORTED = ["toolbox", "offline_access"];
-
-// The canonical OAuth resource for THIS deployment: its own origin,
-// from APP_BASE_URL (the same source magic-links.js uses for absolute
-// links), falling back to the production origin. Every deployment is
-// its own resource server: staging tokens are bound to the staging
-// origin, production tokens to the production origin, and neither is
-// valid on the other.
-export function resourceFromEnv(env) {
-  return (env?.APP_BASE_URL ?? RESOURCE).replace(/\/+$/, "");
-}
+// The resource identity and scope vocabulary live in core/resource.js
+// (importable in plain Node); re-exported for the Worker entry/tests.
+export { RESOURCE, SCOPES_SUPPORTED, resourceFromEnv };
 
 // Grant props -> user. Props are { userId, uid, email }; the uid must
 // match the user row, because core_users ids can be reused after an
@@ -84,11 +81,31 @@ async function tokenExchangeCallback({ userId, props, env }) {
 
 // API handler for /mcp: the provider has already authenticated the
 // request (OAuth grant or tb_ token via resolveExternalToken) and put
-// the grant props on ctx.props. Resolve the user and run the app's
-// post-auth surface with them; module enablement remains the
-// permission layer, exactly as for a direct bearer call.
+// the grant props on ctx.props and the grant's scope on ctx.auth.
+// Resolve the user and run the app's post-auth surface with them;
+// module enablement remains the permission layer, exactly as for a
+// direct bearer call.
+//
+// Scope is enforced HERE (issue #39): requiredScopes on the provider
+// did not block a grant approved without `toolbox`. A tb_ token has no
+// OAuth scope (the resolver marks its props credential:"tb"); anything
+// else is an OAuth grant and must include `toolbox`.
+function hasDataScope(ctx) {
+  if (ctx?.props?.credential === "tb") return true;
+  return scopeList(ctx?.auth?.scope).includes(DATA_SCOPE);
+}
+
 const apiHandler = {
   async fetch(request, env, ctx) {
+    if (!hasDataScope(ctx)) {
+      return new Response(
+        JSON.stringify({ error: { code: "insufficient_scope", message: `this access token does not include the '${DATA_SCOPE}' scope; re-authorize and approve it` } }),
+        {
+          status: 403,
+          headers: { "content-type": "application/json", "www-authenticate": insufficientScopeChallenge(env) },
+        },
+      );
+    }
     const props = ctx?.props;
     const user = props && env?.DB ? await loadUser(env.DB, props) : null;
     if (!user) {
@@ -122,12 +139,13 @@ async function resolveExternalToken({ token, env }) {
     env.DB,
     `SELECT u.id AS id, u.uid AS uid, u.email AS email
        FROM core_api_tokens t JOIN core_users u ON u.id = t.user_id
-      WHERE t.token_hash = ? AND t.revoked_at IS NULL`,
-    await sha256Hex(token),
+      WHERE t.token_hash = ? AND t.revoked_at IS NULL
+        AND (t.expires_at IS NULL OR t.expires_at > ?)`,
+    await sha256Hex(token), new Date().toISOString(),
   );
   if (!row) return null;
   const uid = row.uid ?? await ensureUserUid(env.DB, row.id);
-  return { props: { userId: String(row.id), uid, email: row.email }, audience: resourceFromEnv(env) };
+  return { props: { userId: String(row.id), uid, email: row.email, credential: "tb" }, audience: resourceFromEnv(env) };
 }
 
 // Provider configuration for this deployment. Exported so tests can
@@ -251,12 +269,18 @@ async function handleAuthorizeDecision(request, env, helpers) {
 function consentPageHtml(details, handle, user, enabledNames) {
   // Every client-derived string is escaped: client names and scopes
   // come from DCR/CIMD metadata, which anyone can register.
-  const requested = details.scope.length > 0 ? details.scope : ["toolbox"];
+  const requested = details.scope.length > 0 ? details.scope : [DATA_SCOPE];
   const grantable = requested.filter((s) => SCOPES_SUPPORTED.includes(s));
-  const scopes = (grantable.length > 0 ? grantable : ["toolbox"]).map((s) => `
+  const scopeCopy = {
+    [DATA_SCOPE]: " — read and change the data in the modules you have enabled (listed below), on your behalf. "
+      + "It cannot create API tokens, change your account or sign-in, turn modules on or off, or use any admin function. "
+      + "Without this, the app can do nothing in Toolbox.",
+    offline_access: " — stay connected without asking you again (refresh token). It grants no access on its own.",
+  };
+  const scopes = (grantable.length > 0 ? grantable : [DATA_SCOPE]).map((s) => `
 <label style="display: block; margin: 8px 0;">
 <input type="checkbox" name="scope" value="${escapeHtml(s)}" checked>
-<code>${escapeHtml(s)}</code>${s === "offline_access" ? " — stay signed in (refresh token)" : " — use your enabled Toolbox modules"}
+<code>${escapeHtml(s)}</code>${escapeHtml(scopeCopy[s] ?? "")}
 </label>`).join("");
   return pageShell({
     title: "Toolbox — Authorize",
@@ -270,7 +294,7 @@ Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
 ${details.redirectIsLoopback ? `<p><strong>This sends access to an app on your own computer.</strong>
 Continue only if you just started signing in from it.</p>` : ""}
 <p>You are signed in as <strong>${escapeHtml(user.email ?? user.name ?? "")}</strong>.
-The app will act as you, through the modules you have enabled:
+If you approve, the app can act as you inside Toolbox, only through the modules you have enabled:
 ${enabledNames.length > 0 ? escapeHtml(enabledNames.join(", ")) : "(none enabled — enable some at /connect)"}.</p>
 <form method="post" action="/oauth/authorize">
 <input type="hidden" name="handle" value="${escapeHtml(handle)}">
