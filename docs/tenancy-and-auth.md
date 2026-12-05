@@ -161,8 +161,8 @@ both; the numbers are constants at the top of that file.
   5 rows, then one `auth_suppressed` summary row, then none; and all
   clients together get at most 120 rows. 1,000 failures from one client
   write 7 rows (`tests/failed-auth-throttle.test.js`).
-- **Throttle.** After 30 failed API credentials (`401`s on a `tb_` or missing
-  credential) from one client in a minute, further failures are answered `429 rate_limited` with
+- **Throttle.** After 30 failed API credentials (`401`s on a `tb_` token or a
+  non-provider-shaped bearer) from one client in a minute, further failures are answered `429 rate_limited` with
   `Retry-After: 60` instead of `401` (one `auth_throttled` summary row
   is written when it trips). A request that **authenticates** is never
   throttled, so a noisy client cannot lock its own valid token out. Only a
