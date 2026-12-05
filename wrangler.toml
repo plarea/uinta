@@ -5,6 +5,17 @@ compatibility_date = "2025-11-01"
 # (client ID metadata documents are fetched from public URLs only).
 compatibility_flags = ["global_fetch_strictly_public"]
 
+# The workers.dev subdomain is disabled for production: the custom
+# domain is the only way in. Without this, the Worker would also serve
+# at toolbox.<account>.workers.dev, where APP_BASE_URL and the OAuth
+# resource still point at toolbox.txe.app and cookies would be set for
+# the workers.dev host (issue #54). preview_urls = false closes the
+# per-version URLs (<version>-toolbox.<account>.workers.dev) the same
+# way; left unset, Wrangler keeps any existing Version URL setting
+# instead of following workers_dev.
+workers_dev = false
+preview_urls = false
+
 # Public route for the suite. The existing calorie service keeps its own
 # domain; Toolbox deploys in parallel and does not touch it.
 routes = [
