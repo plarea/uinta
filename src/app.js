@@ -60,6 +60,7 @@
 // carries its request_id so a failure can be quoted and found.
 
 import { authenticate, listUserTokens, mintToken, parseTokenExpiry, revokeUserToken, userForGrantProps } from "./core/auth.js";
+import { MAX_MCP_BATCH, negotiateProtocolVersion, SERVER_VERSION } from "./core/version.js";
 import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
@@ -146,7 +147,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // -- public: no credential --------------------------------------
     // Health check: never logged, never blocked by the kill switches.
     { method: "GET", path: "/health", auth: PUBLIC,
-      handler: () => jsonResponse(200, { ok: true, service: "toolbox", version: "0.1.0" }) },
+      handler: () => jsonResponse(200, { ok: true, service: "toolbox", version: SERVER_VERSION }) },
     // Test outbox (issue #23): registered ONLY when TEST_OUTBOX=1
     // (staging). Lets the smoke suite read the sign-in email and
     // complete the real magic-link flow. Without the var the route does
@@ -699,11 +700,43 @@ async function finalizeError(response, obs) {
 
 async function handleMcp(ctx, request, obs) {
   if (request.method !== "POST") throw new HttpError(400, "validation_error", "MCP endpoint requires POST");
-  const msg = await readJson(request);
-  if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
-    throw new HttpError(400, "validation_error", "invalid JSON-RPC request");
+  const body = await readJson(request);
+  if (!Array.isArray(body)) {
+    if (!isJsonRpcMessage(body)) throw new HttpError(400, "validation_error", "invalid JSON-RPC request");
+    if (obs) obs.name = body.method;
+    return handleMcpMessage(ctx, body, obs);
   }
-  if (obs) obs.name = msg.method;
+
+  // JSON-RPC batch (required to be accepted by protocol 2025-03-26,
+  // dropped from 2025-06-18 on; accepted for every supported version).
+  // Messages run in order. Notifications and other 202s add no entry;
+  // an all-notification batch is a bare 202. A malformed member gets
+  // its own invalid-request entry rather than failing the batch.
+  if (body.length === 0) throw new HttpError(400, "validation_error", "empty JSON-RPC batch");
+  if (body.length > MAX_MCP_BATCH) {
+    throw new HttpError(400, "validation_error", `a JSON-RPC batch holds at most ${MAX_MCP_BATCH} messages`);
+  }
+  if (obs) obs.name = "batch";
+  const entries = [];
+  for (const msg of body) {
+    if (!isJsonRpcMessage(msg)) {
+      entries.push({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid JSON-RPC request" } });
+      continue;
+    }
+    const res = await handleMcpMessage(ctx, msg, null);
+    if (res.status === 202) continue;
+    entries.push(await res.json());
+  }
+  return entries.length === 0 ? new Response(null, { status: 202 }) : jsonResponse(200, entries);
+}
+
+function isJsonRpcMessage(msg) {
+  return Boolean(msg) && typeof msg === "object" && msg.jsonrpc === "2.0" && typeof msg.method === "string";
+}
+
+// One JSON-RPC message. `obs` is the request-log record for a single
+// message, or null inside a batch (the batch is logged as one request).
+async function handleMcpMessage(ctx, msg, obs) {
   const reply = (result) => jsonResponse(200, { jsonrpc: "2.0", id: msg.id ?? null, result });
   const rpcError = (code, message) => {
     // JSON-RPC errors ride an HTTP 200; record them on obs so the
@@ -722,9 +755,9 @@ async function handleMcp(ctx, request, obs) {
   switch (msg.method) {
     case "initialize":
       return reply({
-        protocolVersion: msg.params?.protocolVersion ?? "2025-03-26",
+        protocolVersion: negotiateProtocolVersion(msg.params?.protocolVersion),
         capabilities: { tools: {} },
-        serverInfo: { name: "toolbox", version: "0.1.0" },
+        serverInfo: { name: "toolbox", version: SERVER_VERSION },
         instructions: "Toolbox is an agent-first suite of personal-admin modules (calories, tasks, maintenance) behind this one MCP endpoint. Your tool list contains only the modules your human has enabled; if one you need is missing, ask them to enable it at https://toolbox.txe.app/tools rather than failing silently. Dates are America/Denver calendar days. The full agent guide is at https://toolbox.txe.app/docs.",
       });
     case "notifications/initialized":
