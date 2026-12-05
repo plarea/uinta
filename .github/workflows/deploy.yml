@@ -38,8 +38,8 @@ name: Deploy
 # and is only used for local dev (local emulation tolerates them).
 #
 # Staging is a fully isolated second deployment: hostname
-# staging.toolbox.txe.app, its own D1 + KV, ADMIN_EMAIL set to the
-# owner, signups asserted open (scripts/staging-settings.sql — the
+# staging.toolbox.txe.app, its own D1 + KV, ADMIN_EMAIL (a Worker
+# secret, never committed) set to the owner, signups asserted open (scripts/staging-settings.sql — the
 # smoke suite creates its own account through the real magic-link
 # flow), and TEST_OUTBOX=1 so that flow is readable by the suite. It
 # sits behind Cloudflare Access (identity for humans, a service token

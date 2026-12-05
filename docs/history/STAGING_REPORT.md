@@ -54,7 +54,8 @@ the design IS done in code: the staging config sets
   EMAIL binding, Workers Logs on, **no Cron Triggers** (the daily
   maintenance job is a production concern), and staging-only vars:
   `APP_BASE_URL=https://staging.toolbox.txe.app`,
-  `ADMIN_EMAIL=tyler.evans116@gmail.com`, `TEST_OUTBOX=1`.
+  `ADMIN_EMAIL=<owner email>`, `TEST_OUTBOX=1`. (Since moved to a
+  Worker secret; see docs/infrastructure.md.)
 - Signups on staging: a fresh database seeds `signups_enabled=true`,
   and the deploy-staging job additionally re-asserts it after every
   migration run (`scripts/staging-settings.sql`) so the setting is
@@ -127,7 +128,7 @@ Ordinary code PRs are untouched by the file.
    an application → Self-hosted: name `Toolbox Staging`, application
    domain `staging.toolbox.txe.app` (all paths).
 2. Policy `Owner`: Allow — Include: Emails →
-   `tyler.evans116@gmail.com`.
+   `<owner email>`.
 3. Service token: Zero Trust → Access → Service credentials →
    Service Tokens → Create, name `toolbox-staging-ci`. Then a second
    policy on the same application, `CI smoke`: action **Service

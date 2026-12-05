@@ -18,7 +18,7 @@ the report rather than silently choosing.
   production ones, names clearly staging). The wrangler template gains a
   staging environment section rendered by the same pipeline mechanism.
 - Staging config differences, set as staging-only vars/bindings:
-  - `ADMIN_EMAIL` = tyler.evans116@gmail.com (same owner).
+  - `ADMIN_EMAIL` = the owner's email (same owner; now a Worker secret).
   - Signups OPEN on staging (the smoke suite creates its own account;
     staging sits behind Cloudflare Access, see below).
   - `TEST_OUTBOX=1` (see login-flow testing). This var must be impossible

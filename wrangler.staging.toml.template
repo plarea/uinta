@@ -27,9 +27,13 @@ routes = [
 # This var must NEVER reach production: the production template
 # (wrangler.toml.template) never contains it, and the pipeline renders
 # production with a guard that fails if it appears.
+#
+# ADMIN_EMAIL is NOT a var here: it is a Worker secret on
+# toolbox-staging (`wrangler secret put ADMIN_EMAIL --name
+# toolbox-staging`), so the owner's email is never committed and never
+# printed in deploy logs. Never add personal data to this file.
 [vars]
 APP_BASE_URL = "https://staging.toolbox.txe.app"
-ADMIN_EMAIL = "tyler.evans116@gmail.com"
 TEST_OUTBOX = "1"
 
 # Staging's OWN database (Terraform: cloudflare_d1_database
