@@ -64,10 +64,12 @@ async function harness() {
   return { db, env, sent, call };
 }
 
-function assertSecurityHeaders(res, label) {
+// `referrer` is "same-origin" only for the two token landing pages that post a
+// form back (#87); everything else is no-referrer.
+function assertSecurityHeaders(res, label, { referrer = "no-referrer" } = {}) {
   assert.equal(res.headers.get("content-security-policy"), CONTENT_SECURITY_POLICY, `${label}: CSP`);
   assert.equal(res.headers.get("x-content-type-options"), "nosniff", `${label}: nosniff`);
-  assert.equal(res.headers.get("referrer-policy"), "no-referrer", `${label}: referrer policy`);
+  assert.equal(res.headers.get("referrer-policy"), referrer, `${label}: referrer policy`);
   assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=31536000/, `${label}: HSTS`);
   assert.equal(res.headers.get("x-frame-options"), "DENY", `${label}: frame options`);
 }
@@ -186,7 +188,7 @@ test("no-store on the secret-bearing responses", async () => {
   const confirm = await h.call(new Request(link));
   assert.equal(confirm.status, 200);
   assert.equal(confirm.headers.get("cache-control"), "no-store");
-  assertSecurityHeaders(confirm, "verify confirmation page");
+  assertSecurityHeaders(confirm, "verify confirmation page", { referrer: "same-origin" });
   const confirmHtml = await confirm.text();
   assertNoInline(confirmHtml, "verify confirmation page");
   assert.doesNotMatch(confirmHtml, /tb_[0-9a-f]{64}/);
@@ -239,7 +241,7 @@ test("no-store on the secret-bearing responses", async () => {
   const invite = await h.call(new Request(inviteLink));
   assert.equal(invite.status, 200);
   assert.equal(invite.headers.get("cache-control"), "no-store");
-  assertSecurityHeaders(invite, "invite page");
+  assertSecurityHeaders(invite, "invite page", { referrer: "same-origin" });
   assertNoInline(await invite.text(), "invite page");
 });
 

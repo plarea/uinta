@@ -72,6 +72,7 @@ import { handleInviteAccept, handleInvitePage } from "./core/invites.js";
 import { handleDocsPage, handleLlmsTxt } from "./core/docs-page.js";
 import { handleTestOutbox } from "./core/test-outbox.js";
 import { parseConfig } from "./core/config.js";
+import { isCrossOrigin } from "./core/origin.js";
 import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
@@ -199,6 +200,9 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // clearable.
     { method: "POST", path: "/auth/logout", auth: PUBLIC,
       handler: async ({ request }) => {
+        if (isCrossOrigin(request, env)) {
+          return jsonResponse(403, { error: { code: "csrf_check_failed", message: "cross-origin requests are not allowed" } });
+        }
         await revokeSession(db, request);
         const res = jsonResponse(200, { ok: true });
         appendClearSessionCookies(res.headers);
@@ -553,6 +557,10 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     if (!resolved) return null;
     if (request.method !== "GET" && request.headers.get(PAGE_HEADER) !== "1") {
       throw new HttpError(403, "csrf_check_failed", "session-authenticated writes must come from a Toolbox page");
+    }
+    // Second, independent check (#87): refuse a write that claims another origin.
+    if (request.method !== "GET" && isCrossOrigin(request, env)) {
+      throw new HttpError(403, "csrf_check_failed", "cross-origin requests are not allowed");
     }
     return resolved.user;
   }
