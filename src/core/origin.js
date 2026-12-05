@@ -19,14 +19,21 @@
 //      `Origin: null` on EVERY non-CORS POST, same-origin ones too
 //      (Fetch spec, "append a request Origin header"). Judging those by
 //      Origin alone would refuse the app's own writes.
-//   2. Otherwise take `Origin`; when it is absent, fall back to `Referer`.
-//   - neither header: allowed. Browsers always send Origin on a
-//     cross-origin POST, so this is a non-browser client or an old
-//     browser, not a cross-site request.
-//   - present: its origin must be this deployment's (the origin of the
-//     request URL, or the configured APP_BASE_URL). `Origin: null`
-//     (sandboxed frames, some redirects) and anything unparseable are
-//     refused.
+//   2. Otherwise (no Sec-Fetch-Site: Safari before 16.4, Firefox before
+//      90, non-browser clients) take `Origin`; when it is absent, fall
+//      back to `Referer`.
+//        - neither header: allowed (a non-browser client, or a request
+//          whose referrer was suppressed).
+//        - an origin: it must be this deployment's (the origin of the
+//          request URL, or the configured APP_BASE_URL).
+//        - `Origin: null` is opaque. It is what these old browsers send
+//          for their OWN same-origin POSTs under no-referrer, so it is
+//          not refused on its own: it falls back to `Referer`, which is
+//          absent under no-referrer (allowed) or names a foreign
+//          origin (refused). A sandboxed frame that suppresses its
+//          referrer therefore passes this layer on such a browser; the
+//          SameSite cookie and X-Toolbox-Page header still apply.
+//        - anything unparseable is refused.
 //
 // Do not open CORS on account or admin APIs without revisiting this
 // (docs/tenancy-and-auth.md, "Cross-origin checks").
@@ -45,9 +52,13 @@ export function isCrossOrigin(request, env) {
     const site = fetchSite.trim().toLowerCase();
     return site !== "same-origin" && site !== "none";
   }
-  const origin = request.headers.get("origin");
-  const source = origin ?? request.headers.get("referer");
-  if (source === null) return false;
+  let source = request.headers.get("origin");
+  if (source === null || source === "null") {
+    // Absent, or opaque ("null"): the Referer decides when there is one.
+    const referer = request.headers.get("referer");
+    if (referer === null) return false;
+    source = referer;
+  }
   const claimed = originOf(source);
   if (claimed === null || claimed === "null") return true;
   const allowed = new Set([new URL(request.url).origin]);

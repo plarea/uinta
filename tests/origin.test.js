@@ -22,13 +22,12 @@ const EVIL = "https://evil.example";
 
 const req = (headers, url = `${SITE}/x`) => new Request(url, { headers });
 
-test("isCrossOrigin: Origin, then Referer; absent is allowed; null and junk are refused", () => {
+test("isCrossOrigin: Origin, then Referer; absent is allowed; junk is refused", () => {
   const env = { APP_BASE_URL: "https://toolbox.txe.app" };
   assert.equal(isCrossOrigin(req({}), env), false, "no signal");
   assert.equal(isCrossOrigin(req({ origin: SITE }), env), false, "same as the request URL");
   assert.equal(isCrossOrigin(req({ origin: "https://toolbox.txe.app" }), env), false, "configured origin");
   assert.equal(isCrossOrigin(req({ origin: EVIL }), env), true);
-  assert.equal(isCrossOrigin(req({ origin: "null" }), env), true);
   assert.equal(isCrossOrigin(req({ origin: "" }), env), true);
   assert.equal(isCrossOrigin(req({ origin: "not a url" }), env), true);
   // Origin wins over Referer when both are present.
@@ -51,8 +50,12 @@ test("isCrossOrigin: Sec-Fetch-Site decides when present (the no-referrer policy
   assert.equal(isCrossOrigin(req({ origin: SITE, "sec-fetch-site": "same-site" }), env), true, "sibling subdomain");
   assert.equal(isCrossOrigin(req({ origin: EVIL, "sec-fetch-site": "same-origin" }), env), false, "browser-set header is trusted over Origin");
   assert.equal(isCrossOrigin(req({ "sec-fetch-site": "bogus" }), env), true);
-  // Without the header (old browsers, other clients) Origin: null is still refused.
-  assert.equal(isCrossOrigin(req({ origin: "null" }), env), true);
+  // Without the header (old browsers, other clients) Origin: null is what a
+  // same-origin POST carries under no-referrer, so it is not refused by
+  // itself: the Referer decides, and no Referer means allowed.
+  assert.equal(isCrossOrigin(req({ origin: "null" }), env), false, "old browser, own POST");
+  assert.equal(isCrossOrigin(req({ origin: "null", referer: `${SITE}/account` }), env), false);
+  assert.equal(isCrossOrigin(req({ origin: "null", referer: `${EVIL}/p` }), env), true);
 });
 
 // The headers a real browser sends for a same-origin POST to this app:
@@ -70,7 +73,7 @@ async function sessionWrite(app, cookie, headers) {
 
 test("cookie-authenticated writes: cross-origin is 403 csrf_check_failed and changes nothing", async () => {
   const { app, db, users, sessions } = await setup({ withSessions: true });
-  for (const headers of [{ origin: EVIL }, { origin: "null" }, { referer: `${EVIL}/p` }]) {
+  for (const headers of [{ origin: EVIL }, { origin: "null", referer: `${EVIL}/p` }, { referer: `${EVIL}/p` }]) {
     const res = await sessionWrite(app, sessions.a, headers);
     assert.equal(res.status, 403, JSON.stringify(headers));
     assert.equal((await res.json()).error.code, "csrf_check_failed");
@@ -124,6 +127,36 @@ test("invite accept: a cross-origin POST is a 403 page and the invite stays pend
 
   assert.equal((await accept(BROWSER_CROSS_SITE)).status, 403);
   assert.equal((await accept(BROWSER_SAME_ORIGIN)).status, 302, "a real browser's same-origin accept works");
+});
+
+test("magic-link redeem: a cross-origin POST is a 403 and the link stays usable", async () => {
+  const sent = [];
+  const env = { EMAIL: { send: async (m) => { sent.push(m); return {}; } } };
+  const { app, db, users } = await setup({ env, withSessions: true });
+  const sendLink = await app.handle(new Request(`${SITE}/auth/magic-link`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "a@example.com" }),
+  }));
+  assert.equal(sendLink.status, 200);
+  const token = /token=([0-9a-zA-Z_-]+)/.exec(sent.at(-1).text)[1];
+  const redeem = (headers, json = false) => app.handle(new Request(`${SITE}/auth/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(json ? { accept: "application/json" } : {}), ...headers },
+    body: JSON.stringify({ token }),
+  }));
+  const refused = await redeem(BROWSER_CROSS_SITE);
+  assert.equal(refused.status, 403);
+  assert.equal(refused.headers.get("set-cookie"), null, "no session issued");
+  const refusedJson = await redeem({ origin: EVIL }, true);
+  assert.equal(refusedJson.status, 403);
+  assert.equal((await refusedJson.json()).error.code, "csrf_check_failed");
+  const link = await first(db, "SELECT used_at FROM core_magic_links WHERE email = ?", "a@example.com");
+  assert.equal(link.used_at, null, "the link was not spent");
+  assert.ok(users.a, "fixture sanity");
+
+  const ok = await redeem(BROWSER_SAME_ORIGIN);
+  assert.ok([200, 302].includes(ok.status), `same-origin redeem works (${ok.status})`);
+  assert.ok(ok.headers.get("set-cookie"));
 });
 
 // ---- OAuth consent decision (through the real provider) ----
