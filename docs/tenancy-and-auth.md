@@ -557,7 +557,9 @@ so a token can sit in Cloudflare's log store. Decision:
   would reduce invite exposure is a shorter invite lifetime, or moving
   the token to `/invite?token=` (which falls under redaction, but
   breaks links already emailed unless both forms are served). Both
-  are product calls left to the owner.
+  are product calls left to the owner, tracked in #160. Until #160 is
+  decided, the unused-invite exposure is a knowingly accepted risk; this
+  decision record does not remove it.
 
 ### Account deletion
 
