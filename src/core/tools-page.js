@@ -5,15 +5,15 @@
 //   1. The browser session, when the user is signed in (the session
 //      cookie rides along on same-origin fetches automatically; the
 //      page never reads or writes it directly).
-//   2. A bearer token pasted into the form or supplied in the URL
-//      fragment (#token=..., which browsers never send to the server
-//      and which the verify page's "Choose your tools" link supplies).
-//      A token is READ-ONLY here (issue #39): the account endpoints
-//      that change things (PATCH /api/v1/modules, /api/v1/tokens) accept
-//      the browser session only.
-// A pasted/fragment token is kept in a JS variable only — never stored
-// anywhere. Without a session or a valid token the API returns 401 and
-// the page just shows the paste field.
+//   2. A bearer token pasted into the form. A token is READ-ONLY here
+//      (issue #39): the account endpoints that change things
+//      (PATCH /api/v1/modules, /api/v1/tokens) accept the browser
+//      session only.
+// A pasted token is kept in a JS variable only — never stored
+// anywhere, and never read from the URL (no token ever travels in a
+// URL or fragment: history and sync would keep it). Without a session
+// or a valid token the API returns 401 and the page just shows the
+// paste field.
 
 import { resolveSession } from "./sessions.js";
 import { htmlPage, pageShell, scriptTag } from "./page-style.js";
