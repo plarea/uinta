@@ -10,8 +10,9 @@
 # under Terraform by one-time import — it must never be recreated.
 # (The account and database ids are deliberately not recorded here:
 # the account id is never committed — see var.account_id below — and
-# the import script resolves the database by name.) The KV namespace does NOT exist yet (the Dec 4 Setup run
-# died before creating it), so the first apply creates it; the import
+# the import script resolves the database by name.) The KV namespace
+# does NOT exist yet (the Dec 4 Setup run died before creating it), so
+# the first apply creates it; the import
 # script skips KV when it is absent and imports it if it is ever found
 # outside state. scripts/terraform-import.sh runs in the deploy
 # workflow before every apply and is a no-op once state is settled.
