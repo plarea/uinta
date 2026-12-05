@@ -61,10 +61,9 @@ user has turned on. Enablement gates everything:
 - `GET /tools` is a public page (it serves only a static shell; all
   data flows through the authenticated endpoints above). When the
   browser is signed in, the page loads through the session cookie (see
-  "Browser sessions"); otherwise the user pastes their bearer token,
-  or arrives with it in the URL fragment (`/tools#token=...`, which
-  the magic-link verify page links to; the fragment is never sent to
-  the server). The page lists one checkbox per module and PATCHes on
+  "Browser sessions"); otherwise the user pastes their bearer token. No token is ever read
+  from (or placed in) a URL or fragment: history and sync would keep
+  it. The page lists one checkbox per module and PATCHes on
   toggle. A pasted token lives only in page memory — no web storage,
   and the page never reads or writes cookies itself. A pasted token is
   **read-only** (it can list modules, nothing more): toggling and
@@ -109,7 +108,7 @@ credentials may reach it:
 
 | Class | Accepts | Routes |
 | --- | --- | --- |
-| `public` | no credential | `GET /health`, `POST /auth/magic-link`, `GET /auth/verify`, `POST /auth/logout`, `POST /invite/:token/accept`, `GET /invite/:token`, the page shells `GET /`, `/account`, `/tools`, `/connect`, `/admin`, `/docs`, `/llms.txt`, and `GET /__test__/outbox` only when `TEST_OUTBOX=1` |
+| `public` | no credential | `GET /health`, `POST /auth/magic-link`, `GET` + `POST /auth/verify`, `POST /auth/logout`, `POST /invite/:token/accept`, `GET /invite/:token`, the page shells `GET /`, `/account`, `/tools`, `/connect`, `/admin`, `/docs`, `/llms.txt`, and `GET /__test__/outbox` only when `TEST_OUTBOX=1` |
 | `session` | the browser session cookie only; non-GET also needs `X-Toolbox-Page: 1` | `GET\|POST /api/v1/tokens`, `DELETE /api/v1/tokens/:id`, `PATCH /api/v1/modules`, `/api/v1/account` and `/api/v1/account/*` |
 | `session`\|`data` | either | `GET /api/v1/modules`, `GET /api/v1/flags` (the pages read them with the cookie, assistants with a token) |
 | `data` | a `tb_` token, or an OAuth token with the `toolbox` scope and this deployment's audience; never the cookie | `/mcp`, `GET /api/v1/tools`, every module REST route (plus the module-enablement gate) |
@@ -158,6 +157,13 @@ audience against the deployment's own origin (`resourceFromEnv`).
   tokens return `401` with the standard error shape
   (`{ "error": { "code": "unauthorized", "message": "..." } }`).
 - Tokens can be revoked by setting `revoked_at`.
+- Tokens may expire: `core_api_tokens.expires_at` (migration
+  `0016_token_expiry.sql`) is nullable, `NULL` meaning never (every
+  token minted before the migration). `authenticate()` refuses a token
+  whose `expires_at` is at or before now, with the same `401
+  invalid token` as an unknown or revoked one. The OAuth provider's
+  `resolveExternalToken` (`src/oauth.js`) applies the same predicate,
+  so an expired `tb_` token is refused on `/mcp` and REST alike.
 - `authenticate()` only resolves token → user. It does not care how the
   token was issued, and nothing downstream changes when a new issuance
   path is added.
@@ -187,25 +193,44 @@ There are no passwords. Email is the identity proof
 3. Rate limits: at most 5 links per email per hour and 20 per request
    IP per hour. Over the limit the response is still the generic 200,
    but nothing is created or sent.
-4. `GET /auth/verify?token=...` hashes and looks up the token. Unknown,
-   expired, and already-used tokens all get the same error page
-   ("invalid or expired", no oracle detail). On success the link is
-   marked used (single use, claimed atomically), the user is found by
-   email in `core_users` or created (name = email local part), and a
-   normal API token is issued via `issueToken()` with label
-   `magic-link`, shown exactly once: an HTML page with copy-paste
-   instructions for the assistant's config, or JSON
-   (`{ ok, email, token }`) when the request asks for JSON
-   (`Accept: application/json`). JSON errors use the standard error
-   shape (`invalid_magic_link`). (With
-   `Accept: application/json` the verify response is JSON instead —
-   `{ ok, email, token }` — for programmatic clients; the error cases
-   return the standard error shape with code `invalid_magic_link`.)
+4. `GET /auth/verify?token=...` hashes and looks up the token but does
+   **not** claim it, create a session, or issue anything: mail
+   security scanners (Outlook Safe Links, Mimecast, ...) pre-fetch GET
+   links, and a GET that consumed the link would burn it or hand the
+   scanner the session. It renders a "Continue signing in as <email>"
+   page whose form `POST`s the token to `/auth/verify` (the same
+   GET-page / POST-accept pattern as invites). Unknown, expired, and
+   already-used tokens all get the same error page ("invalid or
+   expired", no oracle detail). Any number of GETs leave the link
+   redeemable. With `Accept: application/json` the GET returns
+   `{ ok, email, redeem: { method, path } }` (still without claiming).
+   `POST /auth/verify` redeems: the token is read from a form field
+   (`application/x-www-form-urlencoded`, what the page posts) or a JSON
+   body (`{ "token": "ml_..." }`). On success the link is marked used
+   (single use, claimed atomically), the user is found by email in
+   `core_users` or created (name = email local part), and a normal API
+   token is issued via `issueToken()` with label `magic-link`, shown
+   exactly once: an HTML page with copy-paste instructions for the
+   assistant's config, or JSON (`{ ok, email, token }`) when the
+   request asks for JSON (`Accept: application/json`). **Programmatic
+   clients** therefore `GET` the emailed link only if they want to
+   validate it, and `POST /auth/verify` with `Content-Type:
+   application/json`, `Accept: application/json` and `{ "token": ... }`
+   to sign in. JSON errors use the standard error shape
+   (`invalid_magic_link`). Both responses are `Cache-Control: no-store`.
    If the verify created the user, the `calories` module is enabled
    for them by default (see "New-user default" above), and the HTML
-   page links to `/tools#token=<the issued token>` ("Choose your
-   tools") so they can adjust module enablement right away.
-5. Verify **also starts a browser session** (below) and sets its
+   page links to plain `/tools` ("Choose your tools"; the session
+   cookie signs that page in) so they can adjust module enablement
+   right away.
+   **A token is minted only when it is displayed**: the JSON response
+   and the no-`next` token page. A redemption with a `next`
+   continuation creates the session and redirects, and mints no
+   `tb_` token at all (an unshown token would be a live credential
+   nobody holds). Magic-link tokens expire after 90 days
+   (`MAGIC_LINK_TOKEN_TTL_DAYS`); the page and the JSON response
+   (`expires_at`) say when.
+5. Redeeming **also starts a browser session** (below) and sets its
    cookie on the response — the token page is otherwise unchanged.
 6. `POST /auth/magic-link` accepts an optional `next`: a same-origin
    continuation path, stored on the link row. When present and valid,
@@ -228,14 +253,18 @@ session replaces the pasted token (`src/core/sessions.js`, migration
 `0004_sessions.sql`):
 
 - A session is a random token (`ts_` + 256 bits); only its SHA-256
-  hash is stored in `core_sessions`, with a 30-day expiry and a
-  `revoked_at` for logout. Sessions are created only by magic-link
-  verify.
-- The cookie is `tb_session`: `HttpOnly; Secure; SameSite=Lax;
-  Path=/`, 30-day `Max-Age`.
-- `POST /auth/logout` revokes the current session and clears the
-  cookie. It is idempotent and needs no auth (a stale cookie must
-  always be clearable).
+  hash is stored in `core_sessions`, with a 30-day absolute expiry, a
+  14-day idle timeout (`last_seen_at`, refreshed at most every 5
+  minutes on use) and a `revoked_at` for logout. Sessions are created
+  only by magic-link verify.
+- The cookie is `__Host-tb_session`: `HttpOnly; Secure; SameSite=Lax;
+  Path=/` with no `Domain` (the `__Host-` prefix makes browsers
+  refuse it otherwise, so a sibling subdomain cannot plant it),
+  30-day `Max-Age`. The legacy name `tb_session` is still accepted
+  when reading, during the transition; it is never issued.
+- `POST /auth/logout` revokes the current session and clears both
+  cookie names. It is idempotent and needs no auth (a stale cookie
+  must always be clearable).
 - The `session` and `admin` classes accept the session cookie, and
   nothing else. As a CSRF guard, non-GET requests authenticated by
   cookie must carry the header `X-Toolbox-Page: 1` (the pages set it;
@@ -246,11 +275,15 @@ session replaces the pasted token (`src/core/sessions.js`, migration
 ### Account endpoints: API token management
 
 `GET /api/v1/tokens` lists the caller's tokens as
-`{ "tokens": [{ "id", "label", "created_at", "revoked_at" }] }` —
+`{ "tokens": [{ "id", "label", "created_at", "last_used_at", "revoked_at", "expires_at" }] }` —
 metadata only, never any token material (only hashes exist server-side
 anyway). `POST /api/v1/tokens` with `{ "label": "..." }` (optional,
 default `"api"`, max 80 chars) mints a `tb_` token and returns the
-plaintext exactly once, in that `201` response.
+plaintext exactly once, in that `201` response, together with
+`expires_at`. The body may also carry an optional expiry, either
+`"expires_in_days": <integer 1–3650>` or `"expires_at": "<future
+ISO-8601 timestamp, within 3650 days>"` (not both); omitted means the
+token never expires. Anything else is a `400 validation_error`.
 `DELETE /api/v1/tokens/<id>` revokes one of the caller's tokens; it is
 idempotent, and another user's id returns `404 token_not_found`, like
 any nonexistent id. These endpoints accept the **session cookie only**

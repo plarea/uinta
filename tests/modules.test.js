@@ -210,13 +210,15 @@ test("new magic-link user gets calories enabled by default, exactly once", async
 
   // First sign-in: brand-new user.
   await raw(app, "POST", "/auth/magic-link", { body: { email: "fresh@example.com" } });
-  const page = await raw(app, "GET", `/auth/verify?token=${magicTokenFromEmail(stub.sent[0])}`);
+  const page = await raw(app, "POST", "/auth/verify", { body: { token: magicTokenFromEmail(stub.sent[0]) } });
   assert.equal(page.status, 200);
   const apiToken = /(tb_[0-9a-f]+)/.exec(page.text)[1];
   const cookie = page.setCookie.split(";")[0];
 
-  // The verify page links straight into tool selection with the token.
-  assert.ok(page.text.includes(`/tools#token=${apiToken}`), "verify page links to /tools with the token");
+  // The verify page links straight into tool selection; the session
+  // cookie signs /tools in, so no token rides in the URL (issue #45).
+  assert.ok(page.text.includes('<a href="/tools">'), "verify page links to plain /tools");
+  assert.ok(!page.text.includes("#token="), "no token fragment in the link");
 
   // Default: calories on, everything else off; MCP list is not empty.
   const view = byKey((await client.req("GET", "/api/v1/modules", { token: apiToken })).json.modules);
@@ -230,7 +232,7 @@ test("new magic-link user gets calories enabled by default, exactly once", async
 
   // Second sign-in for the same email: toggles must NOT be reset.
   await raw(app, "POST", "/auth/magic-link", { body: { email: "fresh@example.com" } });
-  const page2 = await raw(app, "GET", `/auth/verify?token=${magicTokenFromEmail(stub.sent[1])}`);
+  const page2 = await raw(app, "POST", "/auth/verify", { body: { token: magicTokenFromEmail(stub.sent[1]) } });
   assert.equal(page2.status, 200);
   const apiToken2 = /(tb_[0-9a-f]+)/.exec(page2.text)[1];
   const view2 = byKey((await client.req("GET", "/api/v1/modules", { token: apiToken2 })).json.modules);

@@ -57,7 +57,7 @@
 // switches (service_paused, daily_call_cap). Every error response
 // carries its request_id so a failure can be quoted and found.
 
-import { authenticate, listUserTokens, mintToken, revokeUserToken } from "./core/auth.js";
+import { authenticate, listUserTokens, mintToken, parseTokenExpiry, revokeUserToken } from "./core/auth.js";
 import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
@@ -73,7 +73,7 @@ import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
 import {
-  PAGE_HEADER, clearSessionCookieHeader, resolveSession, revokeSession,
+  PAGE_HEADER, appendClearSessionCookies, resolveSession, revokeSession,
 } from "./core/sessions.js";
 import { first } from "./core/db.js";
 import { validateArgs } from "./core/validate.js";
@@ -164,14 +164,16 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
           return await withRequestId(errorResponse(err), requestId);
         }
       } },
-    { method: "GET", path: "/auth/verify", auth: PUBLIC,
+    // Magic-link verify (#44): GET only shows a confirmation page (link
+    // scanners can't burn the token); the POST from that page redeems it.
+    ...["GET", "POST"].map((method) => ({ method, path: "/auth/verify", auth: PUBLIC,
       handler: async ({ request }) => {
         try {
           return await handleMagicLinkVerify(db, request, registry, env);
         } catch (err) {
           return textFailure(err, "sign-in failed");
         }
-      } },
+      } })),
     // Invites (issue #15): public landing + acceptance. The invite token
     // is the credential; both endpoints are rate-limited per IP inside
     // core/invites.js.
@@ -192,7 +194,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
       handler: async ({ request }) => {
         await revokeSession(db, request);
         const res = jsonResponse(200, { ok: true });
-        res.headers.set("set-cookie", clearSessionCookieHeader());
+        appendClearSessionCookies(res.headers);
         return res;
       } },
     // Page shells. They hold no user data themselves: each renders per
@@ -242,13 +244,14 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
         if (typeof label !== "string" || label.length === 0 || label.length > 80) {
           throw badRequest("label must be a string of 1-80 characters");
         }
-        const minted = await mintToken(db, user.id, label);
+        const minted = await mintToken(db, user.id, label, { expiresAt: parseTokenExpiry(body) });
         // The plaintext is returned exactly once, in this response.
         return jsonResponse(201, {
           token: minted.token,
           id: minted.id,
           label: minted.label,
           created_at: minted.createdAt,
+          expires_at: minted.expiresAt,
         });
       } },
     { method: "DELETE", path: "/api/v1/tokens/:id", auth: SESSION,

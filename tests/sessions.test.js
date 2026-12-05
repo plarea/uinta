@@ -1,5 +1,5 @@
 // Browser sessions (Part 1 + 2 of the OAuth/sessions build):
-//   - magic-link verify also sets the tb_session cookie, with the
+//   - magic-link verify also sets the __Host-tb_session cookie, with the
 //     required attributes, and honors a valid `next` continuation
 //     (redirect) while ignoring invalid/external ones.
 //   - POST /auth/magic-link accepts `next` without changing its
@@ -15,9 +15,11 @@ import assert from "node:assert/strict";
 import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import { createApp } from "../src/index.js";
 import { createUser, issueToken, sha256Hex } from "../src/core/auth.js";
-import { createSession, resolveSession, validateNextPath } from "../src/core/sessions.js";
+import {
+  SESSION_COOKIE, createSession, listUserSessions, resolveSession, sessionCookieHeader, validateNextPath,
+} from "../src/core/sessions.js";
 import { setSetting } from "../src/core/observability.js";
-import { run } from "../src/core/db.js";
+import { first, run } from "../src/core/db.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 
@@ -43,7 +45,7 @@ async function req(app, method, path, { body, headers = {} } = {}) {
 
 function sessionCookiePair(res) {
   const setCookie = res.headers.get("set-cookie") ?? "";
-  const match = /tb_session=[^;]+/.exec(setCookie);
+  const match = /__Host-tb_session=[^;]+/.exec(setCookie);
   return match ? match[0] : null;
 }
 
@@ -56,7 +58,7 @@ async function signIn(h, email, { next, acceptJson = false } = {}) {
   const mail = h.sent[h.sent.length - 1];
   const token = /token=(ml_[0-9a-f]+)/.exec(mail.text ?? mail.html)[1];
   const headers = acceptJson ? { accept: "application/json" } : {};
-  return req(h.app, "GET", `/auth/verify?token=${token}`, { headers });
+  return req(h.app, "POST", "/auth/verify", { body: { token }, headers });
 }
 
 test("validateNextPath: only allowlisted same-origin paths survive", () => {
@@ -83,7 +85,7 @@ test("verify sets the session cookie with the required attributes (HTML and JSON
   const res = await signIn(h, "cookie@example.com");
   assert.equal(res.status, 200);
   const setCookie = res.headers.get("set-cookie");
-  assert.match(setCookie, /^tb_session=ts_[0-9a-f]{64};/);
+  assert.match(setCookie, /^__Host-tb_session=ts_[0-9a-f]{64};/);
   for (const attr of ["HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=2592000"]) {
     assert.ok(setCookie.includes(attr), `cookie has ${attr}`);
   }
@@ -94,7 +96,7 @@ test("verify sets the session cookie with the required attributes (HTML and JSON
   const json = await signIn(h2, "cookie2@example.com", { acceptJson: true });
   assert.equal(json.status, 200);
   assert.match((await json.json()).token, /^tb_/);
-  assert.match(json.headers.get("set-cookie"), /^tb_session=ts_[0-9a-f]{64};/);
+  assert.match(json.headers.get("set-cookie"), /^__Host-tb_session=ts_[0-9a-f]{64};/);
 });
 
 test("verify redirects to a valid next and still sets the cookie", async () => {
@@ -143,7 +145,7 @@ test("cookie auth: modules GET works with a session, 401 without one", async () 
 
   const anon = await req(h.app, "GET", "/api/v1/modules");
   assert.equal(anon.status, 401);
-  const bogus = await req(h.app, "GET", "/api/v1/modules", { headers: { cookie: "tb_session=ts_nope" } });
+  const bogus = await req(h.app, "GET", "/api/v1/modules", { headers: { cookie: "__Host-tb_session=ts_nope" } });
   assert.equal(bogus.status, 401);
 });
 
@@ -186,7 +188,7 @@ test("tokens API: list shows no material, mint shows the token exactly once, rev
   const list1 = await (await req(h.app, "GET", "/api/v1/tokens", { headers: { cookie } })).json();
   assert.equal(list1.tokens.length, 1, "the magic-link token from sign-in is listed");
   for (const t of list1.tokens) {
-    assert.deepEqual(Object.keys(t).sort(), ["created_at", "id", "label", "last_used_at", "revoked_at"]);
+    assert.deepEqual(Object.keys(t).sort(), ["created_at", "expires_at", "id", "label", "last_used_at", "revoked_at"]);
     assert.equal(t.label, "magic-link");
     assert.equal(t.revoked_at, null);
   }
@@ -231,7 +233,7 @@ test("tokens API is tenant-scoped: another user's token is invisible and unrevoc
 
   const other = await createUser(h.db, { name: "Other", email: "other@example.com" });
   const { token: otherSession } = await createSession(h.db, other.id);
-  const pageB = { cookie: `tb_session=${otherSession}`, "x-toolbox-page": "1" };
+  const pageB = { cookie: `__Host-tb_session=${otherSession}`, "x-toolbox-page": "1" };
 
   const listB = await (await req(h.app, "GET", "/api/v1/tokens", { headers: pageB })).json();
   assert.ok(!listB.tokens.some((t) => t.id === minted.id), "B's list excludes A's token");
@@ -259,7 +261,7 @@ test("logout revokes the session and clears the cookie", async () => {
 test("session helpers: expired and revoked sessions do not resolve", async () => {
   const h = await harness();
   const user = await createUser(h.db, { name: "Exp", email: "exp@example.com" });
-  const reqWith = (token) => new Request("http://test/", { headers: { cookie: `tb_session=${token}` } });
+  const reqWith = (token) => new Request("http://test/", { headers: { cookie: `__Host-tb_session=${token}` } });
 
   const live = await createSession(h.db, user.id);
   assert.equal((await resolveSession(h.db, reqWith(live.token))).user.id, user.id);
@@ -268,6 +270,166 @@ test("session helpers: expired and revoked sessions do not resolve", async () =>
   await run(h.db, "UPDATE core_sessions SET expires_at = ? WHERE token_hash = ?",
     new Date(Date.now() - 1000).toISOString(), await sha256Hex(stale.token));
   assert.equal(await resolveSession(h.db, reqWith(stale.token)), null, "expired session resolves to null");
+});
+
+// ---------- cookie hardening: __Host- prefix, legacy name, idle timeout (#67) ----------
+
+const MINUTE = 60 * 1000;
+const DAY = 24 * 60 * MINUTE;
+
+async function seenAt(db, token) {
+  return (await first(db, "SELECT last_seen_at FROM core_sessions WHERE token_hash = ?", await sha256Hex(token))).last_seen_at;
+}
+async function setSeenAt(db, token, iso) {
+  await run(db, "UPDATE core_sessions SET last_seen_at = ? WHERE token_hash = ?", iso, await sha256Hex(token));
+}
+const withCookie = (cookie) => new Request("http://test/", { headers: { cookie } });
+
+test("session cookie is __Host-tb_session with exactly the required attributes", async () => {
+  assert.equal(SESSION_COOKIE, "__Host-tb_session");
+  const header = sessionCookieHeader("ts_abc");
+  const [pair, ...attrs] = header.split(";").map((p) => p.trim());
+  assert.equal(pair, "__Host-tb_session=ts_abc");
+  assert.deepEqual(attrs.sort(), ["HttpOnly", "Max-Age=2592000", "Path=/", "SameSite=Lax", "Secure"]);
+  // __Host- requires Secure, Path=/ and NO Domain attribute.
+  assert.ok(!/domain/i.test(header), "no Domain attribute");
+
+  // The same header comes out of the real verify flow.
+  const h = await harness();
+  const res = await signIn(h, "attrs@example.com");
+  const setCookie = res.headers.get("set-cookie");
+  assert.ok(setCookie.startsWith("__Host-tb_session="));
+  assert.ok(!/domain/i.test(setCookie), "verify sets no Domain attribute");
+  assert.ok(!/(^|,\s*)tb_session=/.test(setCookie), "the legacy name is never issued");
+});
+
+test("legacy tb_session cookie is still accepted for reads", async () => {
+  const h = await harness();
+  const user = await createUser(h.db, { name: "Old", email: "legacy@example.com" });
+  const { token } = await createSession(h.db, user.id);
+
+  const direct = await resolveSession(h.db, withCookie(`tb_session=${token}`));
+  assert.equal(direct.user.id, user.id);
+
+  const api = await req(h.app, "GET", "/api/v1/modules", { headers: { cookie: `tb_session=${token}` } });
+  assert.equal(api.status, 200, "an account endpoint accepts the legacy cookie");
+  const page = await h.app.handle(new Request("http://test/connect", { headers: { cookie: `tb_session=${token}` } }));
+  assert.ok((await page.text()).includes("legacy@example.com"));
+});
+
+test("when both cookie names are sent the current one wins; a dead one falls through", async () => {
+  const h = await harness();
+  const a = await createUser(h.db, { name: "A", email: "a-both@example.com" });
+  const b = await createUser(h.db, { name: "B", email: "b-both@example.com" });
+  const sa = await createSession(h.db, a.id);
+  const sb = await createSession(h.db, b.id);
+
+  const both = await resolveSession(h.db, withCookie(`tb_session=${sa.token}; __Host-tb_session=${sb.token}`));
+  assert.equal(both.user.id, b.id, "__Host- cookie is preferred over the legacy one");
+
+  const deadNew = await resolveSession(h.db, withCookie(`__Host-tb_session=ts_nope; tb_session=${sa.token}`));
+  assert.equal(deadNew.user.id, a.id, "an unknown current cookie falls back to a valid legacy one");
+
+  assert.equal(await resolveSession(h.db, withCookie("tb_sessionx=1; other=2")), null);
+});
+
+test("logout clears both cookie names and revokes the sessions behind both", async () => {
+  const h = await harness();
+  const user = await createUser(h.db, { name: "Out", email: "out@example.com" });
+  const current = await createSession(h.db, user.id);
+  const legacy = await createSession(h.db, user.id);
+  const cookie = `__Host-tb_session=${current.token}; tb_session=${legacy.token}`;
+
+  const out = await req(h.app, "POST", "/auth/logout", { headers: { cookie } });
+  assert.equal(out.status, 200);
+  const cleared = out.headers.getSetCookie();
+  assert.equal(cleared.length, 2, "one Set-Cookie per cookie name");
+  for (const name of ["__Host-tb_session", "tb_session"]) {
+    const line = cleared.find((c) => c.startsWith(`${name}=;`));
+    assert.ok(line, `${name} is cleared`);
+    for (const attr of ["Max-Age=0", "Path=/", "Secure", "HttpOnly"]) assert.ok(line.includes(attr), `${name}: ${attr}`);
+    assert.ok(!/domain/i.test(line));
+  }
+  assert.equal(await resolveSession(h.db, withCookie(`__Host-tb_session=${current.token}`)), null);
+  assert.equal(await resolveSession(h.db, withCookie(`tb_session=${legacy.token}`)), null);
+
+  // Logout with no cookie is still a clean, idempotent 200 that clears both.
+  const bare = await req(h.app, "POST", "/auth/logout");
+  assert.equal(bare.status, 200);
+  assert.equal(bare.headers.getSetCookie().length, 2);
+});
+
+test("createSession records last_seen_at", async () => {
+  const h = await harness();
+  const user = await createUser(h.db, { name: "Seen", email: "seen@example.com" });
+  const before = Date.now();
+  const { token } = await createSession(h.db, user.id);
+  const seen = Date.parse(await seenAt(h.db, token));
+  assert.ok(seen >= before - 1000 && seen <= Date.now() + 1000);
+});
+
+test("idle timeout: a session unused for 14 days stops resolving; use within 14 days keeps it", async () => {
+  const h = await harness();
+  const user = await createUser(h.db, { name: "Idle", email: "idle@example.com" });
+  const { token } = await createSession(h.db, user.id);
+  const cookie = `__Host-tb_session=${token}`;
+  const t0 = Date.now();
+
+  // 13 days idle: still live (and the timestamp is refreshed).
+  await setSeenAt(h.db, token, new Date(t0 - 13 * DAY).toISOString());
+  assert.ok(await resolveSession(h.db, withCookie(cookie)));
+  assert.ok(Date.parse(await seenAt(h.db, token)) >= t0 - 1000, "last_seen_at refreshed on use");
+
+  // Exactly at / past 14 days idle: expired, and an expired session is not revived by being presented.
+  await setSeenAt(h.db, token, new Date(t0 - 14 * DAY - MINUTE).toISOString());
+  assert.equal(await resolveSession(h.db, withCookie(cookie)), null);
+  assert.equal(await seenAt(h.db, token), new Date(t0 - 14 * DAY - MINUTE).toISOString(), "not refreshed once idle-expired");
+  const api = await req(h.app, "GET", "/api/v1/modules", { headers: { cookie } });
+  assert.equal(api.status, 401, "the account API rejects an idle-expired session");
+  assert.deepEqual(await listUserSessions(h.db, user.id), [], "idle sessions are not listed");
+
+  // Injectable clock: the same fresh session idles out when `now` jumps 15 days ahead.
+  const fresh = await createSession(h.db, user.id);
+  const freshCookie = `__Host-tb_session=${fresh.token}`;
+  assert.ok(await resolveSession(h.db, withCookie(freshCookie)));
+  assert.equal(await resolveSession(h.db, withCookie(freshCookie), { now: new Date(t0 + 15 * DAY) }), null);
+});
+
+test("idle timeout: a NULL last_seen_at falls back to created_at; the 30-day cap still applies", async () => {
+  const h = await harness();
+  const user = await createUser(h.db, { name: "Null", email: "null@example.com" });
+  const old = await createSession(h.db, user.id);
+  await run(h.db, "UPDATE core_sessions SET last_seen_at = NULL, created_at = ? WHERE token_hash = ?",
+    new Date(Date.now() - 20 * DAY).toISOString(), await sha256Hex(old.token));
+  assert.equal(await resolveSession(h.db, withCookie(`__Host-tb_session=${old.token}`)), null);
+
+  const recent = await createSession(h.db, user.id);
+  await run(h.db, "UPDATE core_sessions SET last_seen_at = NULL WHERE token_hash = ?", await sha256Hex(recent.token));
+  assert.ok(await resolveSession(h.db, withCookie(`__Host-tb_session=${recent.token}`)));
+
+  // Active use never extends past the absolute 30-day cap.
+  const capped = await createSession(h.db, user.id);
+  await run(h.db, "UPDATE core_sessions SET expires_at = ? WHERE token_hash = ?",
+    new Date(Date.now() - 1000).toISOString(), await sha256Hex(capped.token));
+  assert.equal(await resolveSession(h.db, withCookie(`__Host-tb_session=${capped.token}`)), null);
+});
+
+test("last_seen_at refresh is throttled to once every 5 minutes", async () => {
+  const h = await harness();
+  const user = await createUser(h.db, { name: "Thr", email: "throttle@example.com" });
+  const { token } = await createSession(h.db, user.id);
+  const request = withCookie(`__Host-tb_session=${token}`);
+  const base = Date.parse(await seenAt(h.db, token));
+
+  await resolveSession(h.db, request, { now: new Date(base + 4 * MINUTE) });
+  assert.equal(Date.parse(await seenAt(h.db, token)), base, "no write within the throttle window");
+
+  const later = new Date(base + 6 * MINUTE);
+  await resolveSession(h.db, request, { now: later });
+  assert.equal(await seenAt(h.db, token), later.toISOString(), "refreshed after the window");
+
+  await resolveSession(h.db, request, { now: new Date(later.getTime() + MINUTE) });
+  assert.equal(await seenAt(h.db, token), later.toISOString(), "and throttled again");
 });
 
 test("/connect renders the sign-in form logged out and the account view logged in", async () => {

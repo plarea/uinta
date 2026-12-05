@@ -363,6 +363,12 @@ async function cacheCandidate(db, c) {
   );
 }
 
+// Escape LIKE wildcards in user input so the query text matches
+// literally; the cache lookup below declares ESCAPE '\' to match.
+function escapeLike(s) {
+  return s.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
 async function searchFood(ctx, args = {}) {
   const { db } = ctx;
   const hasQ = typeof args.q === "string" && args.q.trim() !== "";
@@ -379,8 +385,8 @@ async function searchFood(ctx, args = {}) {
   } else {
     cacheRows = await all(
       db,
-      "SELECT * FROM cal_foods_cache WHERE name_norm LIKE ? LIMIT ?",
-      `%${args.q.trim().toLowerCase()}%`, limit,
+      "SELECT * FROM cal_foods_cache WHERE name_norm LIKE ? ESCAPE '\\' LIMIT ?",
+      `%${escapeLike(args.q.trim().toLowerCase())}%`, limit,
     );
   }
   if (cacheRows.length) {

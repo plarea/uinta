@@ -172,7 +172,7 @@ test("every served page is free of inline scripts and style attributes", async (
 test("no-store on the secret-bearing responses", async () => {
   const h = await harness();
 
-  // Magic-link verify, HTML variant: the page displays a fresh API
+  // Magic-link verify, HTML variant: the redeemed page displays a fresh API
   // token, and its session cookie must survive the header wrapper.
   await h.call(new Request(`${BASE}/auth/magic-link`, {
     method: "POST",
@@ -182,19 +182,32 @@ test("no-store on the secret-bearing responses", async () => {
   assert.equal(h.sent.length, 1);
   const link = /https:\/\/toolbox\.txe\.app\/auth\/verify\?token=\S+/.exec(h.sent[0].text)?.[0];
   assert.ok(link, "sign-in email carries the verify link");
-  const verify = await h.call(new Request(link));
+  // GET only renders the confirmation form (#44): no token, no cookie.
+  const confirm = await h.call(new Request(link));
+  assert.equal(confirm.status, 200);
+  assert.equal(confirm.headers.get("cache-control"), "no-store");
+  assertSecurityHeaders(confirm, "verify confirmation page");
+  const confirmHtml = await confirm.text();
+  assertNoInline(confirmHtml, "verify confirmation page");
+  assert.doesNotMatch(confirmHtml, /tb_[0-9a-f]{64}/);
+  assert.equal(confirm.headers.getSetCookie().length, 0, "GET sets no cookie");
+  const verify = await h.call(new Request(`${BASE}/auth/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ token: new URL(link).searchParams.get("token") }).toString(),
+  }));
   assert.equal(verify.status, 200);
   assert.equal(verify.headers.get("cache-control"), "no-store");
   assertSecurityHeaders(verify, "verify page");
   const verifyHtml = await verify.text();
   assert.match(verifyHtml, /tb_[0-9a-f]{64}/);
   assertNoInline(verifyHtml, "verify page");
-  assert.ok(verify.headers.getSetCookie().some((c) => c.startsWith("tb_session=")), "session cookie preserved");
+  assert.ok(verify.headers.getSetCookie().some((c) => c.startsWith("__Host-tb_session=")), "session cookie preserved");
 
   // Creating a token from the signed-in session (token management is
   // session-only, issue #39) is no-store: the response body is a secret
   // shown once.
-  const cookie = verify.headers.getSetCookie().find((c) => c.startsWith("tb_session=")).split(";")[0];
+  const cookie = verify.headers.getSetCookie().find((c) => c.startsWith("__Host-tb_session=")).split(";")[0];
   const created = await h.call(new Request(`${BASE}/api/v1/tokens`, {
     method: "POST",
     headers: { cookie, "x-toolbox-page": "1", "content-type": "application/json" },
