@@ -14,8 +14,8 @@
 //   - admin matrix: anonymous 401, non-admin 404 on every endpoint;
 //   - the invite email goes through the EMAIL binding with the right
 //     link and expiry text, and only the token hash is stored;
-//   - the public endpoints have no in-memory rate limiter (#65): the
-//     256-bit token is the control.
+//   - the 256-bit token is the control (#65); the public endpoints
+//     share the per-client public budget in core/throttle.js (#89).
 
 import { PUBLIC_LIMIT, setThrottleClock } from "../src/core/throttle.js";
 import { test } from "node:test";

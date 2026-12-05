@@ -183,7 +183,8 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
         }
       } })),
     // Invites (issue #15): public landing + acceptance. The invite token
-    // is the credential (256-bit; no rate limit, see core/invites.js).
+    // is the credential (256-bit; the endpoints also share the per-client
+    // public budget, see core/throttle.js and core/invites.js).
     { method: "POST", path: "/invite/:token/accept", auth: PUBLIC,
       handler: async ({ request, match }) => {
         try {
@@ -429,7 +430,9 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // provider-shaped (userId:grantId:secret) OAuth access token keep
     // their own response and are only subject to the log bound: an
     // expired OAuth token needs its 401 to refresh, and connectors share
-    // egress IPs. Any other bearer string counts like a bad tb_ token.
+    // egress IPs. Any other bearer string counts like a bad tb_ token; a request
+    // with no Authorization header at all does not count (it guesses
+    // nothing, and the /tools page makes one on every anonymous load).
     const credential = err instanceof HttpError && err.status === 401
       && isThrottleableCredential(request.headers.get("authorization"));
     const verdict = apiSurface ? await noteFailedAuth(env, request, { credential }) : { throttled: false, log: null };

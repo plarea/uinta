@@ -92,6 +92,13 @@ test("an arbitrary non-tb_ bearer cannot opt out of the throttle", async () => {
   assert.equal((await over.json()).error.code, "rate_limited");
 });
 
+test("requests with no Authorization header are never throttled, only log-bounded", async () => {
+  const { app, db } = await setup();
+  const anon = () => app.handle(new Request("http://test/api/v1/modules", { headers: { "cf-connecting-ip": "203.0.113.29" } }));
+  for (let i = 0; i < FAILED_AUTH_LIMIT * 3; i++) assert.equal((await anon()).status, 401, `attempt ${i + 1}`);
+  assert.ok((await logRows(db)).length <= FAILED_AUTH_LOG_PER_CLIENT + 2, "log rows stay bounded");
+});
+
 test("logout is not budgeted: a signed-in user can always sign out from a busy address", async () => {
   const { app, sessions } = await setup({ withSessions: true });
   const ip = "203.0.113.27";

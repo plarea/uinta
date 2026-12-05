@@ -166,8 +166,12 @@ both; the numbers are constants at the top of that file.
   `Retry-After: 60` instead of `401` (one `auth_throttled` summary row
   is written when it trips). A request that **authenticates** is never
   throttled, so a noisy client cannot lock its own valid token out. Only a
-  failed credential (`401`) counts: a `tb_` token, a missing one, or any
-  bearer that is not shaped like a provider-issued token. A valid token with the
+  failed credential (`401`) counts: a `tb_` token (including a valid one
+  sent to a session-only route, which is a client bug), or any bearer that
+  is not shaped like a provider-issued token. A request with no
+  `Authorization` header does not count (it guesses nothing, and the
+  `/tools` page makes one on every anonymous load); it is still bounded by
+  the log bound. A valid token with the
   wrong scope or plane (`403`, with its re-authorize challenge), a server
   fault, and an expired or revoked provider-shaped OAuth access token
   (`userId:grantId:secret`; it needs its `401` to refresh, and hosted

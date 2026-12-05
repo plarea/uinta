@@ -169,16 +169,19 @@ export function isBudgetedPublicPath(pathname) {
   return BUDGETED_AUTH_PATHS.has(pathname) || pathname.startsWith("/invite/");
 }
 
-// Whether a failed credential counts toward the throttle: no credential
-// at all, a tb_ token, or any bearer that is not shaped like a token the
+// Whether a failed credential counts toward the throttle: a tb_ token,
+// or any bearer that is not shaped like a token the
 // OAuth provider issued (userId:grantId:secret). Only a provider-shaped
 // token that is expired or revoked is NOT counted: its 401 is what makes
 // a client refresh, and hosted connectors share egress IPs. Any other
 // string ("Bearer x") is not a refreshable credential, so it cannot be
-// used to opt out of the throttle.
+// used to opt out of the throttle. A request with NO Authorization header
+// is not counted either: it guesses nothing, and the /tools page makes
+// exactly such a request on every anonymous load (a 401 it relies on to
+// show the sign-in prompt). Those failures are still log-bounded.
 const PROVIDER_TOKEN_SHAPE = /^[^:\s]+:[^:\s]+:[^:\s]+$/;
 export function isThrottleableCredential(authorization) {
-  if (!authorization) return true;
+  if (!authorization) return false;
   const m = /^Bearer\s+(\S+)/i.exec(authorization);
   return m === null || m[1].startsWith("tb_") || !PROVIDER_TOKEN_SHAPE.test(m[1]);
 }
