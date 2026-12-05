@@ -10,6 +10,7 @@
 
 - [ ] `npm run check` passes (lint + typecheck + full test suite)
 - [ ] New or changed behavior is covered by tests
+- [ ] Claude review findings addressed (blocking fixed or disputed with evidence; should-fix fixed or ticketed)
 
 ## Docs
 
