@@ -154,6 +154,35 @@ test("public /auth and /invite pages: a per-client request budget, then 429", as
   assert.equal((await hit("203.0.113.30", "/docs")).status, 200, "other public pages are not counted");
 });
 
+test("/auth/magic-link shares the public budget with /auth/verify and /invite/*", async () => {
+  const { app } = await setup();
+  const ip = "203.0.113.32";
+  const link = (i) => app.handle(new Request("http://test/auth/magic-link", {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({ email: `budget${i}@example.com` }),
+  }));
+  const verify = () => app.handle(new Request("http://test/auth/verify?token=ml_nope", { headers: { "cf-connecting-ip": ip } }));
+  for (let i = 0; i < PUBLIC_LIMIT - 5; i++) assert.notEqual((await link(i)).status, 429, `magic-link ${i + 1}`);
+  for (let i = 0; i < 5; i++) assert.equal((await verify()).status, 400, `verify ${i + 1}`);
+  const over = await link(999);
+  assert.equal(over.status, 429, "the mixed paths used up one shared budget");
+  assert.equal((await over.json()).error.code, "rate_limited");
+});
+
+test("the Workers Rate Limiting binding also tightens the public budget (pub:<client>)", async () => {
+  const calls = [];
+  const env = { AUTH_RATE_LIMIT: { async limit({ key }) { calls.push(key); return { success: false }; } } };
+  const { app } = await setup({ env });
+  const res = await app.handle(new Request("http://test/invite/x", { headers: { "cf-connecting-ip": "203.0.113.33" } }));
+  assert.equal(res.status, 429);
+  assert.equal((await res.json()).error.code, "rate_limited");
+  assert.deepEqual(calls, ["pub:203.0.113.33"]);
+  const docs = await app.handle(new Request("http://test/docs", { headers: { "cf-connecting-ip": "203.0.113.33" } }));
+  assert.equal(docs.status, 200, "an unbudgeted public page never consults the binding");
+  assert.equal(calls.length, 1);
+});
+
 test("the Workers Rate Limiting binding decides when bound", async () => {
   const calls = [];
   let allow = false;
