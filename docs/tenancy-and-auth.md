@@ -525,9 +525,12 @@ so a token can sit in Cloudflare's log store. Decision:
   With the binding present, `tests/invites.test.js` runs issuance and both
   flows and asserts no console line or `core_request_log` row contains a
   token.
-- **Magic links are low exposure.** 15-minute expiry, single use, and
-  redeemed by `POST` with the token in the body (#44), so a logged
-  link is dead long before anyone could use it.
+- **Magic links are low exposure, not zero.** 15-minute expiry and
+  single use, redeemed by `POST` with the token in the body (#44). The
+  logged `GET /auth/verify?token=` does not claim the link, so for up to
+  15 minutes (or until the real user redeems it) a reader of Workers
+  Logs could redeem it. Accepted: the readers are the account owner and
+  Cloudflare, and the window is short.
 - **Invites are the residual risk, accepted.** An invite is valid for
   30 days and, until accepted, a logged URL could be used by whoever
   can read Workers Logs (the account owner and Cloudflare). No
