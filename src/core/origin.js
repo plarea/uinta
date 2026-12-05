@@ -30,18 +30,22 @@
 //          OWN same-origin POSTs under no-referrer, so it is not
 //          refused on its own: it falls back to `Referer`, which is
 //          absent under no-referrer (allowed) or names a foreign
-//          origin (refused). ACCEPTED RESIDUAL RISK: on such a browser
-//          ANY cross-site page that sets its own no-referrer policy
-//          (`<meta name="referrer" content="no-referrer">`, or a
-//          sandboxed frame) also sends `Origin: null` and no
-//          `Referer`, so it passes this layer. `POST /auth/verify` and
-//          `POST /invite/:token/accept` need no cookie and no page
-//          header, so there this check is their only CSRF defence and
-//          it is bypassable (login CSRF); cookie-authenticated writes
-//          still need X-Toolbox-Page, and consent still needs the
-//          SameSite cookie and the provider's __Host- binding cookie.
-//          The fix would be `Referrer-Policy: same-origin` so same-origin
-//          POSTs carry a real Origin and "null" can be refused.
+//          origin (refused). On such a browser ANY cross-site page that
+//          sets its own no-referrer policy (`<meta name="referrer"
+//          content="no-referrer">`, or a sandboxed frame) also sends
+//          `Origin: null` and no `Referer`, so it passes this generic
+//          rule; the cookie-authenticated writes behind it still need
+//          X-Toolbox-Page, and consent still needs the SameSite cookie
+//          and the provider's __Host- binding cookie.
+//        - `refuseOpaqueOrigin` closes that gap for the two endpoints
+//          that need no cookie and no page header, `POST /auth/verify`
+//          and `POST /invite/:token/accept` (login CSRF otherwise). The
+//          pages that post to them are served with `Referrer-Policy:
+//          same-origin` (security-headers.js), so their own form POST
+//          carries a real Origin, and on those two endpoints an
+//          `Origin: null` (without Sec-Fetch-Site) is refused outright.
+//          A request with no Origin at all (a non-browser client) is
+//          still allowed.
 //        - anything unparseable is refused.
 //
 // Do not open CORS on account or admin APIs without revisiting this
@@ -55,13 +59,14 @@ function originOf(value) {
   }
 }
 
-export function isCrossOrigin(request, env) {
+export function isCrossOrigin(request, env, { refuseOpaqueOrigin = false } = {}) {
   const fetchSite = request.headers.get("sec-fetch-site");
   if (fetchSite !== null) {
     const site = fetchSite.trim().toLowerCase();
     return site !== "same-origin" && site !== "none";
   }
   let source = request.headers.get("origin");
+  if (refuseOpaqueOrigin && source === "null") return true;
   if (source === null || source === "null") {
     // Absent, or opaque ("null"): the Referer decides when there is one.
     const referer = request.headers.get("referer");

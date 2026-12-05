@@ -60,6 +60,18 @@ test("isCrossOrigin: Sec-Fetch-Site decides when present (the no-referrer policy
   assert.equal(isCrossOrigin(req({ origin: "null", referer: `${EVIL}/p` }), env), true);
 });
 
+test("isCrossOrigin refuseOpaqueOrigin: Origin null is refused without Sec-Fetch-Site; nothing else changes", () => {
+  const env = { APP_BASE_URL: "https://toolbox.txe.app" };
+  const strict = (headers) => isCrossOrigin(req(headers), env, { refuseOpaqueOrigin: true });
+  assert.equal(strict({ origin: "null" }), true, "a no-referrer cross-site page on an old browser");
+  assert.equal(strict({ origin: "null", referer: `${SITE}/auth/verify` }), true, "even with a same-origin Referer");
+  assert.equal(strict({ origin: SITE }), false, "a real same-origin Origin (the page serves same-origin referrer policy)");
+  assert.equal(strict({ origin: EVIL }), true);
+  assert.equal(strict({}), false, "a non-browser client sends no Origin");
+  assert.equal(strict({ origin: "null", "sec-fetch-site": "same-origin" }), false, "modern browsers: Sec-Fetch-Site decides");
+  assert.equal(strict({ origin: "null", "sec-fetch-site": "cross-site" }), true);
+});
+
 // The headers a real browser sends for a same-origin POST to this app:
 // the app serves no-referrer, so Origin is the string "null".
 const BROWSER_SAME_ORIGIN = { origin: "null", "sec-fetch-site": "same-origin" };
@@ -128,6 +140,18 @@ test("invite accept: a cross-origin POST is a 403 page and the invite stays pend
   assert.equal(row.accepted_at, null);
 
   assert.equal((await accept(BROWSER_CROSS_SITE)).status, 403);
+  // A browser without Sec-Fetch-Site: a cross-site page with its own
+  // no-referrer policy sends Origin "null" (login CSRF) and is refused;
+  // the accept form (served with same-origin referrer policy) sends a real Origin.
+  const nullOrigin = await accept({ origin: "null" });
+  assert.equal(nullOrigin.status, 403);
+  assert.equal(nullOrigin.headers.get("set-cookie"), null);
+  assert.equal(await first(db, "SELECT id FROM core_users WHERE email = ?", "new@example.com"), null, "still no account");
+  assert.equal((await accept({ origin: "null", referer: `${SITE}/invite/x` })).status, 403);
+  const landing = await app.handle(new Request(`${SITE}/invite/${inviteToken}`));
+  assert.equal(landing.status, 200);
+  assert.equal(landing.headers.get("referrer-policy"), "same-origin", "the landing page opts in");
+  assert.notEqual((await app.handle(new Request(`${SITE}/invite/inv_nope`))).headers.get("referrer-policy"), "same-origin", "the error page does not opt in");
   assert.equal((await accept(BROWSER_SAME_ORIGIN)).status, 302, "a real browser's same-origin accept works");
 });
 
@@ -155,6 +179,20 @@ test("magic-link redeem: a cross-origin POST is a 403 and the link stays usable"
   const link = await first(db, "SELECT used_at FROM core_magic_links WHERE email = ?", "a@example.com");
   assert.equal(link.used_at, null, "the link was not spent");
   assert.ok(users.a, "fixture sanity");
+
+  // A browser without Sec-Fetch-Site: Origin "null" (a cross-site page with
+  // its own no-referrer policy) is refused; the confirm page's form (served
+  // with same-origin referrer policy) sends a real Origin.
+  const nullOrigin = await redeem({ origin: "null" });
+  assert.equal(nullOrigin.status, 403);
+  assert.equal(nullOrigin.headers.get("set-cookie"), null);
+  assert.equal((await redeem({ origin: "null" }, true)).status, 403);
+  assert.equal((await first(db, "SELECT used_at FROM core_magic_links WHERE email = ?", "a@example.com")).used_at, null);
+  const confirm = await app.handle(new Request(`${SITE}/auth/verify?token=${token}`));
+  assert.equal(confirm.status, 200);
+  assert.equal(confirm.headers.get("referrer-policy"), "same-origin", "the confirm page opts in");
+  const bad = await app.handle(new Request(`${SITE}/auth/verify?token=ml_nope`));
+  assert.equal(bad.headers.get("referrer-policy"), "no-referrer", "the error page does not");
 
   const ok = await redeem(BROWSER_SAME_ORIGIN);
   assert.ok([200, 302].includes(ok.status), `same-origin redeem works (${ok.status})`);
@@ -236,4 +274,17 @@ test("deployed entry: no-referrer is served, and a browser same-origin write pas
   assert.equal(ok.headers.get("referrer-policy"), "no-referrer");
   assert.equal((await write(BROWSER_CROSS_SITE)).status, 403);
   assert.equal((await write({ origin: "null", "sec-fetch-site": "cross-site" })).status, 403);
+  // Only the two token landing pages may opt in to same-origin; the wrapper
+  // refuses it anywhere else, and for non-200 and non-GET responses.
+  const { withSecurityHeaders } = await import("../src/core/security-headers.js");
+  const optIn = () => new Response("x", { status: 200, headers: { "referrer-policy": "same-origin" } });
+  const policy = (url, init, res = optIn()) =>
+    withSecurityHeaders(new Request(`${BASE}${url}`, init), res).headers.get("referrer-policy");
+  assert.equal(policy("/auth/verify?token=ml_x"), "same-origin");
+  assert.equal(policy("/invite/inv_x"), "same-origin");
+  assert.equal(policy("/invite/inv_x/accept"), "no-referrer", "not the accept endpoint");
+  assert.equal(policy("/account"), "no-referrer", "not any other page");
+  assert.equal(policy("/auth/verify", { method: "POST" }), "no-referrer", "not a POST response");
+  assert.equal(policy("/auth/verify", undefined, new Response("x", { status: 400, headers: { "referrer-policy": "same-origin" } })), "no-referrer", "not an error page");
+  assert.equal(policy("/auth/verify", undefined, new Response("x")), "no-referrer", "pages must opt in themselves");
 });

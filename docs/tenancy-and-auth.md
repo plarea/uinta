@@ -294,21 +294,25 @@ remove all protection:
    `Referer`) must be this deployment's origin. `Origin: null` is not
    refused by itself, because those browsers send it for their own
    same-origin POSTs under `no-referrer`: the `Referer` decides, and none
-   means allowed. **Accepted residual risk:** on a browser without
-   `Sec-Fetch-Site`, any cross-site page that sets its own `no-referrer`
+   means allowed. That generic rule leaves one gap on a browser without
+   `Sec-Fetch-Site`: a cross-site page that sets its own `no-referrer`
    policy (a `<meta name="referrer">` tag, or a sandboxed frame) also
-   sends `Origin: null` with no `Referer`, so it passes this layer.
-   `POST /auth/verify` and `POST /invite/:token/accept` need no cookie
-   and no page header, so on those browsers this check is their only
-   CSRF defence and it can be bypassed (login CSRF, signing the victim
-   into the attacker's account). Cookie-authenticated writes still need
-   `X-Toolbox-Page`, and the consent decision still needs the `SameSite`
-   cookie and the provider's `__Host-` binding cookie. Current browsers
-   all send `Sec-Fetch-Site` and are fully covered. Closing the gap
-   means serving `Referrer-Policy: same-origin` (same-origin POSTs would
-   then carry a real `Origin` and `null` could be refused outright),
-   which gives up `no-referrer`'s protection for token-bearing URLs, so
-   it is not done here.
+   sends `Origin: null` with no `Referer`. For the cookie-authenticated
+   writes that does not matter (they still need `X-Toolbox-Page`), nor
+   for consent (the `SameSite` cookie and the provider's `__Host-`
+   binding cookie). It would matter for `POST /auth/verify` and
+   `POST /invite/:token/accept`, which need no cookie and no page header
+   (login CSRF: signing the victim into the attacker's account), so on
+   those two endpoints an `Origin: null` without `Sec-Fetch-Site` is
+   refused outright. To keep honest browsers working, the two pages that
+   post to them (`GET /auth/verify` with a valid token, and
+   `GET /invite/:token` for a pending invite) are served with
+   `Referrer-Policy: same-origin`, so their own form POST carries the real
+   `Origin`. This is the only exception to the site-wide `no-referrer`
+   (`withSecurityHeaders` honors it only for those two paths, on a `200`
+   GET): a same-origin policy sends nothing to any other origin, and the
+   token URL goes only to this app's own assets as a `Referer`. A request
+   with no `Origin` at all (a non-browser client) is still allowed.
    Unparseable values are refused. The check runs on every
    cookie-authenticated non-GET request (`403 csrf_check_failed`),
    `POST /auth/logout`, `POST /auth/verify` (magic-link redeem: login

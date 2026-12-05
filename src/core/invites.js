@@ -398,7 +398,10 @@ export async function handleInvitePage(db, request, token) {
   if (!attemptAllowed(requestIp(request))) return tooManyAttemptsPage();
   const row = await pendingInviteForToken(db, token);
   if (!row) return inviteErrorPage();
-  return htmlPage(200, pageShell({
+  // Same-origin referrer policy (only this page, see security-headers.js):
+  // the accept form's POST then carries a real Origin, so accept can
+  // refuse Origin "null".
+  const page = htmlPage(200, pageShell({
     title: "Toolbox — Invite",
     content: `
 <h1>You've been invited to Toolbox</h1>
@@ -415,6 +418,8 @@ password; after this, sign-in is by email link.</p>
 expires on ${escapeHtml(row.expires_at.slice(0, 10))}, and can only be
 used once.</p>`,
   }));
+  page.headers.set("referrer-policy", "same-origin");
+  return page;
 }
 
 // POST /invite/<token>/accept: find-or-create the account, claim the
@@ -423,7 +428,7 @@ used once.</p>`,
 // a magic link instead).
 export async function handleInviteAccept(db, env, request, registry, token) {
   // A form POST from another origin must not sign anyone in (#87).
-  if (isCrossOrigin(request, env)) return crossOriginPage();
+  if (isCrossOrigin(request, env, { refuseOpaqueOrigin: true })) return crossOriginPage();
   if (!attemptAllowed(requestIp(request))) return tooManyAttemptsPage();
   const row = await pendingInviteForToken(db, token);
   if (!row) return inviteErrorPage();
