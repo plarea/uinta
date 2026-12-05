@@ -102,8 +102,10 @@ enabled, so tenant isolation is easy to try by hand.
 Sign-in is by **magic link** — no passwords. `POST /auth/magic-link`
 with an email always returns the same generic `200` (no account
 enumeration), emails a single-use link that expires in 15 minutes, and
-opening it (`GET /auth/verify`) find-or-creates your user and shows a
-bearer token exactly once. Only SHA-256 hashes of the link token, the
+opening it (`GET /auth/verify`) only shows a "Continue signing in" page
+and does **not** use the link, so mail scanners that pre-fetch links
+cannot burn it. Confirming (`POST /auth/verify`) claims the link,
+find-or-creates your user, and shows a bearer token exactly once. Only SHA-256 hashes of the link token, the
 API token, and the session token are ever stored (`core_magic_links`,
 `core_api_tokens`, `core_sessions`).
 

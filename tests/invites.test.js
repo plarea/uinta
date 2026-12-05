@@ -77,7 +77,7 @@ async function magicLinkVerify(app, stub, email) {
   const msgs = magicLinkEmails(stub);
   assert.equal(msgs.length, before + 1, "a sign-in email was sent");
   const token = /token=(ml_[0-9a-f]+)/.exec(msgs[msgs.length - 1].text)[1];
-  return raw(app, "GET", `/auth/verify?token=${token}`, { headers: { accept: "application/json" } });
+  return raw(app, "POST", "/auth/verify", { body: { token }, headers: { accept: "application/json" } });
 }
 
 test("signup gate: signups off + pending invite creates the account at verify; no invite refuses", async () => {
