@@ -256,7 +256,10 @@ async function handleAuthorizeDecision(request, env, helpers) {
   const { redirectTo } = await helpers.completeAuthorization({
     request: approved.request,
     userId: String(resolved.user.id),
-    metadata: { email: resolved.user.email },
+    // Metadata is what listUserGrants returns (props are encrypted):
+    // the uid lets the account page tell this account's connections
+    // from a reused id's leftovers (#76, core/connections.js).
+    metadata: { email: resolved.user.email, uid },
     scope: approved.request.scope,
     props: { userId: String(resolved.user.id), uid, email: resolved.user.email },
   });

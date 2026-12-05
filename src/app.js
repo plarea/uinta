@@ -10,9 +10,11 @@
 //         core/flags.js, issue #22; administration is admin-only)
 //   Core: GET|DELETE /api/v1/account, GET /api/v1/account/sessions,
 //         DELETE /api/v1/account/sessions/<id>,
-//         POST /api/v1/account/sessions/revoke-all
+//         POST /api/v1/account/sessions/revoke-all,
+//         GET /api/v1/account/connections,
+//         DELETE /api/v1/account/connections/<id>
 //         (account self-service, core/account.js; pages at / and
-//         /account, issue #26)
+//         /account, issues #26 and #76)
 //   Admin: /api/v1/admin/* + GET /admin (core/admin.js, core/admin-page.js)
 //
 // This module is the application only. The deployed Worker entry

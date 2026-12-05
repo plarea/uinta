@@ -149,10 +149,13 @@ test("account: signed-in page renders tabs with the email escaped", async () => 
   const res = await handleAccountPage(db, await sessionRequest(db, user.id, "/account"));
   assert.equal(res.status, 200);
   const body = await res.text();
-  for (const tab of ["profile", "sessions", "billing", "delete"]) {
+  for (const tab of ["profile", "sessions", "connections", "billing", "delete"]) {
     assert.ok(body.includes(`data-tab="${tab}"`), `tab ${tab} present`);
   }
   assertEscaped(body, user.email, `${XSS_ESCAPED}@example.com`);
+  assert.ok(body.includes(`id="connections"`), "the Connections panel has its list container");
+  assert.ok(body.includes("disconnects every connected assistant"),
+    "the page says what sign out everywhere does to connections (#76)");
 });
 
 // ---------- connect page ----------
