@@ -18,6 +18,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import util from "node:util";
 import { sessionCookie, setup } from "./helpers.js";
 import { createUser, issueToken, sha256Hex } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
@@ -410,7 +411,7 @@ test("token URLs (#66): the app's own logs never contain an invite or magic-link
   // code that prints links, so it must be inside the window.
   const lines = [];
   const orig = Object.fromEntries(["log", "info", "warn", "error", "debug", "trace"].map((k) => [k, console[k]]));
-  for (const k of Object.keys(orig)) console[k] = (...a) => lines.push(a.map(String).join(" "));
+  for (const k of Object.keys(orig)) console[k] = (...a) => lines.push(util.format(...a));
   const statuses = [];
   let inviteToken;
   let magicToken;
