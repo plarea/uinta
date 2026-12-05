@@ -248,14 +248,18 @@ session replaces the pasted token (`src/core/sessions.js`, migration
 `0004_sessions.sql`):
 
 - A session is a random token (`ts_` + 256 bits); only its SHA-256
-  hash is stored in `core_sessions`, with a 30-day expiry and a
-  `revoked_at` for logout. Sessions are created only by magic-link
-  verify.
-- The cookie is `tb_session`: `HttpOnly; Secure; SameSite=Lax;
-  Path=/`, 30-day `Max-Age`.
-- `POST /auth/logout` revokes the current session and clears the
-  cookie. It is idempotent and needs no auth (a stale cookie must
-  always be clearable).
+  hash is stored in `core_sessions`, with a 30-day absolute expiry, a
+  14-day idle timeout (`last_seen_at`, refreshed at most every 5
+  minutes on use) and a `revoked_at` for logout. Sessions are created
+  only by magic-link verify.
+- The cookie is `__Host-tb_session`: `HttpOnly; Secure; SameSite=Lax;
+  Path=/` with no `Domain` (the `__Host-` prefix makes browsers
+  refuse it otherwise, so a sibling subdomain cannot plant it),
+  30-day `Max-Age`. The legacy name `tb_session` is still accepted
+  when reading, during the transition; it is never issued.
+- `POST /auth/logout` revokes the current session and clears both
+  cookie names. It is idempotent and needs no auth (a stale cookie
+  must always be clearable).
 - The `session` and `admin` classes accept the session cookie, and
   nothing else. As a CSRF guard, non-GET requests authenticated by
   cookie must carry the header `X-Toolbox-Page: 1` (the pages set it;

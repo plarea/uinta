@@ -215,7 +215,7 @@ test("accept: creates the account and session, marks the invite, enables calorie
   const accept = await raw(app, "POST", `/invite/${token}/accept`);
   assert.equal(accept.status, 302);
   assert.equal(accept.headers.get("location"), "/account?notice=invite-welcome");
-  const cookie = /tb_session=([^;]+)/.exec(accept.headers.get("set-cookie") ?? "");
+  const cookie = /__Host-tb_session=([^;]+)/.exec(accept.headers.get("set-cookie") ?? "");
   assert.ok(cookie, "a session cookie was set");
 
   const user = await first(db, "SELECT * FROM core_users WHERE email = ?", "newbie@example.com");
@@ -229,7 +229,7 @@ test("accept: creates the account and session, marks the invite, enables calorie
 
   // The session works: /account renders with the welcome notice.
   const account = await raw(app, "GET", "/account?notice=invite-welcome", {
-    headers: { cookie: `tb_session=${cookie[1]}` },
+    headers: { cookie: `__Host-tb_session=${cookie[1]}` },
   });
   assert.equal(account.status, 200);
   assert.ok(account.text.includes("Welcome to Toolbox"));
@@ -403,7 +403,7 @@ test("admin page: the Invites section renders with the gating copy and batch for
   await inviteViaApi(client, adminSession, ["listed@example.com"], "family");
 
   const { token: sessionToken } = await createSession(db, admin.id);
-  const page = await raw(app, "GET", "/admin", { headers: { cookie: `tb_session=${sessionToken}` } });
+  const page = await raw(app, "GET", "/admin", { headers: { cookie: `__Host-tb_session=${sessionToken}` } });
   assert.equal(page.status, 200);
   assert.ok(page.text.includes("<h2>Invites</h2>"));
   assert.ok(page.text.includes("Invites always work"));

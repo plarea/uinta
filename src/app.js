@@ -73,7 +73,7 @@ import {
   countUserCallsToday, getSettings, isAdmin, logRequest, parseSettings,
 } from "./core/observability.js";
 import {
-  PAGE_HEADER, clearSessionCookieHeader, resolveSession, revokeSession,
+  PAGE_HEADER, appendClearSessionCookies, resolveSession, revokeSession,
 } from "./core/sessions.js";
 import { first } from "./core/db.js";
 import { validateArgs } from "./core/validate.js";
@@ -194,7 +194,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
       handler: async ({ request }) => {
         await revokeSession(db, request);
         const res = jsonResponse(200, { ok: true });
-        res.headers.set("set-cookie", clearSessionCookieHeader());
+        appendClearSessionCookies(res.headers);
         return res;
       } },
     // Page shells. They hold no user data themselves: each renders per
