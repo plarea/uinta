@@ -4,11 +4,11 @@
 // scoped by user_id, and settings/weights/entries are per-user. The shared
 // foods_cache stays global (public nutrition data, no user data in it).
 
-import { all, batch, first, run } from "../../core/db.js";
+import { all, first, run } from "../../core/db.js";
 import { badRequest, notFound, HttpError } from "../../core/errors.js";
-import { sha256Hex } from "../../core/auth.js";
 import { addDays, daysBetween, denverDate } from "../../core/time.js";
 import { validateArgs } from "../../core/validate.js";
+import { createIdempotency } from "../../core/idempotency.js";
 
 const MEALS = ["breakfast", "lunch", "dinner", "snack"];
 const SOURCES = ["usda", "openfoodfacts", "estimate", "manual", "cache"];
@@ -113,46 +113,9 @@ function validateRange(from, to) {
   if (daysBetween(from, to) > 365) throw badRequest("range span must be <= 366 days");
 }
 
-// ---------- idempotency ----------
+// ---------- idempotency (shared helper, A7 #77) ----------
 
-function stableStringify(v) {
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
-  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(v[k])}`).join(",")}}`;
-}
-
-async function idemLookup(db, userId, operation, key, payload) {
-  if (!key) return null;
-  const hash = await sha256Hex(stableStringify(payload));
-  const row = await first(
-    db,
-    "SELECT * FROM cal_idempotency WHERE user_id = ? AND operation = ? AND idem_key = ?",
-    userId, operation, key,
-  );
-  if (!row) return { hash, replay: null };
-  if (row.payload_hash !== hash) {
-    throw new HttpError(409, "idempotency_conflict", "idempotency_key was already used with a different payload");
-  }
-  const body = JSON.parse(row.response_json);
-  body.idempotent_replay = true;
-  return { hash, replay: { status: 200, body } };
-}
-
-// The idempotency record as a prepared statement (A6, #59), so the
-// caller can commit it in the same atomic batch as the write it
-// belongs to. Null when no key was supplied.
-function idemStatement(db, userId, operation, key, hash, status, body) {
-  if (!key) return null;
-  return db.prepare(
-    `INSERT INTO cal_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(userId, operation, key, hash, status, JSON.stringify(body), new Date().toISOString());
-}
-
-// Commit a module write and its idempotency record atomically (A6).
-async function commitWrite(db, statements) {
-  await batch(db, statements.filter(Boolean));
-}
+const idempotency = createIdempotency("cal_idempotency");
 
 // ---------- operations (shared by REST and MCP) ----------
 
@@ -160,7 +123,7 @@ async function logEntry(ctx, args) {
   const { db, user } = ctx;
   const payload = { ...args };
   delete payload.idempotency_key;
-  const idem = await idemLookup(db, user.id, "log_entry", args.idempotency_key, payload);
+  const idem = await idempotency.lookup(db, user.id, "log_entry", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
   const nut = args.nutrition;
@@ -206,7 +169,7 @@ async function logEntry(ctx, args) {
     entry_count: aggregate.entry_count + 1,
   }, settings, date);
   const body = { entry, today, idempotent_replay: false };
-  await commitWrite(db, [
+  const replay = await idempotency.commit(db, [
     db.prepare(
       `INSERT INTO cal_entries (id, user_id, date, occurred_at, meal, description, quantity,
          serving_label, kcal, protein_g, carbs_g, fat_g, source, upc, food_ref, note, created_at, deleted_at)
@@ -214,8 +177,9 @@ async function logEntry(ctx, args) {
     ).bind(entry.id, user.id, entry.date, entry.occurred_at, entry.meal, entry.description,
       entry.quantity, entry.serving_label, nut.kcal, nut.protein_g, nut.carbs_g, nut.fat_g,
       entry.source, entry.upc, entry.food_ref, entry.note, entry.created_at),
-    idemStatement(db, user.id, "log_entry", args.idempotency_key, idem?.hash, 201, body),
-  ]);
+    idempotency.statement(db, user.id, "log_entry", args.idempotency_key, idem?.hash, 201, body),
+  ], idem?.claim);
+  if (replay) return replay;
   return { status: 201, body };
 }
 
@@ -278,7 +242,7 @@ async function logWeight(ctx, args = {}) {
   const { db, user } = ctx;
   const payload = { ...args };
   delete payload.idempotency_key;
-  const idem = await idemLookup(db, user.id, "log_weight", args.idempotency_key, payload);
+  const idem = await idempotency.lookup(db, user.id, "log_weight", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
   const date = args.date ?? denverDate();
@@ -301,13 +265,14 @@ async function logWeight(ctx, args = {}) {
   const avg = adjusted.length ? round1(adjusted.reduce((sum, w) => sum + w, 0) / adjusted.length) : null;
   const body = { weight: { date, weight_lb: args.weight_lb }, trend_7d_avg_lb: avg };
   const status = existing ? 200 : 201;
-  await commitWrite(db, [
+  const replay = await idempotency.commit(db, [
     db.prepare(
       `INSERT INTO cal_weights (user_id, date, weight_lb, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(user_id, date) DO UPDATE SET weight_lb = excluded.weight_lb, updated_at = excluded.updated_at`,
     ).bind(user.id, date, args.weight_lb, now, now),
-    idemStatement(db, user.id, "log_weight", args.idempotency_key, idem?.hash, status, body),
-  ]);
+    idempotency.statement(db, user.id, "log_weight", args.idempotency_key, idem?.hash, status, body),
+  ], idem?.claim);
+  if (replay) return replay;
   return { status, body };
 }
 

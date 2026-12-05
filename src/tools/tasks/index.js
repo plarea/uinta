@@ -5,8 +5,8 @@
 // parity over one set of operations.
 
 import { all, batch, first, run } from "../../core/db.js";
-import { badRequest, notFound, HttpError } from "../../core/errors.js";
-import { sha256Hex } from "../../core/auth.js";
+import { badRequest, notFound } from "../../core/errors.js";
+import { createIdempotency } from "../../core/idempotency.js";
 import { addDays, denverDate } from "../../core/time.js";
 import { validateArgs } from "../../core/validate.js";
 
@@ -103,46 +103,9 @@ async function nextPosition(db, userId, listId) {
   return row.pos;
 }
 
-// ---------- idempotency (same convention as calories) ----------
+// ---------- idempotency (shared helper, A7 #77) ----------
 
-function stableStringify(v) {
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
-  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(v[k])}`).join(",")}}`;
-}
-
-async function idemLookup(db, userId, operation, key, payload) {
-  if (!key) return null;
-  const hash = await sha256Hex(stableStringify(payload));
-  const row = await first(
-    db,
-    "SELECT * FROM task_idempotency WHERE user_id = ? AND operation = ? AND idem_key = ?",
-    userId, operation, key,
-  );
-  if (!row) return { hash, replay: null };
-  if (row.payload_hash !== hash) {
-    throw new HttpError(409, "idempotency_conflict", "idempotency_key was already used with a different payload");
-  }
-  const body = JSON.parse(row.response_json);
-  body.idempotent_replay = true;
-  return { hash, replay: { status: 200, body } };
-}
-
-// The idempotency record as a prepared statement (A6, #59), so the
-// caller can commit it in the same atomic batch as the write it
-// belongs to. Null when no key was supplied.
-function idemStatement(db, userId, operation, key, hash, status, body) {
-  if (!key) return null;
-  return db.prepare(
-    `INSERT INTO task_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(userId, operation, key, hash, status, JSON.stringify(body), new Date().toISOString());
-}
-
-// Commit a module write and its idempotency record atomically (A6).
-async function commitWrite(db, statements) {
-  await batch(db, statements.filter(Boolean));
-}
+const idempotency = createIdempotency("task_idempotency");
 
 // ---------- operations (shared by REST and MCP) ----------
 
@@ -150,19 +113,20 @@ async function createList(ctx, args = {}) {
   const { db, user } = ctx;
   const payload = { ...args };
   delete payload.idempotency_key;
-  const idem = await idemLookup(db, user.id, "create_list", args.idempotency_key, payload);
+  const idem = await idempotency.lookup(db, user.id, "create_list", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
   const name = args.name;
   const now = new Date().toISOString();
   const list = { id: crypto.randomUUID(), name, created_at: now, updated_at: now, deleted_at: null };
   const body = { list, idempotent_replay: false };
-  await commitWrite(db, [
+  const replay = await idempotency.commit(db, [
     db.prepare(
       "INSERT INTO task_lists (id, user_id, name, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, NULL)",
     ).bind(list.id, user.id, list.name, list.created_at, list.updated_at),
-    idemStatement(db, user.id, "create_list", args.idempotency_key, idem?.hash, 201, body),
-  ]);
+    idempotency.statement(db, user.id, "create_list", args.idempotency_key, idem?.hash, 201, body),
+  ], idem?.claim);
+  if (replay) return replay;
   return { status: 201, body };
 }
 
@@ -220,7 +184,7 @@ async function createTask(ctx, args = {}) {
   const { db, user } = ctx;
   const payload = { ...args };
   delete payload.idempotency_key;
-  const idem = await idemLookup(db, user.id, "create_task", args.idempotency_key, payload);
+  const idem = await idempotency.lookup(db, user.id, "create_task", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
   const title = args.title;
@@ -251,15 +215,16 @@ async function createTask(ctx, args = {}) {
     deleted_at: null,
   };
   const body = { task, idempotent_replay: false };
-  await commitWrite(db, [
+  const replay = await idempotency.commit(db, [
     db.prepare(
       `INSERT INTO task_items (id, user_id, list_id, title, notes, due_date, priority, status,
          completed_at, position, created_at, updated_at, deleted_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?, ?, NULL)`,
     ).bind(task.id, user.id, task.list_id, task.title, task.notes, task.due_date,
       task.priority, task.position, task.created_at, task.updated_at),
-    idemStatement(db, user.id, "create_task", args.idempotency_key, idem?.hash, 201, body),
-  ]);
+    idempotency.statement(db, user.id, "create_task", args.idempotency_key, idem?.hash, 201, body),
+  ], idem?.claim);
+  if (replay) return replay;
   return { status: 201, body };
 }
 
