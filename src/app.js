@@ -143,6 +143,9 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     const status = httpErr?.status ?? 500;
     const code = httpErr?.code ?? "internal_error";
     const message = httpErr?.message ?? "internal error";
+    // The cause of an unexpected failure goes to the Worker log once,
+    // for both response shapes (the log row holds only the generic text).
+    if (!httpErr) console.error(err);
     await scheduleLog({
       request_id: requestId,
       ts: new Date(startedAt).toISOString(),
@@ -156,7 +159,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
       error_message: message,
     });
     const response = wantsJsonResponse(request)
-      ? await withRequestId(errorResponse(err), requestId)
+      ? await withRequestId(jsonResponse(status, { error: { code, message } }), requestId)
       : htmlPage(status, pageShell({
         title: "Toolbox — Error",
         content: `

@@ -35,8 +35,9 @@ async function faultyApp(error) {
 const TOKEN = `inv_${"a1".repeat(32)}`;
 const logRows = (db) => all(db, "SELECT * FROM core_request_log ORDER BY ts");
 
-test("verify failure, JSON client: standard error with request_id, logged under a fixed name", async () => {
+test("verify failure, JSON client: standard error with request_id, logged under a fixed name", async (t) => {
   const { app, db } = await faultyApp();
+  const errors = t.mock.method(console, "error", () => {});
   const res = await app.handle(new Request("http://test/auth/verify", {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
@@ -48,6 +49,7 @@ test("verify failure, JSON client: standard error with request_id, logged under 
   assert.ok(body.error.request_id);
   assert.equal(res.headers.get("x-request-id"), body.error.request_id);
   assert.ok(!JSON.stringify(body).includes("boom"), "internal detail is not returned");
+  assert.equal(errors.mock.callCount(), 1, "the exception is logged once");
 
   const rows = await logRows(db);
   assert.equal(rows.length, 1);
@@ -58,14 +60,17 @@ test("verify failure, JSON client: standard error with request_id, logged under 
   assert.equal(rows[0].user_id, null);
 });
 
-test("verify failure, browser: an HTML page showing the request_id", async () => {
+test("verify failure, browser: an HTML page showing the request_id; the cause is logged once", async (t) => {
   const { app, db } = await faultyApp();
+  const errors = t.mock.method(console, "error", () => {});
   const res = await app.handle(new Request("http://test/auth/verify", {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: "token=ml_abc",
   }));
   assert.equal(res.status, 500);
+  assert.equal(errors.mock.callCount(), 1, "the exception is logged once");
+  assert.match(String(errors.mock.calls[0].arguments[0]), /boom: forced failure/);
   assert.match(res.headers.get("content-type"), /text\/html/);
   const html = await res.text();
   const id = res.headers.get("x-request-id");

@@ -54,12 +54,19 @@ contracts; the only changes are the Toolbox tenancy rules — see
 
   Every shape is logged with its `request_id`, so quoting it always
   finds the row.
-- Sign-in and invite pages (`POST /auth/verify`, `GET` and `POST` on
-  `/invite/:token`) use the same treatment: a failure has a
-  `request_id` (also in an `x-request-id` header) and a request-log row
-  under the route template (never the URL, which holds a token). A
-  client that sends `Accept: application/json` gets the standard JSON
-  error; a browser gets an HTML page that shows the `request_id`.
+- Unexpected failures on the sign-in and invite routes (`GET` and
+  `POST /auth/verify`, `GET /invite/:token`, `POST
+  /invite/:token/accept`) get the same treatment as API failures: a
+  `request_id` (also in an `x-request-id` header), one request-log row
+  under the route template (never the URL, which holds a token), and the
+  cause in the Worker log. A client that sends `Accept:
+  application/json` gets the standard JSON error; a browser gets an HTML
+  page that shows the `request_id`. This covers thrown errors (a 500, or
+  an `HttpError` with its own status). The expected, deliberately generic
+  refusals (an invalid or expired link, signups disabled, an invalid
+  invite, the invite rate limit) are returned pages that carry no
+  `request_id` and write no row: logging each probe of an unauthenticated
+  route would let anyone grow the log (#89).
 - Size limits (#50): request bodies are capped at 64 KB (65,536
   bytes). A larger body is rejected with 413 `payload_too_large`
   before it is parsed, on every surface (REST, MCP, admin). Free-text
