@@ -21,10 +21,16 @@ export const SETUP_PROMPT =
 
 // Muse has no prefilled-prompt deep link, so instead of a fourth
 // button both surfaces carry this one plain instruction line next to
-// the three links (issue #156).
-export const SETUP_MUSE_LINE =
-  "On Muse? Just tell it: Connect me to Toolbox at toolbox.txe.app/mcp " +
-  "— it will set the connection up and ask you to sign in.";
+// the three links (issue #156). The payload is the bare instruction a
+// user pastes into Muse — the /connect Copy button copies exactly
+// this, and the invite email presents it in a block that is easy to
+// select and copy. The display line is built from the payload so the
+// two cannot drift.
+export const SETUP_MUSE_PAYLOAD =
+  "Connect me to Toolbox at toolbox.txe.app/mcp — it will set the " +
+  "connection up and ask you to sign in.";
+
+export const SETUP_MUSE_LINE = `On Muse? Just tell it: ${SETUP_MUSE_PAYLOAD}`;
 
 const ENCODED_PROMPT = encodeURIComponent(SETUP_PROMPT);
 

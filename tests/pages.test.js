@@ -21,7 +21,8 @@ import {
 import { handleLandingPage } from "../src/core/landing-page.js";
 import { handleAccountPage } from "../src/core/account-page.js";
 import { handleConnectPage } from "../src/core/connect-page.js";
-import { SETUP_LINKS, SETUP_MUSE_LINE } from "../src/core/setup-links.js";
+import { SETUP_LINKS, SETUP_MUSE_LINE, SETUP_MUSE_PAYLOAD } from "../src/core/setup-links.js";
+import { PAGE_ASSETS } from "../src/core/page-assets-content.js";
 import { handleToolsPage } from "../src/core/tools-page.js";
 import { handleAdminPage } from "../src/core/admin-page.js";
 import { LLMS_TXT, handleDocsPage, handleLlmsTxt, renderMarkdown } from "../src/core/docs-page.js";
@@ -200,6 +201,23 @@ test("connect: account view renders the 'Set up with your AI' links (#156)", asy
     "the setup section sits above the manual token steps",
   );
   assert.ok(body.includes(SETUP_MUSE_LINE), "the Muse instruction line renders under the buttons");
+});
+
+test("connect: Muse line carries a Copy button with the exact payload (#156)", async () => {
+  const db = await harness();
+  const user = await createUser(db, { name: "New", email: "copy@example.com" });
+  const res = await handleConnectPage(db, await sessionRequest(db, user.id, "/connect"), registry);
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(body.includes('id="copy-muse"'), "the copy button renders next to the Muse line");
+  assert.ok(
+    body.includes(`data-copy="${SETUP_MUSE_PAYLOAD}"`),
+    "the button carries the exact Muse payload as its copy text",
+  );
+  // The served page script wires the button to the clipboard.
+  const script = PAGE_ASSETS["connect-account.js"];
+  assert.ok(script.includes("copy-muse"), "the connect account script handles the copy button");
+  assert.ok(script.includes("navigator.clipboard.writeText"), "the script copies via the clipboard API");
 });
 
 test("connect: the unimplemented module's toggle is disabled (#86)", async () => {

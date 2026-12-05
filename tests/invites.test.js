@@ -22,7 +22,7 @@ import { sessionCookie, setup } from "./helpers.js";
 import { createUser, issueToken, sha256Hex } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { all, first, run } from "../src/core/db.js";
-import { SETUP_LINKS, SETUP_MUSE_LINE } from "../src/core/setup-links.js";
+import { SETUP_LINKS, SETUP_MUSE_LINE, SETUP_MUSE_PAYLOAD } from "../src/core/setup-links.js";
 
 function emailStub() {
   const sent = [];
@@ -216,7 +216,12 @@ test("invite email: 'Set up with your AI' links in both parts (#156)", async () 
     assert.ok(msgs[0].html.includes(`Set up with ${name}`), `HTML part labels the ${name} link`);
   }
   assert.ok(msgs[0].text.includes(SETUP_MUSE_LINE), "text part carries the Muse instruction line");
-  assert.ok(msgs[0].html.includes(SETUP_MUSE_LINE), "HTML part carries the Muse instruction line");
+  // The HTML part presents the bare payload in a monospace, boxed
+  // block so it is easy to select and copy into Muse (#156).
+  assert.ok(msgs[0].html.includes(SETUP_MUSE_PAYLOAD), "HTML part carries the Muse payload");
+  const boxAt = msgs[0].html.indexOf("border: 1px solid #d0d7de");
+  assert.ok(boxAt !== -1 && msgs[0].html.includes("monospace"), "HTML part boxes the Muse payload");
+  assert.ok(boxAt < msgs[0].html.indexOf(SETUP_MUSE_PAYLOAD), "the payload sits inside the boxed block");
   // The manual path stays: the accept link is still in both parts.
   const token = inviteTokenFrom(msgs[0]);
   assert.ok(msgs[0].html.includes(`https://toolbox.txe.app/invite/${token}`), "HTML part keeps the accept link");

@@ -8,7 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SETUP_LINKS, SETUP_MUSE_LINE, SETUP_PROMPT } from "../src/core/setup-links.js";
+import { SETUP_LINKS, SETUP_MUSE_LINE, SETUP_MUSE_PAYLOAD, SETUP_PROMPT } from "../src/core/setup-links.js";
 
 const EXPECTED_PROMPT =
   "Help me connect to Toolbox, a personal tools service for AI assistants. " +
@@ -27,6 +27,17 @@ test("setup Muse line: exact text from the issue", () => {
     "On Muse? Just tell it: Connect me to Toolbox at toolbox.txe.app/mcp " +
       "— it will set the connection up and ask you to sign in.",
   );
+});
+
+test("setup Muse payload: the bare copy-paste instruction, verbatim", () => {
+  assert.equal(
+    SETUP_MUSE_PAYLOAD,
+    "Connect me to Toolbox at toolbox.txe.app/mcp — it will set the " +
+      "connection up and ask you to sign in.",
+  );
+  // The display line is the payload plus its framing, so what the Copy
+  // button puts on the clipboard is exactly what the line advertises.
+  assert.ok(SETUP_MUSE_LINE.endsWith(SETUP_MUSE_PAYLOAD), "the Muse line ends with the payload");
 });
 
 test("setup links: one per assistant, on the right origins", () => {

@@ -21,7 +21,7 @@ import { listUserTokens } from "./auth.js";
 import { escapeHtml } from "./magic-links.js";
 import { resolveSession } from "./sessions.js";
 import { htmlPage, pageShell, scriptTag } from "./page-style.js";
-import { SETUP_LINKS, SETUP_MUSE_LINE } from "./setup-links.js";
+import { SETUP_LINKS, SETUP_MUSE_LINE, SETUP_MUSE_PAYLOAD } from "./setup-links.js";
 
 export async function handleConnectPage(db, request, registry) {
   const resolved = await resolveSession(db, request);
@@ -104,7 +104,7 @@ and connection on your account.</p>
 assistant you use and it will walk you through connecting, step by
 step, then check that it works.</p>
 <p class="row">${SETUP_LINKS.map((l) => `<a class="button" href="${escapeHtml(l.url)}">Set up with ${escapeHtml(l.name)}</a>`).join("")}</p>
-<p>${escapeHtml(SETUP_MUSE_LINE)}</p>
+<p>${escapeHtml(SETUP_MUSE_LINE)} <button type="button" id="copy-muse" data-copy="${escapeHtml(SETUP_MUSE_PAYLOAD)}">Copy</button></p>
 <p>Or connect by hand with an access token, below.</p>
 
 <h2>Access tokens</h2>
