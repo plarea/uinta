@@ -398,7 +398,14 @@ namespace (hashed tokens, encrypted props, managed by the library).
   with a session. With a session, the authorize endpoint renders a
   consent page (client name from its registration/CIMD metadata, the
   requested scopes with what each one grants, the account email, and
-  the currently enabled modules). Approve completes the authorization;
+  the currently enabled modules). Registration is open, so anyone can
+  register a client with any name; the page therefore shows the full
+  redirect URI (escaped), not just its host (#88), and for a
+  self-registered client the date it first registered, flagged when
+  that was under a day ago. Unverified-name and loopback warnings are
+  unchanged. There is no per-client approval history, so "first
+  registered" is the signal for a never-seen client; an owner
+  notification or an allowlist is not built. Approve completes the authorization;
   deny redirects to the client with `error=access_denied`.
 - **Grant props** are `{ "userId", "uid", "email" }`. `uid` is the
   user's immutable random identifier (`core_users.uid`, migration
