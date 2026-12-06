@@ -27,10 +27,13 @@
 // out of an import cycle with it). Invites themselves always work,
 // regardless of the signups switch.
 //
-// The public accept endpoints are rate-limited per source IP
-// (in-memory, per isolate — the token is a 256-bit random value, so
-// this is defense in depth against scanning, not the primary control;
-// magic-link verify, the closest existing surface, is token-only too).
+// The public landing and accept endpoints have no rate limit: the
+// token is a 256-bit random value, so guessing one is infeasible and
+// the token is the whole control (magic-link verify, the closest
+// existing surface, is token-only too). An in-memory per-IP limiter
+// was removed (#65): it was per isolate, so it never bounded anything
+// globally, and its map grew without limit. A real cross-isolate
+// throttle belongs with the failed-auth work in #89.
 
 import { all, batch, first, run } from "./db.js";
 import { findOrCreateUserByEmail, sha256Hex } from "./auth.js";
@@ -343,29 +346,6 @@ async function inviteOne(db, env, entry, note, createdBy) {
 
 // ---------- public acceptance ----------
 
-// Per-IP attempt budget for the public invite endpoints (see header).
-export const INVITE_ATTEMPT_LIMIT = 100;
-const ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
-const attemptsByIp = new Map();
-
-function attemptAllowed(ip) {
-  if (!ip) return true;
-  const now = Date.now();
-  let rec = attemptsByIp.get(ip);
-  if (!rec || now - rec.start >= ATTEMPT_WINDOW_MS) {
-    rec = { start: now, count: 0 };
-    attemptsByIp.set(ip, rec);
-  }
-  rec.count += 1;
-  return rec.count <= INVITE_ATTEMPT_LIMIT;
-}
-
-function requestIp(request) {
-  return request.headers.get("cf-connecting-ip")
-    ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
-    ?? null;
-}
-
 // One generic error page for every unusable token — unknown, expired,
 // revoked, and already accepted are indistinguishable, exactly like
 // the magic-link verify error page.
@@ -381,16 +361,6 @@ invite.</p>`,
   }));
 }
 
-function tooManyAttemptsPage() {
-  return htmlPage(429, pageShell({
-    title: "Toolbox — Invite",
-    content: `
-<h1>Too many attempts</h1>
-<p>Too many invite links have been tried from this connection. Wait a
-while and try again, or ask for a fresh invite.</p>`,
-  }));
-}
-
 // The pending invite for a plaintext token, or null for every unusable
 // case (unknown, accepted, revoked, expired).
 async function pendingInviteForToken(db, token) {
@@ -401,7 +371,6 @@ async function pendingInviteForToken(db, token) {
 
 // GET /invite/<token>: the landing page.
 export async function handleInvitePage(db, request, token) {
-  if (!attemptAllowed(requestIp(request))) return tooManyAttemptsPage();
   const row = await pendingInviteForToken(db, token);
   if (!row) return inviteErrorPage();
   return htmlPage(200, pageShell({
@@ -428,7 +397,6 @@ used once.</p>`,
 // a second accept gets the generic error page (the user signs in with
 // a magic link instead).
 export async function handleInviteAccept(db, env, request, registry, token) {
-  if (!attemptAllowed(requestIp(request))) return tooManyAttemptsPage();
   const row = await pendingInviteForToken(db, token);
   if (!row) return inviteErrorPage();
 
