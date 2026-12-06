@@ -41,6 +41,7 @@ import { getSettings, promoteAdminIfMatches } from "./observability.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { DEFAULT_AUTH_SENDER_EMAIL, readAppBaseUrl, readAuthSenderEmail, readClientIp, readEmailConfigured, readMayLogSignInLinks } from "./config.js";
 import { badRequest, jsonResponse } from "./errors.js";
+import { isCrossOrigin } from "./origin.js";
 import { pageShell } from "./page-style.js";
 
 export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000;
@@ -223,6 +224,21 @@ function verifyErrorPage(wantsJson) {
   }));
 }
 
+function crossOriginPage(wantsJson) {
+  if (wantsJson) {
+    return jsonResponse(403, {
+      error: { code: "csrf_check_failed", message: "cross-origin requests are not allowed" },
+    });
+  }
+  return htmlResponse(403, pageShell({
+    title: "Toolbox sign-in",
+    content: `
+<h1>Request refused</h1>
+<p>This request did not come from the Toolbox sign-in page. Open your
+sign-in link and use its button.</p>`,
+  }));
+}
+
 // The signups kill switch (core_settings signups_enabled) is on and
 // this email has no account: creation is refused. Existing users are
 // never affected — they resolve before this page can be reached.
@@ -257,9 +273,11 @@ export function wantsJsonResponse(request) {
 
 // Verify pages carry a credential in the URL (GET) or mint one (POST):
 // never cache them, and never leak the URL as a Referer.
-function noStore(res) {
+// `referrer` is "same-origin" only for the confirmation page that posts a
+// form back (see security-headers.js), so its POST carries a real Origin.
+function noStore(res, referrer = "no-referrer") {
   res.headers.set("cache-control", "no-store");
-  res.headers.set("referrer-policy", "no-referrer");
+  res.headers.set("referrer-policy", referrer);
   return res;
 }
 
@@ -292,7 +310,7 @@ async function showMagicLinkConfirm(db, request) {
 </form>
 <p class="muted">This link expires in 15 minutes and can only be used once.
 If you did not request it, close this page.</p>`,
-  })));
+  })), "same-origin");
 }
 
 // The token from a POST /auth/verify body: a form field (the GET page's
@@ -327,6 +345,10 @@ async function mintDisplayedToken(db, userId) {
 // so their first tools/list is not empty; an existing user's toggles
 // are never touched here.
 async function handleMagicLinkRedeem(db, request, registry, env) {
+  // A form POST from another origin must not sign anyone in (#87): an
+  // attacker could otherwise log the victim into the attacker's account.
+  // Refused before the token is looked up, so the link stays usable.
+  if (isCrossOrigin(request, env, { refuseOpaqueOrigin: true })) return noStore(crossOriginPage(wantsJsonResponse(request)));
   return noStore(await redeemMagicLink(db, request, registry, env));
 }
 
