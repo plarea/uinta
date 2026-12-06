@@ -166,9 +166,10 @@ both; the numbers are constants at the top of that file.
   `Retry-After: 60` instead of `401` (one `auth_throttled` summary row
   is written when it trips). A request that **authenticates** is never
   throttled, so a noisy client cannot lock its own valid token out. Only a
-  failed credential (`401`) counts: a `tb_` token (including a valid one
-  sent to a session-only route, which is a client bug), or any bearer that
-  is not shaped like a provider-issued token. The count applies to every path
+  failed credential (`401`) counts: a `tb_` token that failed its lookup, or
+  any bearer that is not shaped like a provider-issued token. A bearer
+  sent to a session-only or admin route is refused without a lookup and
+  is not counted. The count applies to every path
   (an unmatched route runs the same token lookup as `/api/v1/*`); only the
   log rows are limited to `/api/v1/*` and `/mcp`. A request with no
   `Authorization` header does not count (it guesses nothing, and the
@@ -366,6 +367,65 @@ session replaces the pasted token (`src/core/sessions.js`, migration
   on module routes or `/mcp` — those are API surfaces, not browser
   ones (and `GET /api/v1/modules` / `/api/v1/flags` take either).
 
+### Cross-origin checks (#87)
+
+CSRF protection has two independent layers, so one failing does not
+remove all protection:
+
+1. The session cookie is `SameSite=Lax`, and cookie-authenticated writes
+   need the `X-Toolbox-Page` header, which only same-origin script can
+   set because the app sends no CORS headers.
+2. `src/core/origin.js` (`isCrossOrigin`): a request that did not come
+   from this deployment's own origin is refused with `403`. The browser's
+   `Sec-Fetch-Site` decides when present (`same-origin` and `none`
+   pass; `same-site` and `cross-site` are refused). It goes first because
+   the app serves `Referrer-Policy: no-referrer`, under which browsers
+   send `Origin: null` on every non-CORS POST, same-origin ones
+   included. Without that header (Safari before 16.4, Firefox before 90,
+   non-browser clients) the request's `Origin` (or, when that is absent,
+   `Referer`) must be this deployment's origin. `Origin: null` is not
+   refused by itself, because those browsers send it for their own
+   same-origin POSTs under `no-referrer`: the `Referer` decides, and none
+   means allowed. That generic rule leaves one gap on a browser without
+   `Sec-Fetch-Site`: a cross-site page that sets its own `no-referrer`
+   policy (a `<meta name="referrer">` tag, or a sandboxed frame) also
+   sends `Origin: null` with no `Referer`. For the cookie-authenticated
+   writes that does not matter (they still need `X-Toolbox-Page`), nor
+   for consent (the `SameSite` cookie and the provider's `__Host-`
+   binding cookie). It would matter for `POST /auth/verify` and
+   `POST /invite/:token/accept`, which need no cookie and no page header
+   (login CSRF: signing the victim into the attacker's account), so on
+   those two endpoints an `Origin: null` without `Sec-Fetch-Site` is
+   refused outright. To keep honest browsers working, the two pages that
+   post to them (`GET /auth/verify` with a valid token, and
+   `GET /invite/:token` for a pending invite) are served with
+   `Referrer-Policy: same-origin`, so their own form POST carries the real
+   `Origin`. This is the only exception to the site-wide `no-referrer`
+   (`withSecurityHeaders` honors it only for those two paths, on a `200`
+   GET): a same-origin policy sends nothing to any other origin, and the
+   token URL goes only to this app's own assets as a `Referer`. A request
+   with no `Origin` at all (a non-browser client) is still allowed.
+   Unparseable values are refused. The check runs on every
+   cookie-authenticated non-GET request (`403 csrf_check_failed`),
+   `POST /auth/logout`, `POST /auth/verify` (magic-link redeem: login
+   CSRF would sign the victim into the attacker's account; the link is
+   not spent), `POST /invite/:token/accept` (a `403` page, nothing
+   created) and the OAuth consent decision `POST /oauth/authorize` (a
+   `403` page, and the consent transaction is left unconsumed). A
+   request with no `Sec-Fetch-Site`, `Origin` or `Referer` is allowed.
+   `POST /auth/magic-link` is deliberately not checked: it creates no
+   session, only sends an email that is already rate limited per address
+   and IP.
+
+The OAuth consent transaction is already bound to the browser that
+started it: the provider sets a per-transaction `__Host-` cookie in
+`beginConsent` and `approveConsent` requires it, so no extra nonce is
+needed.
+
+**Do not open CORS on the account, admin or session-authenticated APIs
+without revisiting this section.** With CORS open, layer 1 stops
+protecting anything and layer 2 becomes the only guard.
+
 ### Account endpoints: API token management
 
 `GET /api/v1/tokens` lists the caller's tokens as
@@ -484,7 +544,14 @@ namespace (hashed tokens, encrypted props, managed by the library).
   with a session. With a session, the authorize endpoint renders a
   consent page (client name from its registration/CIMD metadata, the
   requested scopes with what each one grants, the account email, and
-  the currently enabled modules). Approve completes the authorization;
+  the currently enabled modules). Registration is open, so anyone can
+  register a client with any name; the page therefore shows the full
+  redirect URI (escaped), not just its host (#88), and for a
+  self-registered client the date it first registered, flagged when
+  that was under a day ago. Unverified-name and loopback warnings are
+  unchanged. There is no per-client approval history, so "first
+  registered" is the signal for a never-seen client; an owner
+  notification or an allowlist is not built. Approve completes the authorization;
   deny redirects to the client with `error=access_denied`.
 - **Grant props** are `{ "userId", "uid", "email" }`. `uid` is the
   user's immutable random identifier (`core_users.uid`, migration

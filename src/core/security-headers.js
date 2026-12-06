@@ -46,6 +46,22 @@ export const SECURITY_HEADERS = {
 
 const INVITE_PATH = /^\/invite\/[^/]+/;
 
+// The two confirmation pages that carry a token in the URL and post a
+// form back to this app (GET /auth/verify, GET /invite/<token>) may opt
+// in to `Referrer-Policy: same-origin` by setting it on the response.
+// Under no-referrer a browser sends `Origin: null` on its own form POST,
+// which is indistinguishable from a cross-site page with its own
+// no-referrer policy (#87); under same-origin it sends the real Origin,
+// so the POST endpoints can refuse "null". same-origin still sends
+// nothing to any other origin; the full URL goes only to this app's own
+// assets. Nothing else gets this: every other response is no-referrer.
+function mayUseSameOriginReferrer(request, response) {
+  if (request.method !== "GET" || response.status !== 200) return false;
+  if (response.headers.get("referrer-policy") !== "same-origin") return false;
+  const { pathname } = new URL(request.url);
+  return pathname === "/auth/verify" || /^\/invite\/[^/]+$/.test(pathname);
+}
+
 export function isNoStoreRequest(request) {
   const url = new URL(request.url);
   if (url.pathname === "/auth/verify") return true;
@@ -63,6 +79,7 @@ export function withSecurityHeaders(request, response) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(name, value);
   }
+  if (mayUseSameOriginReferrer(request, response)) headers.set("referrer-policy", "same-origin");
   if (isNoStoreRequest(request)) {
     headers.set("cache-control", "no-store");
   }
