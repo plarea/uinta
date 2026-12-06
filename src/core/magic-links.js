@@ -39,7 +39,7 @@ import { findOrCreateUserByEmail, findUserByEmail, mintToken, sha256Hex } from "
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
-import { DEFAULT_AUTH_SENDER_EMAIL, readAppBaseUrl, readAuthSenderEmail, readEmailConfigured, readMayLogSignInLinks } from "./config.js";
+import { DEFAULT_AUTH_SENDER_EMAIL, readAppBaseUrl, readAuthSenderEmail, readClientIp, readEmailConfigured, readMayLogSignInLinks } from "./config.js";
 import { badRequest, jsonResponse } from "./errors.js";
 import { pageShell } from "./page-style.js";
 
@@ -176,9 +176,7 @@ export async function handleMagicLinkRequest(db, env, request) {
   // silently dropped — it must never change the generic response.
   const next = validateNextPath(typeof body?.next === "string" ? body.next : null);
 
-  const ip = request.headers.get("cf-connecting-ip")
-    ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
-    ?? null;
+  const ip = readClientIp(request, env);
   const now = new Date();
   const hourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
 
@@ -394,6 +392,19 @@ async function redeemMagicLink(db, request, registry, env) {
   // it to admin at sign-in (covers both first creation and later
   // sign-ins after the var is set). No-op when the var is unset.
   user = await promoteAdminIfMatches(db, user, env);
+
+  // Spend any pending invite for this email (#147): the person has just
+  // proved they own the address, so the invite has done its job. Left
+  // pending, its 30-day token (a URL that Workers Logs records) would
+  // keep working as a sign-in credential for this now-real account.
+  // One atomic statement; same predicate as findPendingInviteForEmail
+  // in core/invites.js, inlined to stay out of an import cycle.
+  await run(
+    db,
+    `UPDATE core_invites SET accepted_at = ?, accepted_user_id = ?
+      WHERE email = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+    nowIso, user.id, row.email, nowIso,
+  );
 
   // Sign the browser in: a session cookie lets the account pages
   // (/connect, /tools) recognize this user without a pasted token.

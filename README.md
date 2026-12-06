@@ -76,6 +76,7 @@ after release. The spec is public too — see [`docs/`](docs/).
 npm test          # the full suite: contracts, tenant isolation, auth, OAuth, modules, observability, docs drift, ...
 npm run seed      # creates ./toolbox-dev.db, prints local dev tokens
 npm run dev       # http://localhost:8787 (PORT / TOOLBOX_DB overridable); the app without the OAuth wrapper
+                  # binds to 127.0.0.1 only; TOOLBOX_HOST=0.0.0.0 opts in to LAN access (the seeded tokens are live)
 npm run dev:full  # the deployed entry (OAuth provider included) locally; see scripts/smoke.mjs
 ```
 

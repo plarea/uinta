@@ -29,6 +29,11 @@
 //                                     logged when there is no EMAIL binding
 //                                     on a non-local origin (issue #79).
 //                                     Anything else is off.
+//   TRUST_X_FORWARDED_FOR   optional  "1" makes per-IP limits read
+//                                     x-forwarded-for instead of
+//                                     cf-connecting-ip, and only on a
+//                                     loopback APP_BASE_URL (issue #69).
+//                                     Anything else is off.
 //
 // Bindings (DB, EMAIL, OAUTH_KV, OAUTH_PROVIDER) are not config: they
 // stay raw on `env` and are used at their binding seams. Config only
@@ -169,6 +174,26 @@ export function readTestOutbox(env) {
 // Fails closed on any other value.
 export function readMayLogSignInLinks(env) {
   return env?.ALLOW_LOG_SIGNIN_LINKS === "1" || isLocalOrigin(env?.APP_BASE_URL);
+}
+
+// The caller's IP for per-IP accounting (issue #69). On Cloudflare
+// `cf-connecting-ip` is always present and set by the edge, so it is
+// the only source in a deployed Worker: `x-forwarded-for` is a client
+// header there and trivially spoofable, which would let a caller dodge
+// a per-IP limit by rotating the value. With TRUST_X_FORWARDED_FOR=1
+// AND a local APP_BASE_URL (a local reverse proxy in front of the dev
+// server) the roles flip: the proxy sets `x-forwarded-for`, and a
+// client-sent `cf-connecting-ip` is just another spoofable header, so
+// only `x-forwarded-for` is read (its last entry). A request with no usable IP is null:
+// per-IP limits skip it.
+export function readClientIp(request, env) {
+  if (env?.TRUST_X_FORWARDED_FOR === "1" && isLocalOrigin(env?.APP_BASE_URL)) {
+    // One trusted proxy hop: proxies append to x-forwarded-for, so the
+    // LAST entry is the address that proxy saw; earlier entries are
+    // whatever the client sent.
+    return request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() || null;
+  }
+  return request.headers.get("cf-connecting-ip") || null;
 }
 
 // Whether the EMAIL send_email binding is present (the same test the
