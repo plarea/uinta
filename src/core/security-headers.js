@@ -66,13 +66,13 @@ export const SECURITY_HEADERS = {
 
 const REDIRECT_MARK = "x-toolbox-form-action-uri";
 
-// Schemes that must never be named as a form target.
-const UNSAFE_SCHEMES = new Set(["javascript:", "data:", "blob:", "file:", "about:", "vbscript:", "filesystem:"]);
-
 // The CSP source expression that lets a form submission redirect to
-// `uri`: the exact origin for http(s) (so a loopback port is pinned),
-// the bare scheme for a custom app scheme (cursor://, com.example.app:/cb).
-// null when the URI is unparseable or unsafe: the page then keeps the
+// `uri`: its exact origin (so a loopback port is pinned). Only http(s)
+// is ever named: the provider accepts only https, or http on a loopback
+// host, as a client redirect URI (private-use schemes such as myapp://
+// need its allowPrivateUseRedirectUris option, which this deployment
+// does not set; tests/security-headers.test.js pins that). Everything
+// else, javascript:/data: included, gets null: the page then keeps the
 // bare policy and the redirect is blocked, which fails closed.
 export function formActionSourceFor(uri) {
   let url;
@@ -81,13 +81,10 @@ export function formActionSourceFor(uri) {
   } catch {
     return null;
   }
-  if (url.protocol === "http:" || url.protocol === "https:") {
-    // url.origin is scheme://host[:port], already normalized; the check
-    // keeps anything that could end the directive or add a keyword out.
-    return /^https?:\/\/[^\s;,'"]+$/.test(url.origin) ? url.origin : null;
-  }
-  if (UNSAFE_SCHEMES.has(url.protocol)) return null;
-  return /^[a-z][a-z0-9+.-]*:$/.test(url.protocol) ? url.protocol : null;
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  // url.origin is scheme://host[:port], already normalized; the check
+  // keeps anything that could end the directive or add a keyword out.
+  return /^https?:\/\/[^\s;,'"]+$/.test(url.origin) ? url.origin : null;
 }
 
 // Mark a response with the redirect URI its form will be sent to.

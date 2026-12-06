@@ -570,8 +570,11 @@ namespace (hashed tokens, encrypted props, managed by the library).
   code. Firefox does not enforce it, so the failure was
   browser-dependent. `GET /oauth/authorize` (200) therefore adds the
   one validated redirect origin to its own policy
-  (`form-action 'self' http://127.0.0.1:1455`: the port is pinned;
-  a custom app scheme is allowed by scheme). `src/oauth.js` marks the
+  (`form-action 'self' http://127.0.0.1:1455`: the port is pinned).
+  Only http(s) origins are ever named: the provider accepts only
+  https, or http on a loopback host, as a redirect URI, so a custom
+  app scheme never reaches the page (and would get the bare policy).
+  `src/oauth.js` marks the
   response with `allowFormRedirectTo` and `withSecurityHeaders`
   (`src/core/security-headers.js`) turns the mark into the policy,
   honors it on that response only, and always strips it. Every other

@@ -298,7 +298,9 @@ production data and no production secrets.
   enablement, one
   create-and-read-back per module, MCP initialize/tools/list/call, and
   negative auth checks. Everything it creates is named with the run id
-  and cleaned up best-effort. Each run logs in as a unique-per-run
+  and cleaned up best-effort (except the two OAuth client registrations
+  the consent step makes: the provider has no HTTP deregistration, so
+  those accumulate, like the per-run accounts). Each run logs in as a unique-per-run
   account (`smoke+gha-<run>-<attempt>@toolbox.txe.app` in CI): magic
   links are rate-limited to 5 per email per hour on the exact address,
   so the earlier fixed smoke account capped the suite at about five

@@ -227,6 +227,13 @@ step("mint a tb_ token via the account API", async () => {
 // client (the Claude shape; deny), so Approve and Deny are both covered.
 // tests/security-headers.test.js pins the same rule in the unit suite;
 // this is the check that runs against the deployed entry.
+//
+// Cleanup: the grant the approve leaves behind is revoked through the
+// account API, but the two dynamically registered clients are NOT
+// removed: the provider has no HTTP deregistration endpoint
+// (deleteClient exists only on env.OAUTH_PROVIDER inside the Worker).
+// They carry no grant, so this is two small KV records per run, an
+// accepted cost like the per-run smoke accounts.
 
 // Whether `csp`'s form-action allows a form submission (and the
 // redirect after it) to reach `target`. No form-action directive means

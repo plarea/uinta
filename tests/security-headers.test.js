@@ -367,6 +367,26 @@ test("consent page allows a loopback redirect (CLI clients such as Codex) in for
   }
 });
 
+test("the provider rejects custom-scheme redirects at registration, so only http(s) ever reaches the consent page", async () => {
+  // If this starts failing, the provider (or its allowPrivateUseRedirectUris
+  // option) now lets a private-use scheme through: extend formActionSourceFor
+  // to name its scheme and add a consentFor() case that asserts the page's
+  // form-action, or the consent redirect will be blocked the way Codex's was.
+  const h = await harness();
+  for (const uri of ["myapp://oauth/callback", "com.example.app:/cb"]) {
+    const reg = await h.call(new Request(`${BASE}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Native Client", redirect_uris: [uri],
+        grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none",
+      }),
+    }));
+    assert.equal(reg.status, 400, uri);
+    assert.equal((await reg.json()).error, "invalid_client_metadata", uri);
+  }
+});
+
 test("only the consent page is widened: its decision POST and every other response keep the bare policy", async () => {
   const h = await harness();
   const { cookie } = await consentFor(h, "http://127.0.0.1:1455/auth/callback", "bare@example.com");
@@ -380,8 +400,10 @@ test("an unsafe or unparseable redirect never widens form-action; the mark canno
   assert.equal(formActionSourceFor("http://127.0.0.1:1455/auth/callback?x=1"), "http://127.0.0.1:1455");
   assert.equal(formActionSourceFor("https://client.example.com/cb"), "https://client.example.com");
   assert.equal(formActionSourceFor("http://[::1]:9000/cb"), "http://[::1]:9000");
-  assert.equal(formActionSourceFor("com.example.app:/cb"), "com.example.app:");
-  for (const bad of ["javascript:alert(1)", "data:text/html,x", "blob:https://a/b", "file:///etc/passwd", "not a uri", "", null, undefined]) {
+  for (const bad of [
+    "javascript:alert(1)", "data:text/html,x", "blob:https://a/b", "file:///etc/passwd",
+    "com.example.app:/cb", "myapp://oauth/callback", "not a uri", "", null, undefined,
+  ]) {
     assert.equal(formActionSourceFor(bad), null, String(bad));
   }
 
