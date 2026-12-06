@@ -260,12 +260,31 @@ test("WindowCounter: fixed windows reset, and a full table stops admitting new k
 });
 
 test("clientKey: IPv4 as is, IPv6 reduced to its /64, none -> null", () => {
-  const key = (ip) => clientKey(new Request("http://test/", { headers: ip ? { "cf-connecting-ip": ip } : {} }));
+  const key = (ip) => clientKey(new Request("http://test/", { headers: ip ? { "cf-connecting-ip": ip } : {} }), {});
   assert.equal(key(null), null);
   assert.equal(key("203.0.113.5"), "203.0.113.5");
   assert.equal(key("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), key("2001:0db8:0001:0002::1"), "same /64, same client");
   assert.notEqual(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"), "different /64");
   assert.equal(key("::1"), "0:0:0:0::/64");
+});
+
+test("clientKey uses readClientIp: behind a trusted local proxy a rotating cf-connecting-ip cannot dodge the throttle", async () => {
+  const env = { TRUST_X_FORWARDED_FOR: "1", APP_BASE_URL: "http://localhost:8787" };
+  const req = (cf, xff) => new Request("http://test/", { headers: { ...(cf ? { "cf-connecting-ip": cf } : {}), ...(xff ? { "x-forwarded-for": xff } : {}) } });
+  assert.equal(clientKey(req("203.0.113.1", "198.51.100.9"), env), "198.51.100.9", "the proxy's address, not the client-sent header");
+  assert.equal(clientKey(req("203.0.113.2", "198.51.100.9"), env), "198.51.100.9", "rotating cf-connecting-ip changes nothing");
+  assert.equal(clientKey(req("203.0.113.1", null), env), null, "no x-forwarded-for: no usable IP");
+  assert.equal(clientKey(req("203.0.113.1", "198.51.100.9"), {}), "203.0.113.1", "deployed: cf-connecting-ip only");
+
+  // End to end through the app: the rotation still reaches 429.
+  const { app } = await setup({ env });
+  const guess = (i) => app.handle(new Request("http://test/api/v1/modules", {
+    headers: { authorization: "Bearer tb_not_a_real_token", "cf-connecting-ip": `203.0.113.${i % 250}`, "x-forwarded-for": "198.51.100.9" },
+  }));
+  const statuses = [];
+  for (let i = 0; i < FAILED_AUTH_LIMIT + 3; i++) statuses.push((await guess(i)).status);
+  assert.equal(statuses.filter((s) => s === 401).length, FAILED_AUTH_LIMIT);
+  assert.equal(statuses.filter((s) => s === 429).length, 3);
 });
 
 // ---- the deployed entry: the OAuth provider authenticates /mcp itself ----

@@ -5,7 +5,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { setup } from "./helpers.js";
 import { all } from "../src/core/db.js";
 import { readClientIp } from "../src/core/config.js";
@@ -90,4 +90,10 @@ test("dev servers bind to loopback unless TOOLBOX_HOST names an address", () => 
     assert.match(src, /const host = resolveDevHost\(process\.env\);/, file);
     assert.match(src, /\.listen\(port, host,/, file);
   }
+});
+
+test("no source file other than core/config.js reads cf-connecting-ip: readClientIp is the one reader", () => {
+  const files = readdirSync(new URL("../src", import.meta.url), { recursive: true }).filter((f) => f.endsWith(".js"));
+  const readers = files.filter((f) => /cf-connecting-ip/i.test(readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8")));
+  assert.deepEqual(readers, ["core/config.js"]);
 });

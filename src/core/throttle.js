@@ -33,6 +33,7 @@
 // the request log has no IP column and never stores one. A request with
 // no IP (local dev, tests) is never throttled or sampled.
 
+import { readClientIp } from "./config.js";
 import { HttpError, errorResponse } from "./errors.js";
 import { htmlPage, pageShell } from "./page-style.js";
 
@@ -92,9 +93,10 @@ export function resetThrottleState() {
   }
 }
 
-// The client key: the connecting IP, IPv6 reduced to its /64.
-export function clientKey(request) {
-  const ip = request.headers.get("cf-connecting-ip")?.trim();
+// The client key: the caller's IP from readClientIp (core/config.js, the
+// one source for per-IP accounting, #69), IPv6 reduced to its /64.
+export function clientKey(request, env) {
+  const ip = readClientIp(request, env)?.trim();
   if (!ip) return null;
   if (!ip.includes(":")) return ip;
   return ipv6Prefix64(ip) ?? ip;
@@ -145,7 +147,7 @@ async function overBudget(env, counter, prefix, client, limit) {
 // log but are never counted toward the throttle, and keep their own
 // status and challenge headers.
 export async function noteFailedAuth(env, request, { credential = true, logged = true } = {}) {
-  const client = clientKey(request);
+  const client = clientKey(request, env);
   // `logged: false` is for a path outside the API surface: the failure is
   // still counted (it costs the same token lookup), but writes no row.
   const admit = (kind) => (logged ? admitLog(client, kind) : null);
@@ -195,7 +197,7 @@ export function isThrottleableCredential(authorization) {
 
 // Whether a public /auth/* or /invite/* request is over its budget.
 export async function publicOverBudget(env, request) {
-  const client = clientKey(request);
+  const client = clientKey(request, env);
   if (client === null) return false;
   return (await overBudget(env, publicByClient, "pub", client, PUBLIC_LIMIT)).over;
 }
@@ -282,7 +284,7 @@ export async function guardProvider(env, request, run) {
   if (!isMcpPath(path) || !isThrottleableCredential(request.headers.get("authorization"))) return run();
   const res = await run();
   if (res.status !== 401) return res;
-  const client = clientKey(request);
+  const client = clientKey(request, env);
   if (client === null) return res;
   const { over } = await overBudget(env, failedByClient, "fail", client, FAILED_AUTH_LIMIT);
   return over ? rateLimitedResponse() : res;

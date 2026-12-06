@@ -210,9 +210,12 @@ both; the numbers are constants at the top of that file.
   bearer, one KV read), and only a provider-shaped OAuth bearer is never
   answered `429` (see above). Capping read load on `/api/v1/*` and `/mcp` is the job of
   an edge rule (Cloudflare WAF rate limiting, not in this repo).
-- **"Client"** is `cf-connecting-ip` (IPv6 reduced to its /64), kept in
+- **"Client"** is the caller's IP from `readClientIp` (`src/core/config.js`,
+  the same source the magic-link limits use: `cf-connecting-ip` when
+  deployed; with `TRUST_X_FORWARDED_FOR=1` and a local `APP_BASE_URL`,
+  only the proxy's `x-forwarded-for`), IPv6 reduced to its /64, kept in
   memory only: the log has no IP column and never stores one. A request
-  without it (local dev, tests) is never throttled.
+  without one (local dev, tests) is never throttled.
 - **Scope of the in-code counters.** They are per isolate, and Workers
   run many isolates, so they are a backstop that bounds the worst case
   per isolate, not a global limit. The cross-isolate mechanism is the
