@@ -574,6 +574,11 @@ namespace (hashed tokens, encrypted props, managed by the library).
   Only http(s) origins are ever named: the provider accepts only
   https, or http on a loopback host, as a redirect URI, so a custom
   app scheme never reaches the page (and would get the bare policy).
+  Known gap: an IPv6-loopback redirect (`http://[::1]:PORT/...`) is
+  not named either, because CSP has no syntax for an IPv6 literal and
+  Chromium discards one (checked in a browser), so such a client still
+  cannot finish consent in Chromium; `127.0.0.1` and `localhost`, which
+  CLIs such as Codex use, work.
   `src/oauth.js` marks the
   response with `allowFormRedirectTo` and `withSecurityHeaders`
   (`src/core/security-headers.js`) turns the mark into the policy,

@@ -399,7 +399,9 @@ test("only the consent page is widened: its decision POST and every other respon
 test("an unsafe or unparseable redirect never widens form-action; the mark cannot widen other responses", () => {
   assert.equal(formActionSourceFor("http://127.0.0.1:1455/auth/callback?x=1"), "http://127.0.0.1:1455");
   assert.equal(formActionSourceFor("https://client.example.com/cb"), "https://client.example.com");
-  assert.equal(formActionSourceFor("http://[::1]:9000/cb"), "http://[::1]:9000");
+  // No CSP syntax exists for an IPv6 literal and Chromium discards one, so it
+  // is not named (known gap, documented in security-headers.js).
+  assert.equal(formActionSourceFor("http://[::1]:9000/cb"), null);
   for (const bad of [
     "javascript:alert(1)", "data:text/html,x", "blob:https://a/b", "file:///etc/passwd",
     "com.example.app:/cb", "myapp://oauth/callback", "not a uri", "", null, undefined,

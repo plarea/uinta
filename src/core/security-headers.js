@@ -74,6 +74,13 @@ const REDIRECT_MARK = "x-toolbox-form-action-uri";
 // does not set; tests/security-headers.test.js pins that). Everything
 // else, javascript:/data: included, gets null: the page then keeps the
 // bare policy and the redirect is blocked, which fails closed.
+//
+// Known gap: an IPv6 literal (http://[::1]:PORT/...) also gets null.
+// The CSP host-source grammar has no IPv6 syntax, and Chromium discards
+// such a source (verified in a browser: the redirect stays blocked), so
+// naming it would only look like a fix. A client that registers an
+// IPv6-loopback redirect URI still cannot complete consent in Chromium;
+// the IPv4 and localhost forms (what Codex and other CLIs use) work.
 export function formActionSourceFor(uri) {
   let url;
   try {
@@ -82,6 +89,7 @@ export function formActionSourceFor(uri) {
     return null;
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.hostname.startsWith("[")) return null; // IPv6 literal: see above
   // url.origin is scheme://host[:port], already normalized; the check
   // keeps anything that could end the directive or add a keyword out.
   return /^https?:\/\/[^\s;,'"]+$/.test(url.origin) ? url.origin : null;
