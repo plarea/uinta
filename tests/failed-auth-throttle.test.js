@@ -266,6 +266,11 @@ test("clientKey: IPv4 as is, IPv6 reduced to its /64, none -> null", () => {
   assert.equal(key("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), key("2001:0db8:0001:0002::1"), "same /64, same client");
   assert.notEqual(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"), "different /64");
   assert.equal(key("::1"), "0:0:0:0::/64");
+  // An IPv4-mapped address is the same client as the plain IPv4 form.
+  assert.equal(key("::ffff:203.0.113.7"), key("203.0.113.7"));
+  assert.equal(key("::FFFF:203.0.113.7"), "203.0.113.7");
+  // An address ipv6Prefix64 cannot parse keeps its raw text (deliberate).
+  assert.equal(key("not:an:address"), "not:an:address");
 });
 
 test("clientKey uses readClientIp: behind a trusted local proxy a rotating cf-connecting-ip cannot dodge the throttle", async () => {
@@ -356,7 +361,7 @@ test("deployed entry: guessing tb_ or arbitrary bearers through /mcp is throttle
   assert.equal((await mcpCall(call, "203.0.113.63", "Bearer tb_guess")).status, 429);
 });
 
-test("deployed entry: /oauth/register gets the public per-client budget; /oauth/token does not", async () => {
+test("deployed entry: /oauth/register gets its own per-client budget; /oauth/token does not", async () => {
   const { call } = await deployed();
   const register = (ip) => call(new Request(`${BASE}/oauth/register`, {
     method: "POST",
@@ -376,4 +381,35 @@ test("deployed entry: /oauth/register gets the public per-client budget; /oauth/
     body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "nope", client_id: "nope" }).toString(),
   }));
   for (let i = 0; i < PUBLIC_LIMIT + 10; i++) assert.notEqual((await token()).status, 429);
+});
+
+test("deployed entry: a /oauth/register flood does not use up the sign-in budget of the same IP", async () => {
+  const { call } = await deployed();
+  const ip = "203.0.113.80";
+  const register = () => call(new Request(`${BASE}/oauth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({
+      client_name: "Flood", redirect_uris: ["https://client.example.com/cb"],
+      grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none",
+    }),
+  }));
+  for (let i = 0; i < PUBLIC_LIMIT + 1; i++) await register();
+  assert.equal((await register()).status, 429, "registration is over its own budget");
+  const verify = () => call(new Request(`${BASE}/auth/verify?token=x`, { headers: { "cf-connecting-ip": ip, accept: "application/json" } }));
+  assert.notEqual((await verify()).status, 429, "the same IP can still reach the sign-in pages");
+  // And the other way: sign-in traffic does not eat the registration budget.
+  const other = "203.0.113.81";
+  for (let i = 0; i < PUBLIC_LIMIT + 1; i++) {
+    await call(new Request(`${BASE}/auth/verify?token=x`, { headers: { "cf-connecting-ip": other, accept: "application/json" } }));
+  }
+  const reg = await call(new Request(`${BASE}/oauth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": other },
+    body: JSON.stringify({
+      client_name: "Ok", redirect_uris: ["https://client.example.com/cb"],
+      grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none",
+    }),
+  }));
+  assert.equal(reg.status, 201);
 });

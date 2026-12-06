@@ -82,12 +82,13 @@ const failedByClient = new WindowCounter();
 const logsByClient = new WindowCounter();
 const logsGlobal = new WindowCounter({ maxKeys: 1 });
 const publicByClient = new WindowCounter();
+const registerByClient = new WindowCounter();
 const throttledSummaries = new WindowCounter();
 
 // Test hook: the counters are module state shared by every request in
 // the isolate, so tests that count rows reset them between cases.
 export function resetThrottleState() {
-  for (const c of [failedByClient, logsByClient, logsGlobal, publicByClient, throttledSummaries]) {
+  for (const c of [failedByClient, logsByClient, logsGlobal, publicByClient, registerByClient, throttledSummaries]) {
     c.bucket = -1;
     c.counts.clear();
   }
@@ -99,6 +100,12 @@ export function clientKey(request, env) {
   const ip = readClientIp(request, env)?.trim();
   if (!ip) return null;
   if (!ip.includes(":")) return ip;
+  // An IPv4-mapped address (::ffff:203.0.113.7) is the same client as
+  // 203.0.113.7: key it as the IPv4 so the two forms share a bucket.
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
+  if (mapped) return mapped[1];
+  // Any other form ipv6Prefix64 cannot parse falls back to the raw
+  // string (deliberate: it still buckets by exactly what was sent).
   return ipv6Prefix64(ip) ?? ip;
 }
 
@@ -202,6 +209,14 @@ export async function publicOverBudget(env, request) {
   return (await overBudget(env, publicByClient, "pub", client, PUBLIC_LIMIT)).over;
 }
 
+// Whether a /oauth/register request is over its own budget (not shared
+// with the sign-in and invite pages).
+async function registerOverBudget(env, request) {
+  const client = clientKey(request, env);
+  if (client === null) return false;
+  return (await overBudget(env, registerByClient, "reg", client, PUBLIC_LIMIT)).over;
+}
+
 // Log admission: per-client budget first, then the global budget.
 function admitLog(client, summary = null) {
   const used = logsByClient.hit(client, clock());
@@ -268,8 +283,9 @@ export function rateLimitedResponse() {
 //   A per-client cap on the rest of /mcp belongs in a Cloudflare WAF
 //   rate-limiting rule (docs/infrastructure.md).
 // The one open, unauthenticated provider endpoint that writes
-// (/oauth/register, to KV) gets the public per-client budget before the
-// provider runs. /oauth/token is deliberately NOT budgeted: hosted
+// (/oauth/register, to KV) gets its own per-client budget (the "reg"
+// counter, same size as the public one) before the provider runs, so a
+// registration flood from an IP cannot lock that IP out of sign-in. /oauth/token is deliberately NOT budgeted: hosted
 // connectors refresh tokens from shared egress IPs, and a 429 in the
 // app's error shape is not an RFC 6749 token error.
 const PROVIDER_BUDGETED = new Set(["/oauth/register"]);
@@ -280,7 +296,7 @@ const PROVIDER_BUDGETED = new Set(["/oauth/register"]);
 const isMcpPath = (path) => path === "/mcp" || path.startsWith("/mcp/");
 export async function guardProvider(env, request, run) {
   const path = new URL(request.url).pathname;
-  if (PROVIDER_BUDGETED.has(path) && await publicOverBudget(env, request)) return rateLimitedResponse();
+  if (PROVIDER_BUDGETED.has(path) && await registerOverBudget(env, request)) return rateLimitedResponse();
   if (!isMcpPath(path) || !isThrottleableCredential(request.headers.get("authorization"))) return run();
   const res = await run();
   if (res.status !== 401) return res;

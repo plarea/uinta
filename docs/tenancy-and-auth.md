@@ -199,8 +199,10 @@ both; the numbers are constants at the top of that file.
   MCP connectors share egress IPs, so one bad client could do that to the
   others. A broader per-client cap on `/mcp` belongs in a Cloudflare WAF
   rate-limiting rule (not in this repo). `src/worker.js` also puts the
-  open `/oauth/register` endpoint (it writes to KV) under the public
-  per-client budget (`429`). `/oauth/token` is deliberately not budgeted:
+  open `/oauth/register` endpoint (it writes to KV) under its own
+  per-client budget of the same size (`429`), kept separate from the
+  public sign-in and invite budget so a registration flood cannot lock
+  the same IP out of sign-in. `/oauth/token` is deliberately not budgeted:
   hosted connectors refresh tokens from shared egress IPs, and a `429` in
   the app's error shape is not an RFC 6749 token error.
 - **What the throttle is and is not.** The `429` is a client signal and
@@ -213,7 +215,7 @@ both; the numbers are constants at the top of that file.
 - **"Client"** is the caller's IP from `readClientIp` (`src/core/config.js`,
   the same source the magic-link limits use: `cf-connecting-ip` when
   deployed; with `TRUST_X_FORWARDED_FOR=1` and a local `APP_BASE_URL`,
-  only the proxy's `x-forwarded-for`), IPv6 reduced to its /64, kept in
+  only the proxy's `x-forwarded-for`), IPv6 reduced to its /64 and an IPv4-mapped `::ffff:a.b.c.d` keyed as the IPv4, kept in
   memory only: the log has no IP column and never stores one. A request
   without one (local dev, tests) is never throttled.
 - **Scope of the in-code counters.** They are per isolate, and Workers
