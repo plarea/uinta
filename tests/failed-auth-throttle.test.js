@@ -72,6 +72,25 @@ test("only failed credentials (401) count toward the throttle; a 403 keeps its s
   assert.equal((await bad(app, "203.0.113.25")).status, 401, "and the client's failed-credential budget is untouched");
 });
 
+test("a bearer sent to a session-only or admin route is refused without a lookup and is not counted", async () => {
+  const { app, tokens } = await setup();
+  const ip = "203.0.113.26";
+  const call = (path, bearer) => app.handle(new Request(`http://test${path}`, {
+    headers: { authorization: `Bearer ${bearer}`, "cf-connecting-ip": ip },
+  }));
+  // A VALID token on routes that take no data credential: always 401, never 429.
+  for (const path of ["/api/v1/tokens", "/api/v1/account/sessions", "/api/v1/admin/users"]) {
+    for (let i = 0; i < FAILED_AUTH_LIMIT + 1; i++) {
+      assert.equal((await call(path, tokens.a)).status, 401, `${path} attempt ${i + 1}`);
+    }
+  }
+  // The same IP's real failed-credential budget is untouched.
+  assert.equal((await bad(app, ip)).status, 401, "a later bad tb_ token from that IP is still a plain 401");
+  // And bad tokens on a data route still count, as before.
+  for (let i = 0; i < FAILED_AUTH_LIMIT; i++) await bad(app, "203.0.113.27");
+  assert.equal((await bad(app, "203.0.113.27")).status, 429);
+});
+
 test("an OAuth-shaped bearer's 401 is not counted, so its client can still refresh", async () => {
   const { app } = await setup();
   const oauthShaped = () => app.handle(new Request("http://test/api/v1/modules", {

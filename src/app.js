@@ -408,11 +408,20 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     if (acceptsSession) {
       const user = await authenticateSession(request);
       if (user) return user;
-      throw unauthorized(hasBearer
-        ? "this endpoint needs a signed-in browser session; API and OAuth tokens are not accepted here"
-        : "authentication required");
+      // A bearer here is refused without being looked up, so it is not a
+      // failed credential and must not count toward the throttle (#89).
+      throw hasBearer ? notLookedUp(unauthorized("this endpoint needs a signed-in browser session; API and OAuth tokens are not accepted here"))
+        : unauthorized("authentication required");
     }
-    throw unauthorized();
+    throw hasBearer ? notLookedUp(unauthorized()) : unauthorized();
+  }
+
+  // Marks a 401 that did not check the presented credential against
+  // anything (the route does not take it), so authFailure does not count
+  // it as a failed credential: no lookup was spent and the token may be fine.
+  function notLookedUp(err) {
+    err.credentialChecked = false;
+    return err;
   }
 
   async function tooManyRequests(requestId) {
@@ -440,6 +449,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // with no Authorization header at all does not count (it guesses
     // nothing, and the /tools page makes one on every anonymous load).
     const credential = err instanceof HttpError && err.status === 401
+      && err.credentialChecked !== false
       && isThrottleableCredential(request.headers.get("authorization"));
     // Counted on every path (an unmatched route runs the same token lookup
     // as /api/v1/*); logged only on the API surface.
