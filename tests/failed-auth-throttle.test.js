@@ -318,14 +318,14 @@ test("clientKey uses readClientIp: behind a trusted local proxy a rotating cf-co
 
 const BASE = "https://toolbox.txe.app";
 
-async function deployed() {
+async function deployed(extraEnv = {}) {
   globalThis.Cloudflare = { compatibilityFlags: { global_fetch_strictly_public: true } };
   const worker = (await import("../src/worker.js")).default;
   const { createLocalDb, applyMigrations } = await import("../src/local/d1-adapter.js");
   const { createMemoryKv } = await import("../src/local/kv-stub.js");
   const db = createLocalDb(":memory:");
   await applyMigrations(db, new URL("../migrations", import.meta.url).pathname);
-  const env = { DB: db, OAUTH_KV: createMemoryKv(), APP_BASE_URL: BASE, EMAIL: { async send() {} } };
+  const env = { DB: db, OAUTH_KV: createMemoryKv(), APP_BASE_URL: BASE, EMAIL: { async send() {} }, ...extraEnv };
   const ctx = { waitUntil() {}, passThroughOnException() {} };
   return { db, call: (request) => worker.fetch(request, env, ctx) };
 }
@@ -403,6 +403,45 @@ test("deployed entry: /oauth/register gets its own per-client budget; /oauth/tok
     body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "nope", client_id: "nope" }).toString(),
   }));
   for (let i = 0; i < PUBLIC_LIMIT + 10; i++) assert.notEqual((await token()).status, 429);
+});
+
+test("deployed entry: the guard's 429s carry a request_id the client can quote", async () => {
+  const { call } = await deployed();
+  for (let i = 0; i < FAILED_AUTH_LIMIT; i++) await mcpCall(call, "203.0.113.90", "Bearer tb_guess");
+  const res = await mcpCall(call, "203.0.113.90", "Bearer tb_guess");
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get("retry-after"), "60");
+  const body = await res.json();
+  assert.equal(body.error.code, "rate_limited");
+  assert.match(body.error.request_id, /^[0-9a-f-]{36}$/);
+  const again = await (await mcpCall(call, "203.0.113.90", "Bearer tb_guess")).json();
+  assert.notEqual(again.error.request_id, body.error.request_id, "a fresh id per response");
+});
+
+test("deployed entry with AUTH_RATE_LIMIT bound: /mcp uses the fail: key, /oauth/register the reg: key, and the binding decides", async () => {
+  const calls = [];
+  let allow = false;
+  const AUTH_RATE_LIMIT = { async limit({ key }) { calls.push(key); return { success: allow }; } };
+  const { call } = await deployed({ AUTH_RATE_LIMIT });
+  const register = (ip) => call(new Request(`${BASE}/oauth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({
+      client_name: "Bound", redirect_uris: ["https://client.example.com/cb"],
+      grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none",
+    }),
+  }));
+  // The binding says no: the first failed /mcp credential and the first registration are 429.
+  assert.equal((await mcpCall(call, "203.0.113.91", "Bearer tb_guess")).status, 429);
+  assert.equal((await register("203.0.113.92")).status, 429);
+  assert.deepEqual(calls, ["fail:203.0.113.91", "reg:203.0.113.92"]);
+  // The binding says yes: ordinary behaviour, and a provider-shaped token never consults it.
+  allow = true;
+  calls.length = 0;
+  assert.equal((await mcpCall(call, "203.0.113.93", "Bearer tb_guess")).status, 401);
+  assert.equal((await register("203.0.113.94")).status, 201);
+  assert.equal((await mcpCall(call, "203.0.113.95", "Bearer 1:2:3")).status, 401);
+  assert.deepEqual(calls, ["fail:203.0.113.93", "reg:203.0.113.94"]);
 });
 
 test("deployed entry: a /oauth/register flood does not use up the sign-in budget of the same IP", async () => {

@@ -34,7 +34,7 @@
 // no IP (local dev, tests) is never throttled or sampled.
 
 import { readClientIp } from "./config.js";
-import { HttpError, errorResponse } from "./errors.js";
+import { HttpError, errorResponse, jsonResponse } from "./errors.js";
 import { htmlPage, pageShell } from "./page-style.js";
 
 export const WINDOW_MS = 60_000;
@@ -273,8 +273,15 @@ Wait a minute, then reload this page or open your link again.</p>`,
   return res;
 }
 
+// The 429 the deployed-entry guard answers (outside the app, so there is
+// no dispatch request id): the standard error body with a fresh
+// request_id the client can quote. No request-log row is written for it,
+// by design (logging every throttled probe would grow the log).
 export function rateLimitedResponse() {
-  const res = errorResponse(rateLimitedError());
+  const err = rateLimitedError();
+  const res = jsonResponse(err.status, {
+    error: { code: err.code, message: err.message, request_id: crypto.randomUUID() },
+  });
   res.headers.set("retry-after", "60");
   return res;
 }

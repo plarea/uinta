@@ -52,7 +52,9 @@ contracts; the only changes are the Toolbox tenancy rules — see
   without one: the provider's `401` challenge for a missing or invalid
   bearer, the `403 insufficient_scope` for a grant approved without the
   `toolbox` scope, and a plain `401 unauthorized` (no challenge) when an
-  accepted grant no longer resolves to a user. Over MCP, handler errors surface as a tool
+  accepted grant no longer resolves to a user. The throttle's `429 rate_limited` from
+  that layer (on `/mcp` and `/oauth/register`) carries a fresh `request_id`
+  that appears in no log row. Over MCP, handler errors surface as a tool
   result with `isError: true` and the same object as its content.
 - MCP failures come in four shapes, by where they happen:
   1. **Protocol errors** are JSON-RPC `error` objects in an HTTP 200:
