@@ -25,7 +25,7 @@
 //      mechanism is the Workers Rate Limiting binding. It is NOT
 //      declared yet (an owner decision, see docs/infrastructure.md). When
 //      `env.AUTH_RATE_LIMIT` is bound it adds a cross-isolate check
-//      (keyed `fail:<client>` / `pub:<client>`) on top of the in-memory
+//      (keyed `fail:<client>`, `pub:<client>` and `reg:<client>`) on top of the in-memory
 //      counters, which still apply, so it can only tighten the limits.
 //
 // "Client" is the Cloudflare-supplied connecting IP (IPv6 reduced to its
@@ -95,31 +95,42 @@ export function resetThrottleState() {
 }
 
 // The client key: the caller's IP from readClientIp (core/config.js, the
-// one source for per-IP accounting, #69), IPv6 reduced to its /64.
+// one source for per-IP accounting, #69), IPv6 reduced to its /64, and an
+// IPv4-mapped IPv6 address (::ffff:a.b.c.d, 0:0:0:0:0:ffff:a.b.c.d or
+// ::ffff:hhhh:hhhh) keyed as the IPv4 it carries, so every textual form
+// of one client shares a bucket. An address that does not parse keeps its
+// raw text (deliberate: it still buckets by exactly what was sent).
 export function clientKey(request, env) {
   const ip = readClientIp(request, env)?.trim();
   if (!ip) return null;
   if (!ip.includes(":")) return ip;
-  // An IPv4-mapped address (::ffff:203.0.113.7) is the same client as
-  // 203.0.113.7: key it as the IPv4 so the two forms share a bucket.
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
-  if (mapped) return mapped[1];
-  // Any other form ipv6Prefix64 cannot parse falls back to the raw
-  // string (deliberate: it still buckets by exactly what was sent).
-  return ipv6Prefix64(ip) ?? ip;
+  const groups = ipv6Groups(ip);
+  if (groups === null) return ip;
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    return [groups[6] >> 8, groups[6] & 255, groups[7] >> 8, groups[7] & 255].join(".");
+  }
+  return groups.slice(0, 4).map((g) => g.toString(16)).join(":") + "::/64";
 }
 
-function ipv6Prefix64(ip) {
-  const bare = ip.replace(/%.*$/, "");
+// Eight 16-bit groups of an IPv6 text form (with "::" compression, an
+// optional dotted-IPv4 tail and an optional %zone), or null.
+function ipv6Groups(ip) {
+  let bare = ip.replace(/%.*$/, "");
+  const dotted = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (dotted) {
+    const o = dotted.slice(2).map(Number);
+    if (o.some((n) => n > 255)) return null;
+    bare = dotted[1] + ((o[0] << 8) | o[1]).toString(16) + ":" + ((o[2] << 8) | o[3]).toString(16);
+  }
   const [head, tail, extra] = bare.split("::");
   if (extra !== undefined) return null;
   const left = head ? head.split(":") : [];
   const right = tail ? tail.split(":") : [];
   const missing = 8 - left.length - right.length;
   if (tail === undefined ? left.length !== 8 : missing < 1) return null;
-  const groups = tail === undefined ? left : [...left, ...Array(missing).fill("0"), ...right];
-  if (groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return null;
-  return groups.slice(0, 4).map((g) => g.toLowerCase().replace(/^0+(?=.)/, "")).join(":") + "::/64";
+  const parts = tail === undefined ? left : [...left, ...Array(missing).fill("0"), ...right];
+  if (parts.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return null;
+  return parts.map((g) => parseInt(g, 16));
 }
 
 // The throttle verdict for one key: over budget when the in-isolate

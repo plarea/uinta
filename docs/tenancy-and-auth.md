@@ -215,7 +215,7 @@ both; the numbers are constants at the top of that file.
 - **"Client"** is the caller's IP from `readClientIp` (`src/core/config.js`,
   the same source the magic-link limits use: `cf-connecting-ip` when
   deployed; with `TRUST_X_FORWARDED_FOR=1` and a local `APP_BASE_URL`,
-  only the proxy's `x-forwarded-for`), IPv6 reduced to its /64 and an IPv4-mapped `::ffff:a.b.c.d` keyed as the IPv4, kept in
+  only the proxy's `x-forwarded-for`), IPv6 reduced to its /64 and an IPv4-mapped address (any of its three textual forms) keyed as the IPv4, kept in
   memory only: the log has no IP column and never stores one. A request
   without one (local dev, tests) is never throttled.
 - **Scope of the in-code counters.** They are per isolate, and Workers
@@ -223,8 +223,10 @@ both; the numbers are constants at the top of that file.
   per isolate, not a global limit. The cross-isolate mechanism is the
   Workers Rate Limiting binding: when `env.AUTH_RATE_LIMIT` is bound it
   adds a cross-isolate check on top of the in-isolate counters, which
-  still apply, so it can only tighten the limits (keys `fail:<client>`
-  and `pub:<client>`, one shared limit/period from its config); any
+  still apply, so it can only tighten the limits (keys `fail:<client>`,
+  `pub:<client>` and `reg:<client>` (the `/oauth/register` budget), one
+  shared limit/period from its config, so a `limit` set to tighten failed
+  auth also caps registration); any
   binding error fails open. The binding stanza is in `docs/infrastructure.md`; it is not
   declared yet (wrangler config needs the owner's review, and the
   `namespace_id` must be unique in the account).

@@ -413,8 +413,9 @@ namespace_id = "1001"
   period = 60
 ```
 
-The one limit applies to both keys the code uses (`fail:<client>` and
-`pub:<client>`). The in-code per-isolate limits (30 failed auths, 60
+The one limit applies to all three keys the code uses (`fail:<client>`,
+`pub:<client>` and `reg:<client>`, the `/oauth/register` budget), so a lower
+limit chosen to tighten failed auth also caps registration. The in-code per-isolate limits (30 failed auths, 60
 public requests per minute) always apply as well, so the binding can
 only tighten them: with `limit = 60` it adds a cross-isolate cap at
 60 per minute for each key, and a lower limit would tighten the failed

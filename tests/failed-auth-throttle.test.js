@@ -288,6 +288,9 @@ test("clientKey: IPv4 as is, IPv6 reduced to its /64, none -> null", () => {
   // An IPv4-mapped address is the same client as the plain IPv4 form.
   assert.equal(key("::ffff:203.0.113.7"), key("203.0.113.7"));
   assert.equal(key("::FFFF:203.0.113.7"), "203.0.113.7");
+  assert.equal(key("0:0:0:0:0:ffff:203.0.113.7"), "203.0.113.7", "expanded form");
+  assert.equal(key("::ffff:cb00:7107"), "203.0.113.7", "hex form (cb00:7107 = 203.0.113.7)");
+  assert.notEqual(key("::ffff:cb00:7107"), key("::1"), "and not the zero /64 shared with ::1");
   // An address ipv6Prefix64 cannot parse keeps its raw text (deliberate).
   assert.equal(key("not:an:address"), "not:an:address");
 });
