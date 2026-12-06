@@ -27,13 +27,13 @@
 // out of an import cycle with it). Invites themselves always work,
 // regardless of the signups switch.
 //
-// The public landing and accept endpoints have no rate limit: the
-// token is a 256-bit random value, so guessing one is infeasible and
-// the token is the whole control (magic-link verify, the closest
-// existing surface, is token-only too). An in-memory per-IP limiter
-// was removed (#65): it was per isolate, so it never bounded anything
-// globally, and its map grew without limit. A real cross-isolate
-// throttle belongs with the failed-auth work in #89.
+// The token is a 256-bit random value, so guessing one is infeasible
+// and the token is the whole control (magic-link verify, the closest
+// existing surface, is token-only too). This module has no limiter of
+// its own: an in-memory per-IP one was removed (#65) because it was per
+// isolate and its map grew without limit. The landing and accept
+// endpoints share the per-client public budget in core/throttle.js
+// (#89), applied in the dispatcher before these handlers run.
 
 import { all, batch, first, run } from "./db.js";
 import { findOrCreateUserByEmail, sha256Hex } from "./auth.js";

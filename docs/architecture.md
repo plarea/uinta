@@ -58,13 +58,22 @@ Inside the deployed Worker a request takes one of two paths:
 ```
                        +-> /mcp -----> OAuth provider (src/oauth.js)
 request -> src/worker.js|                 accepts an OAuth access token or a
-                       |                 tb_ token (resolveExternalToken), else
-                       |                 answers the RFC 9728 401 challenge;
-                       |                 then the API handler -> app
+   (wrapped by         |                 tb_ token (resolveExternalToken), else
+   guardProvider,      |                 answers the RFC 9728 401 challenge;
+   core/throttle.js)   |                 then the API handler -> app
                        +-> everything -> default handler -> app (src/app.js)
                           else            /oauth/authorize is handled in
                                           src/oauth.js; the rest is the app
 ```
+
+`guardProvider` sits in front of the provider. A `tb_` or
+non-provider-shaped bearer on `/mcp` that fails more than
+`FAILED_AUTH_LIMIT` times a minute from one client gets `429
+rate_limited` plus `Retry-After: 60` instead of the 401 challenge;
+provider-shaped OAuth tokens never do, so refresh keeps working from
+shared egress IPs. `/oauth/register` has its own per-client budget.
+Details: "Failed-auth logging and throttling (#89)" in
+`docs/tenancy-and-auth.md`.
 
 1. **Authenticate.** Every request is matched to exactly one entry of
    the route table in `src/app.js` (`src/core/routes.js`), and the
@@ -110,6 +119,10 @@ Core infrastructure in `src/core/`, always on, no module registration:
   production origin (see `docs/infrastructure.md`, "Configuration").
   Bindings stay raw on `env`.
 
+- **Throttling**: per-client bounds on failed-auth log rows and failed
+  credentials, and a request budget on the public sign-in, invite and
+  `/oauth/register` endpoints (`throttle.js`; see "Failed-auth logging
+  and throttling (#89)" in `docs/tenancy-and-auth.md`).
 - **Sign-in and sessions**: magic links, browser sessions and OAuth
   (`magic-links.js`, `sessions.js`, `oauth.js`; see
   `docs/tenancy-and-auth.md`).

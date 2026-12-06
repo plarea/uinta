@@ -148,6 +148,101 @@ approved without it (reproduced against `@cloudflare/workers-oauth-provider`
 clients can re-authorize. The REST path also checks the token's
 audience against the deployment's own origin (`resourceFromEnv`).
 
+### Failed-auth logging and throttling (#89)
+
+Unauthenticated callers must not be able to grow `core_request_log` or
+D1 write volume without limit, and `/auth`, `/invite` and `/mcp` need a
+per-client limit that the per-user daily call cap (which skips failed
+auth, and exempts admins) does not give. `src/core/throttle.js` does
+both; the numbers are constants at the top of that file.
+
+- **Log bound.** Each failed API authentication on the app (REST, and
+  `/mcp` in the app-only dev entry) used to write one row. Now, per isolate per minute, a client gets at most
+  5 rows, then one `auth_suppressed` summary row, then none; and all
+  clients together get at most 120 rows. 1,000 failures from one client
+  write 7 rows (`tests/failed-auth-throttle.test.js`).
+- **Throttle.** After 30 failed API credentials (`401`s on a `tb_` token or a
+  non-provider-shaped bearer) from one client in a minute, further failures are answered `429 rate_limited` with
+  `Retry-After: 60` instead of `401` (one `auth_throttled` summary row
+  is written when it trips). A request that **authenticates** is never
+  throttled, so a noisy client cannot lock its own valid token out. Only a
+  failed credential (`401`) counts: a `tb_` token that failed its lookup, or
+  any bearer that is not shaped like a provider-issued token. A bearer
+  sent to a session-only or admin route is refused without a lookup and
+  is not counted. The count applies to every path
+  (an unmatched route runs the same token lookup as `/api/v1/*`); only the
+  log rows are limited to `/api/v1/*` and `/mcp`. A request with no
+  `Authorization` header does not count (it guesses nothing, and the
+  `/tools` page makes one on every anonymous load); it is still bounded by
+  the log bound. A valid token with the
+  wrong scope or plane (`403`, with its re-authorize challenge), a server
+  fault, and an expired or revoked provider-shaped OAuth access token
+  (`userId:grantId:secret`; it needs its `401` to refresh, and hosted
+  connectors share egress IPs) keep their
+  own response and are only subject to the log bound.
+  `/auth/magic-link`, `/auth/verify` and `/invite/*` (not logout: it
+  guesses nothing, and a stale cookie must always be clearable) share a budget of 60 requests per client per
+  minute, then `429` (a page for the browser-facing `/auth/verify` and
+  `/invite/*` requests, with `Retry-After`; JSON for `POST /auth/magic-link`
+  and for any request that asks for JSON). Magic-link sending keeps its own per-email and
+  per-IP limits (see above).
+- **Deployed entry.** The OAuth provider authenticates `/mcp` itself, so
+  a bad bearer there never reaches the app's auth path and writes no
+  request-log row. A `401` for a credential that cannot be refreshed (a
+  `tb_` token, which the provider checks against D1, or any bearer not
+  shaped like a provider token) counts toward the same per-client budget
+  as REST and becomes `429` once over it (`guardProvider` in
+  `src/core/throttle.js`). A `401` for a provider-shaped token
+  (`userId:grantId:secret`) or for no `Authorization` header is
+  deliberately **not** counted or rewritten: it costs KV reads only, a
+  `429` in place of the provider's `401` + `WWW-Authenticate` challenge
+  would stop a client with an expired token from refreshing, and hosted
+  MCP connectors share egress IPs, so one bad client could do that to the
+  others. A broader per-client cap on `/mcp` belongs in a Cloudflare WAF
+  rate-limiting rule (not in this repo). `src/worker.js` also puts the
+  open `/oauth/register` endpoint (it writes to KV) under its own
+  per-client budget of the same size (`429`), kept separate from the
+  public sign-in and invite budget so a registration flood cannot lock
+  the same IP out of sign-in. `/oauth/token` is deliberately not budgeted:
+  hosted connectors refresh tokens from shared egress IPs, and a `429` in
+  the app's error shape is not an RFC 6749 token error.
+- **What the throttle is and is not.** The `429` is a client signal and
+  a bound on log and D1 *writes* (the log bound); it is not a load
+  limiter. The throttle decision follows the credential check, so a
+  throttled request still costs one D1 token lookup (and, for a non-`tb_`
+  bearer, one KV read), and only a provider-shaped OAuth bearer is never
+  answered `429` (see above). Capping read load on `/api/v1/*` and `/mcp` is the job of
+  an edge rule (Cloudflare WAF rate limiting, not in this repo). The
+  decision is deliberately *after* the credential check, not before it:
+  a valid token from a noisy shared IP must never be locked out, which a
+  count-first pre-check would do. The provider-shaped exemption is by
+  shape only (`x:y:z` is never counted, issued or not), so the throttle
+  is trivially evadable by that shape and is not a hard limit: the log
+  bound still holds for those requests, and the WAF rule is the real cap.
+  A full counter table fails open (new clients are not admitted and so are
+  never throttled), pinned by a test.
+- **"Client"** is the caller's IP from `readClientIp` (`src/core/config.js`,
+  the same source the magic-link limits use: `cf-connecting-ip` when
+  deployed; with `TRUST_X_FORWARDED_FOR=1` and a local `APP_BASE_URL`,
+  only the proxy's `x-forwarded-for`), IPv6 reduced to its /64 and an IPv4-mapped address (any of its three textual forms) keyed as the IPv4, kept in
+  memory only: the log has no IP column and never stores one. A request
+  without one (local dev, tests) is never throttled.
+- **Scope of the in-code counters.** They are per isolate, and Workers
+  run many isolates, so they are a backstop that bounds the worst case
+  per isolate, not a global limit. The cross-isolate mechanism is the
+  Workers Rate Limiting binding: when `env.AUTH_RATE_LIMIT` is bound it
+  adds a cross-isolate check on top of the in-isolate counters, which
+  still apply, so it can only tighten the limits (keys `fail:<client>`,
+  `pub:<client>` and `reg:<client>` (the `/oauth/register` budget), one
+  shared limit/period from its config, so a `limit` set to tighten failed
+  auth also caps registration); any
+  binding error fails open. The binding stanza is in `docs/infrastructure.md`; it is not
+  declared yet (wrangler config needs the owner's review, and the
+  `namespace_id` must be unique in the account).
+- Cloudflare WAF rate-limiting rules at the edge are the other option
+  and are not in this repo; the per-client limits above are what the
+  code guarantees on its own.
+
 ### Bearer tokens
 
 - Each user has one or more API tokens in `core_api_tokens`. Only the
@@ -572,10 +667,11 @@ this file, this section is the correction.
   the account (calories enabled for a new one), claims the invite
   atomically, starts a session and lands on `/account`. Unknown,
   expired, revoked and accepted tokens all get the same generic error
-  page. The public invite endpoints are deliberately not rate-limited:
-  the 256-bit token is the control. (An in-memory per-IP limiter was
+  page. The 256-bit token is the control; the public invite endpoints
+  also share the per-client request budget of "Failed-auth logging and
+  throttling" above (#89). (An in-memory per-IP invite limiter was
   removed in #65: per isolate it bounded nothing, and it never evicted
-  entries. A cross-isolate throttle is tracked in #89.)
+  entries.)
 - **Admin.** `core_users.is_admin` is set when the signing-in email
   matches `ADMIN_EMAIL` (a Worker secret, never committed; at magic-link verify, and on invite
   acceptance). Non-admin users get `404` on every admin surface,

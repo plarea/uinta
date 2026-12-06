@@ -8,6 +8,7 @@ import { createUser, issueToken } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { setSetting } from "../src/core/observability.js";
 import { createApp, registry } from "../src/index.js";
+import { resetThrottleState } from "../src/core/throttle.js";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 
@@ -21,6 +22,8 @@ export function testEnv(env = {}) {
 }
 
 export async function setup({ foodProviders = [], env: envIn = {}, withSessions = false } = {}) {
+  // The failed-auth counters are isolate-wide module state (core/throttle.js).
+  resetThrottleState();
   const env = testEnv(envIn);
   const db = createLocalDb(":memory:");
   await applyMigrations(db, MIGRATIONS);

@@ -25,6 +25,7 @@ import { runDailyMaintenance } from "./core/observability.js";
 import { handlePageAsset } from "./core/page-assets.js";
 import { withSecurityHeaders } from "./core/security-headers.js";
 import { configErrorResponse } from "./core/config.js";
+import { guardProvider } from "./core/throttle.js";
 
 export default {
   async fetch(request, env, ctx) {
@@ -34,8 +35,13 @@ export default {
     // before providerForEnv, which derives the OAuth resource from it.
     const misconfigured = configErrorResponse(env);
     if (misconfigured) return withSecurityHeaders(request, misconfigured);
+    // Per-client budget around the provider (#89): the open
+    // /oauth/register endpoint, and /mcp 401s for credentials that cannot
+    // be refreshed (tb_ or non-provider-shaped bearers). Provider-shaped
+    // /mcp 401s and /oauth/token are deliberately not budgeted (see
+    // guardProvider in core/throttle.js).
     const response = handlePageAsset(request)
-      ?? await providerForEnv(env).fetch(request, env, ctx);
+      ?? await guardProvider(env, request, () => providerForEnv(env).fetch(request, env, ctx));
     return withSecurityHeaders(request, response);
   },
   async scheduled(event, env, ctx) {

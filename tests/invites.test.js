@@ -14,9 +14,10 @@
 //   - admin matrix: anonymous 401, non-admin 404 on every endpoint;
 //   - the invite email goes through the EMAIL binding with the right
 //     link and expiry text, and only the token hash is stored;
-//   - the public endpoints have no in-memory rate limiter (#65): the
-//     256-bit token is the control.
+//   - the 256-bit token is the control (#65); the public endpoints
+//     share the per-client public budget in core/throttle.js (#89).
 
+import { PUBLIC_LIMIT, setThrottleClock } from "../src/core/throttle.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import util from "node:util";
@@ -475,15 +476,20 @@ test("admin matrix: anonymous 401 and non-admin 404 on every invite endpoint", a
   }
 });
 
-test("no in-memory limiter (#65): repeated bad tokens from one IP stay a generic 400, never 429", async () => {
+test("invite endpoints: the per-client public budget (#89) replaces the removed in-memory limiter (#65)", async (t) => {
+  t.after(() => setThrottleClock(null));
   const { app } = await setup({ env: emailStub() });
+  // Pinned so a minute boundary cannot fall inside the loop.
+  setThrottleClock(() => Date.UTC(2026, 11, 5, 12, 0, 30));
   const ip = { "cf-connecting-ip": "198.51.100.9" };
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < PUBLIC_LIMIT; i++) {
     const res = await raw(app, "POST", "/invite/inv_deadbeef/accept", { headers: ip });
-    assert.equal(res.status, 400, `attempt ${i + 1}`);
+    assert.equal(res.status, 400, `attempt ${i + 1}: a generic invalid-link page`);
   }
-  const page = await raw(app, "GET", "/invite/inv_deadbeef", { headers: ip });
-  assert.equal(page.status, 400);
+  const over = await raw(app, "GET", "/invite/inv_deadbeef", { headers: ip });
+  assert.equal(over.status, 429, "the budget is shared by both invite endpoints");
+  const other = await raw(app, "GET", "/invite/inv_deadbeef", { headers: { "cf-connecting-ip": "198.51.100.10" } });
+  assert.equal(other.status, 400, "another client is unaffected");
 });
 
 async function inviteViaApiStatus(client, adminSession, emails) {
