@@ -25,7 +25,7 @@ import { createApp, registry } from "../src/index.js";
 import { createUser, issueToken } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { all, first, run } from "../src/core/db.js";
-import { addDays, denverDate, denverDayRangeUtc } from "../src/core/time.js";
+import { addDays, denverDate, denverDayRangeUtc, denverDayStartUtc } from "../src/core/time.js";
 import {
   countUserCallsToday, getSettings, logRequest, parseSettings,
   runDailyMaintenance, setSetting, SETTINGS_CACHE_TTL_MS,
@@ -58,10 +58,16 @@ async function seedLog(db, { userId = 1, surface = "rest", name = "GET /api/v1/t
   );
 }
 
-// A timestamp inside the given Denver date (noon UTC is always the
-// same Denver calendar date), offset by whole minutes.
-function denverTs(dateStr, minuteOffset = 0) {
-  return new Date(new Date(`${dateStr}T12:00:00.000Z`).getTime() + minuteOffset * 60000).toISOString();
+// A timestamp inside the given Denver date, offset by `offset`. For a
+// past date that is noon UTC plus `offset` minutes (noon UTC is always
+// the same Denver calendar date). For TODAY it is the start of the Denver
+// day plus `offset` milliseconds: the overview counts today's rows only
+// up to "now", and noon UTC is still in the future for the first five
+// hours of the Denver day (00:00 to 05:00), which made the aggregation
+// tests fail in that window.
+function denverTs(dateStr, offset = 0) {
+  if (dateStr === denverDate()) return new Date(Date.parse(denverDayStartUtc(dateStr)) + offset).toISOString();
+  return new Date(new Date(`${dateStr}T12:00:00.000Z`).getTime() + offset * 60000).toISOString();
 }
 
 test("request log: REST and MCP calls are logged; error responses carry request_id", async () => {
