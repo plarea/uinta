@@ -44,6 +44,72 @@ export const SECURITY_HEADERS = {
   "x-frame-options": "DENY",
 };
 
+// ---------- consent page: the redirect target joins form-action ----------
+//
+// Chromium-based browsers (and Safari) apply `form-action` to the
+// redirects that follow a form submission, not only to the form's own
+// URL. The consent page's POST answers `302` to the client's redirect
+// URI (the OAuth callback: https://client.example/..., or a loopback
+// listener such as http://127.0.0.1:1455/... for CLIs like Codex), so
+// with a bare `form-action 'self'` the browser silently refuses to
+// follow it: the user clicks Approve, nothing happens, and the client
+// never receives its code. Firefox does not enforce this, which is why
+// the failure is browser-dependent.
+//
+// The fix keeps the policy as tight as it can be: ONLY the consent page
+// (GET /oauth/authorize, 200) names ONE extra origin in form-action —
+// the redirect URI the provider already validated against the
+// client's registration — and every other response keeps the bare
+// policy. src/oauth.js marks the consent response with the redirect URI
+// via allowFormRedirectTo(); this wrapper turns the mark into a CSP
+// source and always strips it, so it never reaches a client.
+
+const REDIRECT_MARK = "x-toolbox-form-action-uri";
+
+// Schemes that must never be named as a form target.
+const UNSAFE_SCHEMES = new Set(["javascript:", "data:", "blob:", "file:", "about:", "vbscript:", "filesystem:"]);
+
+// The CSP source expression that lets a form submission redirect to
+// `uri`: the exact origin for http(s) (so a loopback port is pinned),
+// the bare scheme for a custom app scheme (cursor://, com.example.app:/cb).
+// null when the URI is unparseable or unsafe: the page then keeps the
+// bare policy and the redirect is blocked, which fails closed.
+export function formActionSourceFor(uri) {
+  let url;
+  try {
+    url = new URL(String(uri));
+  } catch {
+    return null;
+  }
+  if (url.protocol === "http:" || url.protocol === "https:") {
+    // url.origin is scheme://host[:port], already normalized; the check
+    // keeps anything that could end the directive or add a keyword out.
+    return /^https?:\/\/[^\s;,'"]+$/.test(url.origin) ? url.origin : null;
+  }
+  if (UNSAFE_SCHEMES.has(url.protocol)) return null;
+  return /^[a-z][a-z0-9+.-]*:$/.test(url.protocol) ? url.protocol : null;
+}
+
+// Mark a response with the redirect URI its form will be sent to.
+// Mutates and returns `response` (the consent response is ours).
+export function allowFormRedirectTo(response, redirectUri) {
+  response.headers.set(REDIRECT_MARK, String(redirectUri));
+  return response;
+}
+
+function isConsentPage(request, response) {
+  if (request.method !== "GET" || response.status !== 200) return false;
+  return new URL(request.url).pathname === "/oauth/authorize";
+}
+
+function contentSecurityPolicyFor(request, response) {
+  const mark = response.headers.get(REDIRECT_MARK);
+  if (!mark || !isConsentPage(request, response)) return CONTENT_SECURITY_POLICY;
+  const source = formActionSourceFor(mark);
+  if (!source) return CONTENT_SECURITY_POLICY;
+  return CONTENT_SECURITY_POLICY.replace("form-action 'self'", `form-action 'self' ${source}`);
+}
+
 const INVITE_PATH = /^\/invite\/[^/]+/;
 
 // The two confirmation pages that carry a token in the URL and post a
@@ -79,6 +145,8 @@ export function withSecurityHeaders(request, response) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(name, value);
   }
+  headers.set("content-security-policy", contentSecurityPolicyFor(request, response));
+  headers.delete(REDIRECT_MARK); // internal; never sent to a client
   if (mayUseSameOriginReferrer(request, response)) headers.set("referrer-policy", "same-origin");
   if (isNoStoreRequest(request)) {
     headers.set("cache-control", "no-store");

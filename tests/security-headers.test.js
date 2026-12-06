@@ -34,7 +34,9 @@ import { createMemoryKv } from "../src/local/kv-stub.js";
 import { createUser } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { setSetting } from "../src/core/observability.js";
-import { CONTENT_SECURITY_POLICY } from "../src/core/security-headers.js";
+import {
+  CONTENT_SECURITY_POLICY, allowFormRedirectTo, formActionSourceFor, withSecurityHeaders,
+} from "../src/core/security-headers.js";
 import { PAGE_ASSETS } from "../src/core/page-assets-content.js";
 import { assetsModuleSource, readPageAssets } from "../scripts/build-page-assets.mjs";
 
@@ -66,8 +68,11 @@ async function harness() {
 
 // `referrer` is "same-origin" only for the two token landing pages that post a
 // form back (#87); everything else is no-referrer.
-function assertSecurityHeaders(res, label, { referrer = "no-referrer" } = {}) {
-  assert.equal(res.headers.get("content-security-policy"), CONTENT_SECURITY_POLICY, `${label}: CSP`);
+// `csp` is the bare policy except on the consent page, which also names its
+// redirect target's origin in form-action (see "consent page" tests below).
+function assertSecurityHeaders(res, label, { referrer = "no-referrer", csp = CONTENT_SECURITY_POLICY } = {}) {
+  assert.equal(res.headers.get("content-security-policy"), csp, `${label}: CSP`);
+  assert.equal(res.headers.get("x-toolbox-form-action-uri"), null, `${label}: internal mark never leaves the Worker`);
   assert.equal(res.headers.get("x-content-type-options"), "nosniff", `${label}: nosniff`);
   assert.equal(res.headers.get("referrer-policy"), referrer, `${label}: referrer policy`);
   assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=31536000/, `${label}: HSTS`);
@@ -277,7 +282,9 @@ test("OAuth consent page: headers, no-store, no inline scripts; approve flow int
   const res = await h.call(new Request(url, { headers: { cookie } }));
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("cache-control"), "no-store");
-  assertSecurityHeaders(res, "consent page");
+  assertSecurityHeaders(res, "consent page", {
+    csp: CONTENT_SECURITY_POLICY.replace("form-action 'self'", "form-action 'self' https://client.example.com"),
+  });
   const html = await res.text();
   // The consent page's scope labels carry one legacy inline style
   // attribute from src/oauth.js; it is inert under style-src 'self'
@@ -308,4 +315,97 @@ test("OAuth consent page: headers, no-store, no inline scripts; approve flow int
   assert.match(location, /[?&]code=/, "redirect carries the authorization code");
   assert.equal(decision.headers.get("cache-control"), "no-store");
   assertSecurityHeaders(decision, "consent decision");
+});
+
+// ---------- consent page: redirect origin in form-action ----------
+//
+// Chromium applies form-action to the redirect that answers a form POST.
+// The consent decision answers 302 to the client's redirect URI, so a
+// bare `form-action 'self'` made the browser silently block it: Approve
+// did nothing and a CLI client (Codex, a loopback callback) never got
+// its code. The consent page therefore names the one redirect origin.
+
+async function consentFor(h, redirectUri, email) {
+  const reg = await h.call(new Request(`${BASE}/oauth/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: "CLI Client", redirect_uris: [redirectUri],
+      grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none",
+    }),
+  }));
+  assert.equal(reg.status, 201);
+  const client = await reg.json();
+  const { cookie } = await sessionCookie(h, { email });
+  const challenge = createHash("sha256").update(`test-verifier-${"v".repeat(40)}`).digest("base64url");
+  const url = new URL(`${BASE}/oauth/authorize`);
+  for (const [k, v] of Object.entries({
+    response_type: "code", client_id: client.client_id, redirect_uri: redirectUri, scope: "toolbox",
+    state: "s", code_challenge: challenge, code_challenge_method: "S256",
+  })) url.searchParams.set(k, v);
+  const res = await h.call(new Request(url, { headers: { cookie } }));
+  return { res, cookie, html: await res.text() };
+}
+
+test("consent page allows a loopback redirect (CLI clients such as Codex) in form-action, pinned to its port", async () => {
+  const h = await harness();
+  for (const [uri, source] of [
+    ["http://127.0.0.1:1455/auth/callback", "http://127.0.0.1:1455"],
+    ["http://localhost:8123/cb", "http://localhost:8123"],
+  ]) {
+    const { res } = await consentFor(h, uri, `loopback-${new URL(uri).hostname}@example.com`);
+    assert.equal(res.status, 200, uri);
+    assert.equal(
+      res.headers.get("content-security-policy"),
+      CONTENT_SECURITY_POLICY.replace("form-action 'self'", `form-action 'self' ${source}`),
+      `${uri}: form-action names exactly the redirect origin`,
+    );
+    assert.equal(res.headers.get("x-toolbox-form-action-uri"), null);
+    // Nothing else is loosened.
+    assert.ok(res.headers.get("content-security-policy").includes("script-src 'self';"));
+    assert.ok(res.headers.get("content-security-policy").includes("frame-ancestors 'none'"));
+  }
+});
+
+test("only the consent page is widened: its decision POST and every other response keep the bare policy", async () => {
+  const h = await harness();
+  const { cookie } = await consentFor(h, "http://127.0.0.1:1455/auth/callback", "bare@example.com");
+  for (const path of ["/", "/health", "/api/v1/modules", "/.well-known/oauth-authorization-server"]) {
+    const res = await h.call(new Request(`${BASE}${path}`, { headers: { cookie } }));
+    assert.equal(res.headers.get("content-security-policy"), CONTENT_SECURITY_POLICY, path);
+  }
+});
+
+test("an unsafe or unparseable redirect never widens form-action; the mark cannot widen other responses", () => {
+  assert.equal(formActionSourceFor("http://127.0.0.1:1455/auth/callback?x=1"), "http://127.0.0.1:1455");
+  assert.equal(formActionSourceFor("https://client.example.com/cb"), "https://client.example.com");
+  assert.equal(formActionSourceFor("http://[::1]:9000/cb"), "http://[::1]:9000");
+  assert.equal(formActionSourceFor("com.example.app:/cb"), "com.example.app:");
+  for (const bad of ["javascript:alert(1)", "data:text/html,x", "blob:https://a/b", "file:///etc/passwd", "not a uri", "", null, undefined]) {
+    assert.equal(formActionSourceFor(bad), null, String(bad));
+  }
+
+  const consent = (extra) => {
+    const response = new Response("ok", { status: 200, headers: extra });
+    return withSecurityHeaders(new Request(`${BASE}/oauth/authorize`), response);
+  };
+  // Unsafe mark on the consent page: bare policy, mark stripped.
+  const unsafe = consent({ "x-toolbox-form-action-uri": "javascript:alert(1)" });
+  assert.equal(unsafe.headers.get("content-security-policy"), CONTENT_SECURITY_POLICY);
+  assert.equal(unsafe.headers.get("x-toolbox-form-action-uri"), null);
+
+  // The mark is honored only on the 200 GET consent page.
+  const spoof = (path, init = {}, status = 200) => {
+    const response = allowFormRedirectTo(new Response("ok", { status }), "https://evil.example");
+    return withSecurityHeaders(new Request(`${BASE}${path}`, init), response);
+  };
+  for (const res of [
+    spoof("/api/v1/modules"),
+    spoof("/account"),
+    spoof("/oauth/authorize", { method: "POST" }),
+    spoof("/oauth/authorize", {}, 302),
+  ]) {
+    assert.equal(res.headers.get("content-security-policy"), CONTENT_SECURITY_POLICY);
+    assert.equal(res.headers.get("x-toolbox-form-action-uri"), null);
+  }
 });

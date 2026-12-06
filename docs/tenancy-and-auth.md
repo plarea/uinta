@@ -561,6 +561,22 @@ namespace (hashed tokens, encrypted props, managed by the library).
   registered" is the signal for a never-seen client; an owner
   notification or an allowlist is not built. Approve completes the authorization;
   deny redirects to the client with `error=access_denied`.
+- **The consent page's CSP names the redirect origin.** Approve and
+  deny answer `302` to the client's redirect URI, and Chromium-based
+  browsers enforce `form-action` on the redirect that follows a form
+  POST. With the site-wide `form-action 'self'` the browser silently
+  refused to follow it: Approve did nothing and the client (notably a
+  CLI with a loopback callback, such as Codex) never received its
+  code. Firefox does not enforce it, so the failure was
+  browser-dependent. `GET /oauth/authorize` (200) therefore adds the
+  one validated redirect origin to its own policy
+  (`form-action 'self' http://127.0.0.1:1455`: the port is pinned;
+  a custom app scheme is allowed by scheme). `src/oauth.js` marks the
+  response with `allowFormRedirectTo` and `withSecurityHeaders`
+  (`src/core/security-headers.js`) turns the mark into the policy,
+  honors it on that response only, and always strips it. Every other
+  response keeps the bare policy. `tests/security-headers.test.js`
+  pins both halves.
 - **Grant props** are `{ "userId", "uid", "email" }`. `uid` is the
   user's immutable random identifier (`core_users.uid`, migration
   0015). `core_users.id` can be reused after an account is deleted and
