@@ -64,7 +64,7 @@ contracts; the only changes are the Toolbox tenancy rules — see
   page that shows the `request_id`. This covers thrown errors (a 500, or
   an `HttpError` with its own status). The expected, deliberately generic
   refusals (an invalid or expired link, signups disabled, an invalid
-  invite, the invite rate limit) are returned pages that carry no
+  invite) are returned pages that carry no
   `request_id` and write no row: logging each probe of an unauthenticated
   route would let anyone grow the log (#89).
 - Size limits (#50): request bodies are capped at 64 KB (65,536
