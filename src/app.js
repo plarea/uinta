@@ -419,8 +419,9 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
   // Marks a 401 that did not check the presented credential against
   // anything (the route does not take it), so authFailure does not count
   // it as a failed credential: no lookup was spent and the token may be fine.
+  const notLookedUpErrors = new WeakSet();
   function notLookedUp(err) {
-    err.credentialChecked = false;
+    notLookedUpErrors.add(err);
     return err;
   }
 
@@ -449,7 +450,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // with no Authorization header at all does not count (it guesses
     // nothing, and the /tools page makes one on every anonymous load).
     const credential = err instanceof HttpError && err.status === 401
-      && err.credentialChecked !== false
+      && !notLookedUpErrors.has(err)
       && isThrottleableCredential(request.headers.get("authorization"));
     // Counted on every path (an unmatched route runs the same token lookup
     // as /api/v1/*); logged only on the API surface.
