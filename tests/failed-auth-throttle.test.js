@@ -428,6 +428,19 @@ test("deployed entry: /oauth/register gets its own per-client budget; /oauth/tok
   for (let i = 0; i < PUBLIC_LIMIT + 10; i++) assert.notEqual((await token()).status, 429);
 });
 
+test("deployed entry: a valid tb_ token is never throttled, even from an IP that is over its failed-credential budget", async () => {
+  const { call, db } = await deployed();
+  const { createUser, issueToken } = await import("../src/core/auth.js");
+  const user = await createUser(db, { name: "Deployed" });
+  const token = await issueToken(db, user.id, "test");
+  const ip = "203.0.113.96";
+  for (let i = 0; i < FAILED_AUTH_LIMIT + 5; i++) await mcpCall(call, ip, "Bearer tb_guess");
+  assert.equal((await mcpCall(call, ip, "Bearer tb_guess")).status, 429, "the IP is over its budget");
+  const ok = await mcpCall(call, ip, `Bearer ${token}`);
+  assert.equal(ok.status, 200, "a valid token from the same IP still authenticates");
+  assert.ok((await ok.json()).result, "and gets a real tools/list result");
+});
+
 test("deployed entry: the guard's 429s carry a request_id the client can quote", async () => {
   const { call } = await deployed();
   for (let i = 0; i < FAILED_AUTH_LIMIT; i++) await mcpCall(call, "203.0.113.90", "Bearer tb_guess");
