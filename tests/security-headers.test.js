@@ -387,6 +387,15 @@ test("the provider rejects custom-scheme redirects at registration, so only http
   }
 });
 
+test("a wildcard-host redirect the provider accepts never widens the consent page's form-action", async () => {
+  const h = await harness();
+  for (const [uri, email] of [["https://*/cb", "wild1@example.com"], ["https://*.evil.example/cb", "wild2@example.com"]]) {
+    const { res } = await consentFor(h, uri, email);
+    assert.equal(res.status, 200, uri);
+    assert.equal(res.headers.get("content-security-policy"), CONTENT_SECURITY_POLICY, `${uri}: bare policy`);
+  }
+});
+
 test("only the consent page is widened: its decision POST and every other response keep the bare policy", async () => {
   const h = await harness();
   const { cookie } = await consentFor(h, "http://127.0.0.1:1455/auth/callback", "bare@example.com");
@@ -402,7 +411,10 @@ test("an unsafe or unparseable redirect never widens form-action; the mark canno
   // No CSP syntax exists for an IPv6 literal and Chromium discards one, so it
   // is not named (known gap, documented in security-headers.js).
   assert.equal(formActionSourceFor("http://[::1]:9000/cb"), null);
+  assert.equal(formActionSourceFor("https://bücher.example/cb"), "https://xn--bcher-kva.example");
   for (const bad of [
+    // Wildcard hosts parse as origins but CSP would read them as wildcard sources.
+    "https://*/cb", "https://*.evil.example/cb", "https://a.*/cb", "https://exa_mple.com/cb",
     "javascript:alert(1)", "data:text/html,x", "blob:https://a/b", "file:///etc/passwd",
     "com.example.app:/cb", "myapp://oauth/callback", "not a uri", "", null, undefined,
   ]) {

@@ -90,9 +90,13 @@ export function formActionSourceFor(uri) {
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
   if (url.hostname.startsWith("[")) return null; // IPv6 literal: see above
-  // url.origin is scheme://host[:port], already normalized; the check
-  // keeps anything that could end the directive or add a keyword out.
-  return /^https?:\/\/[^\s;,'"]+$/.test(url.origin) ? url.origin : null;
+  // url.origin is scheme://host[:port], already normalized (lowercase,
+  // IDN as punycode). The WHATWG parser accepts `*` in a host and the
+  // provider accepts `https://*/cb` as a redirect URI, which CSP would
+  // read as a WILDCARD host-source (every https origin), so the host is
+  // held to plain hostname/IPv4 characters: nothing that could end the
+  // directive, add a keyword or widen the match gets through.
+  return /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?$/.test(url.origin) ? url.origin : null;
 }
 
 // Mark a response with the redirect URI its form will be sent to.
