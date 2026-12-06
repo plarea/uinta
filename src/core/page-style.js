@@ -160,6 +160,43 @@ dl.fields dd { margin: 0; }
    consent markup predates the shared shell's class conventions, so
    the rule is scoped to its form instead of a class. */
 form[action="/oauth/authorize"] label { display: block; margin: 8px 0; }
+/* Mobile (issue #158): phone-width treatment for the public pages —
+   single-column reflow, stacked tables, 44px tap targets, 16px form
+   inputs (which also stops iOS zooming on focus), and no horizontal
+   scrolling. Scoped to the standard-width body: the wide pages
+   (/admin, /docs) are desktop-first and keep the rules above as-is. */
+@media (max-width: 760px) {
+  body:not(.wide) header.site { flex-wrap: wrap; gap: 8px 16px; }
+  body:not(.wide) header.site nav { margin-left: 0; flex-wrap: wrap;
+    gap: 4px 16px; }
+  body:not(.wide) header.site nav a { display: inline-flex;
+    align-items: center; min-height: 44px; }
+  body:not(.wide) button, body:not(.wide) .button { min-height: 44px; }
+  body:not(.wide) input[type="text"], body:not(.wide) input[type="email"],
+  body:not(.wide) select { height: 44px; font-size: 16px; }
+  body:not(.wide) textarea { font-size: 16px; }
+  body:not(.wide) input[type="text"], body:not(.wide) input[type="email"] {
+    width: 100%; }
+  body:not(.wide) .row > a.button { flex: 1 1 100%;
+    justify-content: center; }
+  body:not(.wide) form .row { flex-direction: column;
+    align-items: stretch; }
+  body:not(.wide) .tabs { flex-wrap: nowrap; overflow-x: auto;
+    gap: 8px; }
+  body:not(.wide) .tabs button { flex: none; min-height: 44px;
+    padding: 8px 10px; }
+  body:not(.wide) dl.fields { grid-template-columns: 1fr; gap: 2px 16px; }
+  body:not(.wide) dl.fields dd { margin-bottom: 8px; }
+  body:not(.wide) table, body:not(.wide) tbody, body:not(.wide) tr,
+  body:not(.wide) td { display: block; }
+  body:not(.wide) thead, body:not(.wide) tr:has(> th) { display: none; }
+  body:not(.wide) tr { padding: 8px 0; }
+  body:not(.wide) td { border-bottom: none; padding: 2px 0; }
+  body:not(.wide) td[data-label]::before { content: attr(data-label);
+    display: block; font-size: 13px; color: var(--muted);
+    font-weight: 600; }
+  body:not(.wide) .mono, body:not(.wide) code { overflow-wrap: anywhere; }
+}
 `;
 
 // Asset URLs (issue #74): the pages' CSS and JS are same-origin

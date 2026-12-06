@@ -191,7 +191,12 @@ There are no passwords. Email is the identity proof
    console output goes to Workers Logs (issue #79). The token never
    appears in an API response.
 3. Rate limits: at most 5 links per email per hour and 20 per request
-   IP per hour. Over the limit the response is still the generic 200,
+   IP per hour. The IP is `cf-connecting-ip` only (set by the Cloudflare
+   edge); `x-forwarded-for` is a client header and is ignored. With
+   `TRUST_X_FORWARDED_FOR=1` on a local `APP_BASE_URL` (a local reverse
+   proxy) the roles flip: only the last (proxy-appended) `x-forwarded-for` entry is read, and a
+   client-sent `cf-connecting-ip` is ignored. A request with no usable IP
+   skips the per-IP limit (#69). Over the limit the response is still the generic 200,
    but nothing is created or sent.
 4. `GET /auth/verify?token=...` hashes and looks up the token but does
    **not** claim it, create a session, or issue anything: mail
@@ -548,7 +553,10 @@ this file, this section is the correction.
   `signups_enabled` is `true` **or** a pending invite exists for that
   email (not accepted, not revoked, not expired). Otherwise the refusal
   is the same 403 `signups_disabled` as ever. Existing users never hit
-  the check, and verify does not consume the invite.
+  the check. A successful verify then **spends** any pending invite for
+  that email (marks it accepted by that user), so the invite's 30-day
+  URL token stops working as a second sign-in path once the person has
+  signed in by email link (#147).
 - **Invites** (`src/core/invites.js`, `core_invites`): `inv_` tokens
   with only a SHA-256 hash stored, 30-day expiry, status derived from
   timestamps rather than stored. Admins invite in batches (cap 100) and
@@ -557,7 +565,10 @@ this file, this section is the correction.
   the account (calories enabled for a new one), claims the invite
   atomically, starts a session and lands on `/account`. Unknown,
   expired, revoked and accepted tokens all get the same generic error
-  page.
+  page. The public invite endpoints are deliberately not rate-limited:
+  the 256-bit token is the control. (An in-memory per-IP limiter was
+  removed in #65: per isolate it bounded nothing, and it never evicted
+  entries. A cross-isolate throttle is tracked in #89.)
 - **Admin.** `core_users.is_admin` is set when the signing-in email
   matches `ADMIN_EMAIL` (a Worker secret, never committed; at magic-link verify, and on invite
   acceptance). Non-admin users get `404` on every admin surface,
@@ -566,6 +577,59 @@ this file, this section is the correction.
   kill switches: a paused service returns `503` for everything except
   the admin endpoints and `/health`; the daily cap (per user, Denver
   day, admins exempt) returns `429 daily_cap_exceeded`.
+
+### Tokens in URLs (decision, #66)
+
+Two single-purpose credentials travel in a URL because an email link
+has to: the magic-link token (`/auth/verify?token=ml_...`) and the
+invite token (`/invite/inv_...`). Workers Logs records request URLs,
+so a token can sit in Cloudflare's log store. Decision:
+
+- **The app never stores or logs them in production.** Only authenticated and
+  API-auth-failure requests are written to `core_request_log`, and
+  those store the route template (`POST /api/v1/tokens/:id`), not the
+  URL. No console line includes a token or its link, except the
+  deliberate fallback when `EMAIL` is unbound, which logs the link only
+  for a local `APP_BASE_URL` or with the explicit `ALLOW_LOG_SIGNIN_LINKS=1`
+  opt-in (never set it in production; issue #79, `tests/link-logging.test.js`).
+  With the binding present, `tests/invites.test.js` runs issuance and both
+  flows and asserts no console line or `core_request_log` row contains a
+  token.
+- **Magic links are low exposure, not zero.** 15-minute expiry and
+  single use, redeemed by `POST` with the token in the body (#44). The
+  logged `GET /auth/verify?token=` does not claim the link, so for up to
+  15 minutes (or until the real user redeems it) a reader of Workers
+  Logs could redeem it. Accepted: the readers are the account owner and
+  Cloudflare, and the window is short.
+- **Invites are the residual risk.** An invite is valid for 30 days,
+  and the invite token is, in effect, a 30-day sign-in credential for
+  its email address: `POST /invite/<token>/accept` creates the account
+  or, if the email already has one, signs the holder into it. Today the
+  invite also stays pending after the person signs up by magic link, so
+  a logged invite URL can reach a real, populated account until it
+  expires. A log reader is the account owner or Cloudflare, so this is
+  accepted for now, and closing it (spend the invite when the email
+  signs up) is tracked in #147. No exchange step is added: a landing
+  `GET` that swapped or burned the token would break mail-scanner
+  prefetch (the reason `GET` never claims anything) and a user clicking
+  the email twice, and it would not remove the first logged `GET`.
+- **Leakage beyond the logs is closed.** Every response carries
+  `Referrer-Policy: no-referrer`, and the verify and invite flows are
+  `Cache-Control: no-store` (`src/core/security-headers.js`, #46).
+- **Staging and local keep a copy on purpose.** With `TEST_OUTBOX=1`
+  the full email, link and token are stored in `core_test_outbox` and
+  served at `GET /__test__/outbox` so the smoke suite can finish real
+  flows (`src/core/test-outbox.js`). That flag never reaches
+  production (invariant 7).
+- **Follow-up (platform config, not app code, #146):** have Workers
+  Logs drop query strings. That covers the magic-link token only: the
+  invite token is a path segment, so redaction does not help it. What
+  would reduce invite exposure is a shorter invite lifetime, or moving
+  the token to `/invite?token=` (which falls under redaction, but
+  breaks links already emailed unless both forms are served). Both
+  are product calls left to the owner, tracked in #160. Until #160 is
+  decided, the unused-invite exposure is a knowingly accepted risk; this
+  decision record does not remove it.
 
 ### Account deletion
 
