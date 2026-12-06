@@ -212,7 +212,15 @@ both; the numbers are constants at the top of that file.
   throttled request still costs one D1 token lookup (and, for a non-`tb_`
   bearer, one KV read), and only a provider-shaped OAuth bearer is never
   answered `429` (see above). Capping read load on `/api/v1/*` and `/mcp` is the job of
-  an edge rule (Cloudflare WAF rate limiting, not in this repo).
+  an edge rule (Cloudflare WAF rate limiting, not in this repo). The
+  decision is deliberately *after* the credential check, not before it:
+  a valid token from a noisy shared IP must never be locked out, which a
+  count-first pre-check would do. The provider-shaped exemption is by
+  shape only (`x:y:z` is never counted, issued or not), so the throttle
+  is trivially evadable by that shape and is not a hard limit: the log
+  bound still holds for those requests, and the WAF rule is the real cap.
+  A full counter table fails open (new clients are not admitted and so are
+  never throttled), pinned by a test.
 - **"Client"** is the caller's IP from `readClientIp` (`src/core/config.js`,
   the same source the magic-link limits use: `cf-connecting-ip` when
   deployed; with `TRUST_X_FORWARDED_FOR=1` and a local `APP_BASE_URL`,

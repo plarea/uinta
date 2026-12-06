@@ -85,6 +85,13 @@ const publicByClient = new WindowCounter();
 const registerByClient = new WindowCounter();
 const throttledSummaries = new WindowCounter();
 
+// Test hook: shrink the per-client tables (failed, public, register) so
+// a test can fill them and check that a full table fails open. null
+// restores the default.
+export function setThrottleMaxKeys(n) {
+  for (const c of [failedByClient, publicByClient, registerByClient]) c.maxKeys = n ?? MAX_KEYS;
+}
+
 // Test hook: the counters are module state shared by every request in
 // the isolate, so tests that count rows reset them between cases.
 export function resetThrottleState() {

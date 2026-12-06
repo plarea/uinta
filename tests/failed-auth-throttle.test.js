@@ -9,7 +9,7 @@ import { setup } from "./helpers.js";
 import { all } from "../src/core/db.js";
 import {
   FAILED_AUTH_LIMIT, FAILED_AUTH_LOG_GLOBAL, FAILED_AUTH_LOG_PER_CLIENT, PUBLIC_LIMIT,
-  WINDOW_MS, WindowCounter, clientKey, resetThrottleState, setThrottleClock,
+  WINDOW_MS, WindowCounter, clientKey, resetThrottleState, setThrottleClock, setThrottleMaxKeys,
 } from "../src/core/throttle.js";
 
 // The counters are isolate-wide module state; each case starts clean, at
@@ -22,7 +22,7 @@ beforeEach(() => {
   now = T0;
   setThrottleClock(() => now);
 });
-afterEach(() => setThrottleClock(null));
+afterEach(() => { setThrottleClock(null); setThrottleMaxKeys(null); });
 
 const bad = (app, ip, path = "/api/v1/modules") => app.handle(new Request(`http://test${path}`, {
   headers: { authorization: "Bearer tb_not_a_real_token", ...(ip ? { "cf-connecting-ip": ip } : {}) },
@@ -70,6 +70,29 @@ test("only failed credentials (401) count toward the throttle; a 403 keeps its s
   }), users.a);
   for (let i = 0; i < FAILED_AUTH_LIMIT * 2; i++) assert.equal((await wrongPlane()).status, 403, `attempt ${i + 1}`);
   assert.equal((await bad(app, "203.0.113.25")).status, 401, "and the client's failed-credential budget is untouched");
+});
+
+test("a full counter table fails open: a new client is never 429-ed, a counted one still is", async () => {
+  setThrottleMaxKeys(3);
+  const { app } = await setup();
+  const verify = (ip) => app.handle(new Request("http://test/auth/verify?token=x", {
+    headers: { "cf-connecting-ip": ip, accept: "application/json" },
+  }));
+  // Three clients fill both the failed-credential and public tables.
+  for (const ip of ["203.0.113.101", "203.0.113.102", "203.0.113.103"]) {
+    await bad(app, ip);
+    await verify(ip);
+  }
+  // A new client is not admitted to the tables, so it is never throttled...
+  for (let i = 0; i < FAILED_AUTH_LIMIT + 5; i++) {
+    assert.equal((await bad(app, "203.0.113.104")).status, 401, `failed credential ${i + 1}`);
+  }
+  for (let i = 0; i < PUBLIC_LIMIT + 5; i++) {
+    assert.notEqual((await verify("203.0.113.104")).status, 429, `public request ${i + 1}`);
+  }
+  // ...while a client already in the table is still counted and throttled.
+  for (let i = 0; i < FAILED_AUTH_LIMIT; i++) await bad(app, "203.0.113.101");
+  assert.equal((await bad(app, "203.0.113.101")).status, 429);
 });
 
 test("a bearer sent to a session-only or admin route is refused without a lookup and is not counted", async () => {
