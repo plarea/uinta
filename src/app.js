@@ -60,6 +60,7 @@
 // carries its request_id so a failure can be quoted and found.
 
 import { authenticate, listUserTokens, mintToken, parseTokenExpiry, revokeUserToken, userForGrantProps } from "./core/auth.js";
+import { negotiateProtocolVersion, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "./core/version.js";
 import { handleMagicLinkRequest, handleMagicLinkVerify } from "./core/magic-links.js";
 import { handleToolsPage } from "./core/tools-page.js";
 import { handleConnectPage } from "./core/connect-page.js";
@@ -147,7 +148,7 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     // -- public: no credential --------------------------------------
     // Health check: never logged, never blocked by the kill switches.
     { method: "GET", path: "/health", auth: PUBLIC,
-      handler: () => jsonResponse(200, { ok: true, service: "toolbox", version: "0.1.0" }) },
+      handler: () => jsonResponse(200, { ok: true, service: "toolbox", version: SERVER_VERSION }) },
     // Test outbox (issue #23): registered ONLY when TEST_OUTBOX=1
     // (staging). Lets the smoke suite read the sign-in email and
     // complete the real magic-link flow. Without the var the route does
@@ -747,6 +748,25 @@ async function finalizeError(response, obs) {
 async function handleMcp(ctx, request, obs) {
   if (request.method !== "POST") throw new HttpError(400, "validation_error", "MCP endpoint requires POST");
   const msg = await readJson(request);
+  // Streamable HTTP (2025-06-18+): after initialize the client sends
+  // the negotiated version in MCP-Protocol-Version, and a value the
+  // server does not support must be refused with a 400. Absent is
+  // allowed (older clients). `initialize` is exempt: it is where an
+  // unsupported version gets negotiated down, so a header there must
+  // not stop the request.
+  const headerVersion = request.headers.get("mcp-protocol-version");
+  const isInitialize = !Array.isArray(msg) && msg?.method === "initialize";
+  if (!isInitialize && headerVersion !== null && !SUPPORTED_PROTOCOL_VERSIONS.includes(headerVersion)) {
+    throw new HttpError(400, "validation_error",
+      `unsupported MCP-Protocol-Version; supported: ${SUPPORTED_PROTOCOL_VERSIONS.join(", ")}`);
+  }
+  // JSON-RPC batches are deliberately not implemented (issue #70): one
+  // HTTP request is one call for the daily cap, the request log and
+  // retry safety, and no known client sends them (protocol 2025-06-18
+  // removed them). See docs/contracts.md.
+  if (Array.isArray(msg)) {
+    throw new HttpError(400, "validation_error", "JSON-RPC batches are not supported; send one message per request");
+  }
   if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     throw new HttpError(400, "validation_error", "invalid JSON-RPC request");
   }
@@ -769,9 +789,9 @@ async function handleMcp(ctx, request, obs) {
   switch (msg.method) {
     case "initialize":
       return reply({
-        protocolVersion: msg.params?.protocolVersion ?? "2025-03-26",
+        protocolVersion: negotiateProtocolVersion(msg.params?.protocolVersion),
         capabilities: { tools: {} },
-        serverInfo: { name: "toolbox", version: "0.1.0" },
+        serverInfo: { name: "toolbox", version: SERVER_VERSION },
         instructions: "Toolbox is an agent-first suite of personal-admin modules (calories, tasks, maintenance) behind this one MCP endpoint. Your tool list contains only the modules your human has enabled; if one you need is missing, ask them to enable it at https://toolbox.txe.app/tools rather than failing silently. Dates are America/Denver calendar days. The full agent guide is at https://toolbox.txe.app/docs.",
       });
     case "notifications/initialized":

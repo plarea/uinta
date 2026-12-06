@@ -20,10 +20,12 @@
 import { PUBLIC_LIMIT, setThrottleClock } from "../src/core/throttle.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import util from "node:util";
 import { sessionCookie, setup } from "./helpers.js";
 import { createUser, issueToken, sha256Hex } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { all, first, run } from "../src/core/db.js";
+import { SETUP_LINKS, SETUP_MUSE_LINE, SETUP_MUSE_PAYLOAD } from "../src/core/setup-links.js";
 
 function emailStub() {
   const sent = [];
@@ -106,6 +108,70 @@ test("signup gate: signups off + pending invite creates the account at verify; n
   assert.equal(refused.status, 403);
   assert.equal(JSON.parse(refused.text).error.code, "signups_disabled");
   assert.equal(await first(db, "SELECT id FROM core_users WHERE email = ?", "stranger@example.com"), null);
+});
+
+test("magic-link signup spends the pending invite; the invite URL is then dead (#147)", async () => {
+  const stub = emailStub();
+  const { app, db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["joined@example.com", "other@example.com"]);
+  const joinedToken = inviteTokenFrom(inviteEmails(stub)[0]);
+  const otherToken = inviteTokenFrom(inviteEmails(stub)[1]);
+
+  const verified = await magicLinkVerify(app, stub, "joined@example.com");
+  assert.equal(verified.status, 200);
+  const user = await first(db, "SELECT id FROM core_users WHERE email = ?", "joined@example.com");
+
+  const spent = await first(db, "SELECT * FROM core_invites WHERE email = ?", "joined@example.com");
+  assert.ok(spent.accepted_at !== null, "invite is marked accepted");
+  assert.equal(spent.accepted_user_id, user.id);
+  const listed = await client.req("GET", "/api/v1/admin/invites", { session: adminSession });
+  assert.equal(listed.json.invites.find((i) => i.email === "joined@example.com").status, "accepted");
+
+  // The invite URL no longer signs anyone in: both endpoints show the
+  // generic invalid page and no session cookie is issued.
+  const landing = await raw(app, "GET", `/invite/${joinedToken}`);
+  assert.equal(landing.status, 400);
+  const accept = await raw(app, "POST", `/invite/${joinedToken}/accept`);
+  assert.equal(accept.status, 400);
+  assert.equal(accept.headers.get("set-cookie"), null);
+
+  // Another email's invite is untouched.
+  const other = await first(db, "SELECT accepted_at FROM core_invites WHERE email = ?", "other@example.com");
+  assert.equal(other.accepted_at, null);
+  assert.equal((await raw(app, "GET", `/invite/${otherToken}`)).status, 200);
+});
+
+test("magic-link sign-in by an existing account also spends a leftover pending invite (#147)", async () => {
+  const stub = emailStub();
+  const { app, db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["early2@example.com"]);
+  const token = inviteTokenFrom(inviteEmails(stub)[0]);
+  const early = await createUser(db, { name: "Early2", email: "early2@example.com" });
+
+  assert.equal((await magicLinkVerify(app, stub, "early2@example.com")).status, 200);
+  const invite = await first(db, "SELECT * FROM core_invites WHERE email = ?", "early2@example.com");
+  assert.equal(invite.accepted_user_id, early.id);
+  assert.equal((await raw(app, "POST", `/invite/${token}/accept`)).status, 400);
+});
+
+test("a revoked or expired invite is left as it was by magic-link signup (#147)", async () => {
+  const stub = emailStub();
+  const { app, db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+  await inviteViaApi(client, adminSession, ["rev@example.com", "exp@example.com"]);
+  await run(db, "UPDATE core_invites SET revoked_at = ? WHERE email = ?", new Date().toISOString(), "rev@example.com");
+  await run(db, "UPDATE core_invites SET expires_at = ? WHERE email = ?", "2000-01-01T00:00:00.000Z", "exp@example.com");
+  assert.equal((await client.req("PATCH", "/api/v1/admin/settings", {
+    session: adminSession, body: { signups_enabled: true } })).status, 200);
+
+  // Both sign-ins must succeed (signups are open), or the spend step
+  // is never reached and the assertion below would pass vacuously.
+  assert.equal((await magicLinkVerify(app, stub, "rev@example.com")).status, 200);
+  assert.equal((await magicLinkVerify(app, stub, "exp@example.com")).status, 200);
+  const rows = await all(db, "SELECT email, accepted_at, revoked_at FROM core_invites WHERE email IN ('rev@example.com','exp@example.com') ORDER BY email");
+  assert.ok(rows.every((r) => r.accepted_at === null), "neither dead invite is marked accepted");
 });
 
 test("batch: mixed outcomes are per-email and independent", async () => {
@@ -199,6 +265,33 @@ test("invite email: right link, subject, and expiry text; only the hash is store
   assert.equal(rows[0].created_by, admin.id);
   const ttlMs = Date.parse(rows[0].expires_at) - Date.parse(rows[0].created_at);
   assert.equal(ttlMs, 30 * 24 * 60 * 60 * 1000, "30-day expiry");
+});
+
+test("invite email: 'Set up with your AI' links in both parts (#156)", async () => {
+  const stub = emailStub();
+  const { db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+
+  await inviteViaApi(client, adminSession, ["friend@example.com"], "family");
+  const msgs = inviteEmails(stub);
+  assert.equal(msgs.length, 1);
+  assert.ok(msgs[0].text.includes("Fastest way in: let your AI set it up"), "text part has the heading");
+  assert.ok(msgs[0].html.includes("Fastest way in: let your AI set it up"), "HTML part has the heading");
+  for (const { name, url } of SETUP_LINKS) {
+    assert.ok(msgs[0].text.includes(`${name}: ${url}`), `text part carries the raw ${name} URL`);
+    assert.ok(msgs[0].html.includes(`href="${url}"`), `HTML part links ${name} with its built href`);
+    assert.ok(msgs[0].html.includes(`Set up with ${name}`), `HTML part labels the ${name} link`);
+  }
+  assert.ok(msgs[0].text.includes(SETUP_MUSE_LINE), "text part carries the Muse instruction line");
+  // The HTML part presents the bare payload in a monospace, boxed
+  // block so it is easy to select and copy into Muse (#156).
+  assert.ok(msgs[0].html.includes(SETUP_MUSE_PAYLOAD), "HTML part carries the Muse payload");
+  const boxAt = msgs[0].html.indexOf("border: 1px solid #d0d7de");
+  assert.ok(boxAt !== -1 && msgs[0].html.includes("monospace"), "HTML part boxes the Muse payload");
+  assert.ok(boxAt < msgs[0].html.indexOf(SETUP_MUSE_PAYLOAD), "the payload sits inside the boxed block");
+  // The manual path stays: the accept link is still in both parts.
+  const token = inviteTokenFrom(msgs[0]);
+  assert.ok(msgs[0].html.includes(`https://toolbox.txe.app/invite/${token}`), "HTML part keeps the accept link");
 });
 
 test("accept: creates the account and session, marks the invite, enables calories", async () => {
@@ -397,6 +490,55 @@ test("invite endpoints: the per-client public budget (#89) replaces the removed 
   assert.equal(over.status, 429, "the budget is shared by both invite endpoints");
   const other = await raw(app, "GET", "/invite/inv_deadbeef", { headers: { "cf-connecting-ip": "198.51.100.10" } });
   assert.equal(other.status, 400, "another client is unaffected");
+});
+
+async function inviteViaApiStatus(client, adminSession, emails) {
+  const r = await client.req("POST", "/api/v1/admin/invites", { session: adminSession, body: { emails } });
+  return r.status;
+}
+
+test("token URLs (#66): the app's own logs never contain an invite or magic-link token", async () => {
+  const stub = emailStub();
+  const { app, db, client } = await setup({ env: stub });
+  const { session: adminSession } = await makeAdmin(db);
+
+  // Capture starts before invite issuance: the send path is the only
+  // code that prints links, so it must be inside the window.
+  const lines = [];
+  const orig = Object.fromEntries(["log", "info", "warn", "error", "debug", "trace"].map((k) => [k, console[k]]));
+  for (const k of Object.keys(orig)) console[k] = (...a) => lines.push(util.format(...a));
+  const statuses = [];
+  let inviteToken;
+  let magicToken;
+  try {
+    statuses.push(["invite issue", (await inviteViaApiStatus(client, adminSession, ["logs@example.com"])), 200]);
+    inviteToken = inviteTokenFrom(inviteEmails(stub)[0]);
+    statuses.push(["landing", (await raw(app, "GET", `/invite/${inviteToken}`)).status, 200]);
+    statuses.push(["accept", (await raw(app, "POST", `/invite/${inviteToken}/accept`)).status, 302]);
+    statuses.push(["landing after accept", (await raw(app, "GET", `/invite/${inviteToken}`)).status, 400]);
+    statuses.push(["magic-link request",
+      (await raw(app, "POST", "/auth/magic-link", { body: { email: "logs@example.com" } })).status, 200]);
+    magicToken = /token=(ml_[0-9a-f]+)/.exec(magicLinkEmails(stub).at(-1).text)[1];
+    statuses.push(["verify GET", (await raw(app, "GET", `/auth/verify?token=${magicToken}`)).status, 200]);
+    const json = { body: { token: magicToken }, headers: { accept: "application/json" } };
+    statuses.push(["verify POST", (await raw(app, "POST", "/auth/verify", json)).status, 200]);
+    statuses.push(["verify POST again", (await raw(app, "POST", "/auth/verify", json)).status, 400]);
+  } finally {
+    Object.assign(console, orig);
+  }
+
+  // Every step must have run its success or refusal path, or the
+  // absence checks below would pass vacuously.
+  for (const [step, got, want] of statuses) assert.equal(got, want, step);
+
+  for (const token of [inviteToken, magicToken]) {
+    assert.ok(!lines.some((l) => l.includes(token)), "no console output carries the token");
+    assert.ok(!lines.some((l) => /\b(inv|ml)_[0-9a-f]{16,}/.test(l)), "no console output carries any token");
+    // Page routes are not request-logged today; this only trips if that
+    // is widened to log URLs.
+    const rows = await all(db, "SELECT * FROM core_request_log");
+    assert.ok(!JSON.stringify(rows).includes(token), "core_request_log carries no token");
+  }
 });
 
 test("admin page: the Invites section renders with the gating copy and batch form", async () => {

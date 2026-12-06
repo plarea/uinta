@@ -103,10 +103,13 @@ function renderTokens(tokens) {
     const name = document.createElement("td");
     name.textContent = t.label;
     const created = document.createElement("td");
+    created.dataset.label = "Created";
     created.textContent = fmtDate(t.created_at);
     const lastUsed = document.createElement("td");
+    lastUsed.dataset.label = "Last used";
     lastUsed.textContent = t.last_used_at ? fmtDate(t.last_used_at) : "Never";
     const status = document.createElement("td");
+    status.dataset.label = "Status";
     const tag = document.createElement("span");
     if (t.revoked_at) {
       tag.className = "tag";

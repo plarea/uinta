@@ -77,8 +77,8 @@ async function loadSessions() {
     table.append(head);
     for (const s of data.sessions) {
       const tr = document.createElement("tr");
-      const c1 = document.createElement("td"); c1.textContent = fmtDate(s.created_at);
-      const c2 = document.createElement("td"); c2.textContent = fmtDate(s.expires_at);
+      const c1 = document.createElement("td"); c1.dataset.label = "Signed in"; c1.textContent = fmtDate(s.created_at);
+      const c2 = document.createElement("td"); c2.dataset.label = "Expires"; c2.textContent = fmtDate(s.expires_at);
       const c3 = document.createElement("td");
       if (s.current) {
         const tag = document.createElement("span");
@@ -125,8 +125,8 @@ function connectionRow(c) {
   client.className = "muted mono";
   client.textContent = c.client_id;
   name.append(client);
-  const scopes = document.createElement("td"); scopes.textContent = (c.scopes || []).join(", ");
-  const created = document.createElement("td"); created.textContent = fmtDate(c.created_at);
+  const scopes = document.createElement("td"); scopes.dataset.label = "Access"; scopes.textContent = (c.scopes || []).join(", ");
+  const created = document.createElement("td"); created.dataset.label = "Connected"; created.textContent = fmtDate(c.created_at);
   const action = document.createElement("td");
   const btn = document.createElement("button");
   btn.type = "button";

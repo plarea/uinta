@@ -114,6 +114,28 @@ modules' tools. Each MCP tool below has exactly the name, arguments, and
 return value of its REST counterpart; arguments are the request fields
 as a JSON object and returns are the response body as a JSON object.
 
+Protocol versions and batches (`src/core/version.js`):
+
+- `initialize` negotiates `protocolVersion`: a supported version
+  (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) is echoed
+  back; anything else, or a missing value, gets the latest supported
+  one (`2025-11-25`) and the client decides whether to continue.
+- After `initialize`, a client following `2025-06-18` or later sends
+  `MCP-Protocol-Version`. An absent header is served; a value outside
+  the supported list is a `400 validation_error` (except on `initialize`
+  itself, where an unsupported version is negotiated down instead).
+- Input-schema violations on `tools/call` are JSON-RPC `-32602` errors,
+  not `isError` tool results. This predates `2025-11-25`, which prefers
+  the latter, and is a known deviation.
+- JSON-RPC **batches are not supported**: an array body is a `400
+  validation_error` and nothing in it runs. Protocol `2025-03-26` has
+  servers receive batches and `2025-06-18` removed them; this server
+  stays on one message per HTTP request so that each request is one
+  call for the daily cap, one row in the request log and one unit for
+  retries. No known client sends batches. Send one message per `POST`.
+- The service version in `/health` and `serverInfo.version` is one
+  constant, `SERVER_VERSION`, pinned to `package.json` by a test.
+
 ## Shared types
 
 ```ts
