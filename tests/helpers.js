@@ -21,7 +21,7 @@ export function testEnv(env = {}) {
   return { APP_BASE_URL: TEST_BASE_URL, ...env };
 }
 
-export async function setup({ foodProviders = [], env: envIn = {}, withSessions = false } = {}) {
+export async function setup({ foodProviders = [], env: envIn = {}, withSessions = false, now = null } = {}) {
   // The failed-auth counters are isolate-wide module state (core/throttle.js).
   resetThrottleState();
   const env = testEnv(envIn);
@@ -55,7 +55,7 @@ export async function setup({ foodProviders = [], env: envIn = {}, withSessions 
     b: await sessionCookie(db, b.id),
     c: await sessionCookie(db, c.id),
   } : null;
-  const app = createApp({ db, foodProviders, env });
+  const app = createApp({ db, foodProviders, env, now });
   return { db, app, users: { a, b, c }, tokens, sessions, client: makeClient(app) };
 }
 

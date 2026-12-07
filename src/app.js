@@ -138,7 +138,10 @@ const ADMIN = "admin";
 // missing or invalid APP_BASE_URL throws a ConfigError (issue #80).
 // `env` itself stays raw for the binding seams (EMAIL, OAUTH_KV,
 // OAUTH_PROVIDER).
-export function createApp({ db, foodProviders = null, env = {}, waitUntil = null, config = parseConfig(env) }) {
+// `now` is an injectable clock (a function returning the current
+// instant) so tests can pin time-dependent behavior on the real
+// surfaces; null keeps the wall clock (see dataContext).
+export function createApp({ db, foodProviders = null, env = {}, waitUntil = null, config = parseConfig(env), now = null }) {
   // A failure on a public, browser-facing route (sign-in, invite): the
   // same treatment an API failure gets. A request_id is minted (the
   // dispatch one), the failure is written to core_request_log under a
@@ -418,7 +421,9 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
   };
 
   function dataContext(user) {
-    return { db, user, env, foodProviders: foodProviders ?? defaultProviders(env) };
+    // `now` is the app clock evaluated per context; undefined when
+    // no clock was injected, and consumers fall back to `new Date()`.
+    return { db, user, env, foodProviders: foodProviders ?? defaultProviders(env), now: now?.() };
   }
 
   // The table without handlers: what the route-table tests pin.

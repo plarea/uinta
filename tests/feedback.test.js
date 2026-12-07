@@ -24,10 +24,12 @@ const NOW = new Date().toISOString();
 
 // Fixed instants for the rate-limit tests: one hour into the current
 // Denver day, and one hour into the previous one. Seeds are stamped
-// with these and direct submitFeedback calls pin ctx.now to them,
-// so the cap tests never depend on the wall clock — a run straddling
-// Denver midnight used to be able to flake the 429 assertions (the
-// seeds and the count each read their own `new Date()`).
+// with these, direct submitFeedback calls pin ctx.now to them, and
+// the surface tests inject the same instant as the app clock (the
+// `now` setup option), so the cap tests never depend on the wall
+// clock — a run straddling Denver midnight used to be able to flake
+// the 429 assertions (the seeds and the count each read their own
+// `new Date()`).
 const TODAY = denverDate();
 const NOW_FIXED = new Date(Date.parse(denverDayRangeUtc(TODAY).start) + 3_600_000);
 const YESTERDAY_FIXED = new Date(Date.parse(denverDayRangeUtc(addDays(TODAY, -1)).start) + 3_600_000);
@@ -191,7 +193,7 @@ test("validation is identical on both surfaces, and unknown fields are refused",
 });
 
 test("rate limit: the (cap+1)th submission of the day is 429 on both surfaces; other accounts are unaffected", async () => {
-  const { db, client, tokens, users } = await setup();
+  const { db, client, tokens, users } = await setup({ now: () => NOW_FIXED });
   await setFlagDefault(db, true);
   await seedFeedback(db, users.a.id, FEEDBACK_DAILY_LIMIT);
 
@@ -214,7 +216,7 @@ test("rate limit: the (cap+1)th submission of the day is 429 on both surfaces; o
 });
 
 test("rate limit: admins are exempt, matching the daily call cap convention", async () => {
-  const { db, client } = await setup();
+  const { db, client } = await setup({ now: () => NOW_FIXED });
   await setFlagDefault(db, true);
   const admin = await makeAdmin(db);
   await seedFeedback(db, admin.user.id, FEEDBACK_DAILY_LIMIT);
@@ -225,7 +227,7 @@ test("rate limit: admins are exempt, matching the daily call cap convention", as
 });
 
 test("rate limit: the cap resets on the next Denver day — yesterday's rows do not count", async () => {
-  const { db, client, tokens, users } = await setup();
+  const { db, client, tokens, users } = await setup({ now: () => NOW_FIXED });
   await setFlagDefault(db, true);
   await seedFeedback(db, users.a.id, FEEDBACK_DAILY_LIMIT, { at: YESTERDAY_FIXED.toISOString() });
 
@@ -243,8 +245,8 @@ test("rate limit: the cap resets on the next Denver day — yesterday's rows do 
   assert.equal(body.created_at, NOW_FIXED.toISOString());
   assert.equal(await countFeedbackToday(db, users.a.id, NOW_FIXED), 1);
 
-  // Through the real surface too: its clock is the real today, the
-  // Denver day NOW_FIXED was derived from.
+  // Through the real surface too: the app clock is pinned to
+  // NOW_FIXED, so the surface counts against the same Denver day.
   const rest = await client.req("POST", "/api/v1/feedback", {
     token: tokens.a, body: { category: "other", summary: "via rest" },
   });
