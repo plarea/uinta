@@ -33,6 +33,67 @@ function statBlock(label, s) {
 </div>`;
 }
 
+// Plain-language presentation of one flag's effective state (#172).
+// Derived from the flag's default plus its targets under the same
+// precedence the evaluator uses (user target > group targets >
+// percent > default, core/flags.js): the pill and summary describe
+// who the flag reaches; they never change how it resolves. A reach
+// proportion is only stated when a percent target makes one true.
+function flagPresentation(f) {
+  const userTargets = f.targets.filter((t) => t.target_type === "user");
+  const groupTargets = f.targets.filter((t) => t.target_type === "group");
+  const percentTarget = f.targets.find((t) => t.target_type === "percent");
+  const percent = percentTarget ? percentTarget.percent : null;
+  // The baseline is what applies with no user/group targets: the
+  // default, or the rollout when it is total (100% on, 0% off).
+  // User/group targets that disagree with the baseline are the
+  // exceptions a reader needs called out; ones that agree change
+  // nothing (they still outrank the rollout for their members,
+  // which the summary names).
+  const baseline = percent !== null
+    ? (percent === 100 ? true : percent === 0 ? false : null)
+    : f.default_enabled;
+  const exceptions = baseline === null
+    ? []
+    : [...userTargets, ...groupTargets].filter((t) => t.enabled !== baseline);
+  const partialRollout = percent !== null && percent > 0 && percent < 100;
+
+  let pill, state;
+  if (partialRollout) {
+    pill = `PARTIAL — ${percent}%`;
+    state = "partial";
+  } else if (exceptions.length > 0) {
+    const users = exceptions.filter((t) => t.target_type === "user").length;
+    const groups = exceptions.length - users;
+    const parts = [];
+    if (users > 0) parts.push(`${users} USER${users === 1 ? "" : "S"}`);
+    if (groups > 0) parts.push(`${groups} GROUP${groups === 1 ? "" : "S"}`);
+    pill = `${baseline ? "ON" : "OFF"} — EXCEPT ${parts.join(", ")}`;
+    state = "partial";
+  } else {
+    const on = baseline ?? f.default_enabled;
+    pill = on ? "ON — EVERYONE" : "OFF";
+    state = on ? "on" : "off";
+  }
+
+  let summary;
+  if (f.targets.length === 0) {
+    summary = "No targets — the default applies to everyone.";
+  } else {
+    const parts = [f.default_enabled ? "On by default" : "Off by default"];
+    if (percent !== null) parts.push(`${percent}% rollout`);
+    const usersOn = userTargets.filter((t) => t.enabled).length;
+    const usersOff = userTargets.length - usersOn;
+    if (usersOn > 0) parts.push(`on for ${usersOn} user${usersOn === 1 ? "" : "s"}`);
+    if (usersOff > 0) parts.push(`off for ${usersOff} user${usersOff === 1 ? "" : "s"}`);
+    for (const t of groupTargets) {
+      parts.push(`${t.enabled ? "on" : "off"} for group ${t.group_name ?? t.group_id}`);
+    }
+    summary = `${parts.join(" · ")}.`;
+  }
+  return { pill, state, summary, percent };
+}
+
 export async function handleAdminPage(db, request, env = {}) {
   const resolved = await resolveSession(db, request);
   if (!resolved) return notFoundPage();
@@ -118,12 +179,16 @@ export async function handleAdminPage(db, request, env = {}) {
   const groupOptions = groups.map((g) =>
     `<option value="${g.id}">${escapeHtml(g.name)}</option>`).join("");
 
-  const flagBlocks = flags.length === 0
-    ? `<p>No flags yet.</p>`
-    : flags.map((f) => {
-      const targetRows = f.targets.length === 0
-        ? `<p class="muted">No targets — the default applies to everyone.</p>`
-        : `<table>
+  const flagViews = flags.map((f) => ({
+    f,
+    pres: flagPresentation(f),
+    kind: f.key.startsWith("module:") ? "module" : "feature",
+  }));
+
+  const flagCard = ({ f, pres, kind }) => {
+    const targetRows = f.targets.length === 0
+      ? `<p class="muted">No targets — the default applies to everyone.</p>`
+      : `<table>
 <thead><tr><th>Target</th><th>State</th><th></th></tr></thead>
 <tbody>${f.targets.map((t) => `
 <tr>
@@ -141,11 +206,17 @@ ${t.target_type === "percent" ? "" : `<button type="button" data-target-flip dat
 </span></td>
 </tr>`).join("")}
 </tbody></table>`;
-      return `<div class="flag-block">
-<h3><code>${escapeHtml(f.key)}</code>
-<span class="tag${f.default_enabled ? " on" : ""}">default ${f.default_enabled ? "on" : "off"}</span></h3>
+    const searchText = `${f.key} ${f.description ?? ""}`.toLowerCase();
+    return `<article class="flag-card" data-flag-card data-flag-kind="${kind}" data-flag-state="${pres.state}" data-flag-search="${escapeHtml(searchText)}">
+<div class="flag-card-head">
+<h4><code>${escapeHtml(f.key)}</code></h4>
+<span class="flag-pill ${pres.state}" data-flag-pill>${escapeHtml(pres.pill)}</span>
+</div>
 ${f.description ? `<p>${escapeHtml(f.description)}</p>` : ""}
-${targetRows}
+<p class="flag-reach">${escapeHtml(pres.summary)}</p>
+${pres.percent !== null ? `<div class="reach-bar" aria-hidden="true"><span style="width:${pres.percent}%"></span></div>
+<p class="muted">Rollout: ${pres.percent}% of users</p>` : ""}
+${f.updated_at ? `<p class="muted">Last changed ${escapeHtml(String(f.updated_at).slice(0, 10))}</p>` : ""}
 <div class="row v12">
 <label class="switch">
 <input type="checkbox" data-flag-default="${f.id}"${f.default_enabled ? " checked" : ""}>
@@ -154,6 +225,9 @@ ${targetRows}
 <span>Default</span>
 <button type="button" data-flag-delete="${f.id}">Delete flag</button>
 </div>
+<button type="button" data-flag-expand aria-expanded="false">Targeting</button>
+<div class="flag-targeting" data-flag-targeting hidden>
+${targetRows}
 <form data-target-form data-flag-id="${f.id}">
 <p class="row">
 <input type="email" placeholder="user email" data-target-email size="24">
@@ -174,8 +248,49 @@ ${targetRows}
 <button type="submit">Set percent rollout</button>
 </p>
 </form>
+<p class="muted">Resolution order: a user target beats group targets,
+which beat a percentage rollout, which beats the default.</p>
+</div>
+</article>`;
+  };
+
+  const flagGroupSection = (name, label, views) => (views.length === 0 ? "" : `
+<div class="flag-group" data-flag-group="${name}">
+<h3>${label}</h3>
+${views.map(flagCard).join("\n")}
+</div>`);
+
+  const flagBlocks = flags.length === 0
+    ? `<p>No flags yet.</p>`
+    : flagGroupSection("modules", "Modules", flagViews.filter((v) => v.kind === "module"))
+      + flagGroupSection("features", "Features", flagViews.filter((v) => v.kind === "feature"))
+      + `\n<p class="muted" data-flag-nomatch hidden>No flags match the current search or filters.</p>`;
+
+  const flagCounts = { on: 0, partial: 0, off: 0 };
+  for (const v of flagViews) flagCounts[v.pres.state] += 1;
+  const flagSummary = flags.length === 0 ? "" : `
+<div class="flag-summary" data-flag-summary>
+<span><strong data-flag-count="on">${flagCounts.on}</strong> on for everyone</span>
+<span><strong data-flag-count="partial">${flagCounts.partial}</strong> partial or targeted</span>
+<span><strong data-flag-count="off">${flagCounts.off}</strong> fully off</span>
 </div>`;
-    }).join("\n");
+
+  const flagTools = flags.length === 0 ? "" : `
+<div class="flag-tools">
+<label class="field"><span>Search flags</span>
+<input type="search" id="flag-search" placeholder="module:notes, feedback, …"></label>
+<div class="row" role="group" aria-label="Filter flags by state">
+<button type="button" class="chip" data-flag-filter-state="all" aria-pressed="true">All states</button>
+<button type="button" class="chip" data-flag-filter-state="on" aria-pressed="false">On</button>
+<button type="button" class="chip" data-flag-filter-state="off" aria-pressed="false">Off</button>
+<button type="button" class="chip" data-flag-filter-state="partial" aria-pressed="false">Partial / targeted</button>
+</div>
+<div class="row" role="group" aria-label="Filter flags by kind">
+<button type="button" class="chip" data-flag-filter-kind="all" aria-pressed="true">All kinds</button>
+<button type="button" class="chip" data-flag-filter-kind="module" aria-pressed="false">Modules</button>
+<button type="button" class="chip" data-flag-filter-kind="feature" aria-pressed="false">Features</button>
+</div>
+</div>`;
 
   const groupBlocks = groups.length === 0
     ? `<p>No groups yet.</p>`
@@ -273,12 +388,14 @@ ${scriptTag("admin-invites.js")}
 
 <section class="admin-panel" data-admin-panel="flags" hidden>
 <h2>Feature flags</h2>
+${flagSummary}
 <p>Flags resolve per user: a user target beats group targets, which
 beat a percentage rollout, which beats the flag's default. A flag
 named <code>module:&lt;name&gt;</code> also gates that module's
 tools and routes. Administration lives only here and in the admin
 API — agents can read their own effective flags
 (<code>GET /api/v1/flags</code>) but never change them.</p>
+${flagTools}
 <form id="flag-create">
 <label class="field"><span>New flag key</span>
 <input id="flag-key" type="text" size="32" placeholder="module:expenses"></label>

@@ -118,3 +118,52 @@ for (const btn of document.querySelectorAll("[data-group-delete]")) {
     flagAction(() => flagApi("DELETE", "/api/v1/admin/groups/" + btn.dataset.groupDelete));
   });
 }
+// Flags revamp (#172): card expand/collapse plus client-side search
+// and state/kind filtering. Pure presentation: filtering only hides
+// cards, and every action above keeps working exactly as before (a
+// successful change reloads the page anyway).
+for (const btn of document.querySelectorAll("[data-flag-expand]")) {
+  btn.addEventListener("click", () => {
+    const card = btn.closest("[data-flag-card]");
+    const panel = card && card.querySelector("[data-flag-targeting]");
+    if (!panel) return;
+    const open = panel.hidden;
+    panel.hidden = !open;
+    btn.setAttribute("aria-expanded", String(open));
+  });
+}
+const flagSearchInput = document.getElementById("flag-search");
+if (flagSearchInput) {
+  let stateFilter = "all";
+  let kindFilter = "all";
+  const flagCards = document.querySelectorAll("[data-flag-card]");
+  function applyFlagFilters() {
+    const q = flagSearchInput.value.trim().toLowerCase();
+    for (const card of flagCards) {
+      const show = (q === "" || card.dataset.flagSearch.includes(q))
+        && (stateFilter === "all" || card.dataset.flagState === stateFilter)
+        && (kindFilter === "all" || card.dataset.flagKind === kindFilter);
+      card.hidden = !show;
+    }
+    for (const group of document.querySelectorAll("[data-flag-group]")) {
+      group.hidden = ![...group.querySelectorAll("[data-flag-card]")]
+        .some((card) => !card.hidden);
+    }
+    const nomatch = document.querySelector("[data-flag-nomatch]");
+    if (nomatch) nomatch.hidden = [...flagCards].some((card) => !card.hidden);
+  }
+  flagSearchInput.addEventListener("input", applyFlagFilters);
+  function chipGroup(attr, set) {
+    for (const chip of document.querySelectorAll("[" + attr + "]")) {
+      chip.addEventListener("click", () => {
+        set(chip.getAttribute(attr));
+        for (const other of document.querySelectorAll("[" + attr + "]")) {
+          other.setAttribute("aria-pressed", String(other === chip));
+        }
+        applyFlagFilters();
+      });
+    }
+  }
+  chipGroup("data-flag-filter-state", (v) => { stateFilter = v; });
+  chipGroup("data-flag-filter-kind", (v) => { kindFilter = v; });
+}

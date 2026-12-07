@@ -526,6 +526,114 @@ test("admin: flags empty state renders once every seeded flag is deleted", async
   assert.ok(body.includes("No flags yet."));
 });
 
+test("admin: flags revamp — summary counts, pills, grouping, filter script (#172)", async () => {
+  const db = await harness();
+  const admin = await hostileUser(db, { admin: true, tag: "flagsrevamp" });
+  const member = await createUser(db, { name: "Member", email: "member@example.com" });
+  const nowIso = new Date().toISOString();
+  // Start from a known set: migrations seed module:recipes, feedback
+  // and module:notes, so clear the table (as the empty-state test
+  // does) and insert one flag per representative shape.
+  await run(db, "DELETE FROM core_flags");
+  const addFlag = async (key, description, def) => {
+    await run(db, `INSERT INTO core_flags (key, description, default_enabled, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)`, key, description, def, nowIso, nowIso);
+    return first(db, "SELECT id FROM core_flags WHERE key = ?", key);
+  };
+  await addFlag("module:onmod", "Always on module", 1);
+  await addFlag("module:offmod", null, 0);
+  const roll = await addFlag("feature-roll", "Gradual rollout", 0);
+  await run(db, `INSERT INTO core_flag_targets
+    (flag_id, target_type, user_id, group_id, percent, enabled, created_at)
+    VALUES (?, 'percent', NULL, NULL, 25, 1, ?)`, roll.id, nowIso);
+  const except = await addFlag("feature-except", "Owner only", 0);
+  await run(db, `INSERT INTO core_flag_targets
+    (flag_id, target_type, user_id, group_id, percent, enabled, created_at)
+    VALUES (?, 'user', ?, NULL, NULL, 1, ?)`, except.id, member.id, nowIso);
+
+  const res = await handleAdminPage(db, await sessionRequest(db, admin.id, "/admin"));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+
+  // Summary strip: one on for everyone, two partial or targeted, one
+  // fully off — derived from defaults plus targets, not the switches.
+  assert.ok(body.includes(`<strong data-flag-count="on">1</strong> on for everyone`),
+    "summary counts the default-on flag as on for everyone");
+  assert.ok(body.includes(`<strong data-flag-count="partial">2</strong> partial or targeted`),
+    "summary counts the rollout and the user-target exception as partial");
+  assert.ok(body.includes(`<strong data-flag-count="off">1</strong> fully off`),
+    "summary counts the default-off flag as fully off");
+
+  // Effective-state pills for the representative shapes.
+  assert.ok(body.includes(`<span class="flag-pill on" data-flag-pill>ON — EVERYONE</span>`),
+    "default-only on reads ON — EVERYONE");
+  assert.ok(body.includes(`<span class="flag-pill off" data-flag-pill>OFF</span>`),
+    "default-only off reads OFF");
+  assert.ok(body.includes(`<span class="flag-pill partial" data-flag-pill>PARTIAL — 25%</span>`),
+    "a percent target reads PARTIAL — 25%");
+  assert.ok(body.includes(`<span class="flag-pill partial" data-flag-pill>OFF — EXCEPT 1 USER</span>`),
+    "a default-off flag with one enabling user target names the exception");
+
+  // Plain-language reach summaries under the pills.
+  assert.ok(body.includes("No targets — the default applies to everyone."));
+  assert.ok(body.includes("Off by default · 25% rollout."));
+  assert.ok(body.includes("Off by default · on for 1 user."));
+
+  // The reach bar exists only where a percent rollout makes a
+  // proportion true, and shows that proportion.
+  assert.ok(body.includes(
+    `<div class="reach-bar" aria-hidden="true"><span style="width:25%"></span></div>`),
+    "the rollout flag renders a 25% reach bar");
+  assert.equal((body.match(/class="reach-bar"/g) ?? []).length, 1,
+    "no other flag renders a reach bar");
+  assert.ok(body.includes("Rollout: 25% of users"));
+
+  // Last changed comes from the flag rows' updated_at.
+  assert.ok(body.includes(`Last changed ${nowIso.slice(0, 10)}`),
+    "cards show the flag's updated_at date");
+
+  // Grouping: the Modules group and its cards precede Features.
+  const modulesAt = body.indexOf(`data-flag-group="modules"`);
+  const featuresAt = body.indexOf(`data-flag-group="features"`);
+  assert.ok(modulesAt >= 0 && featuresAt > modulesAt, "Modules group renders before Features");
+  const onmodAt = body.indexOf("<code>module:onmod</code>");
+  const rollAt = body.indexOf("<code>feature-roll</code>");
+  assert.ok(onmodAt > modulesAt && onmodAt < featuresAt,
+    "module cards render inside the Modules group");
+  assert.ok(rollAt > featuresAt, "feature cards render inside the Features group");
+
+  // Cards carry the filter data and start with the targeting
+  // breakdown collapsed; the existing action hooks survive inside it.
+  assert.ok(body.includes(
+    `data-flag-state="partial" data-flag-search="feature-except owner only"`),
+    "cards carry state and search text for the client filter");
+  assert.ok(body.includes(`<div class="flag-targeting" data-flag-targeting hidden>`),
+    "targeting breakdowns start collapsed");
+  assert.ok(body.includes(`data-target-form data-flag-id="${except.id}"`),
+    "the add-user-target form keeps its hook");
+  assert.ok(body.includes(`data-flag-default="${except.id}"`),
+    "the default switch keeps its hook");
+
+  // Search and filter controls render, and the served flags script
+  // carries the filtering and expand/collapse behavior.
+  assert.ok(body.includes(`id="flag-search"`), "the search input renders");
+  assert.ok(body.includes(`data-flag-filter-state="partial"`), "state chips render");
+  assert.ok(body.includes(`data-flag-filter-kind="module"`), "kind chips render");
+  const flagsScript = PAGE_ASSETS["admin-flags.js"];
+  assert.ok(flagsScript.includes(`getElementById("flag-search")`),
+    "the flags script reads the search input");
+  assert.ok(flagsScript.includes("card.dataset.flagState"),
+    "the flags script filters cards by state");
+  assert.ok(flagsScript.includes("card.dataset.flagKind"),
+    "the flags script filters cards by kind");
+  assert.ok(flagsScript.includes("card.dataset.flagSearch"),
+    "the flags script filters cards by search text");
+  assert.ok(flagsScript.includes("[data-flag-targeting]"),
+    "the flags script toggles the targeting breakdown");
+  assert.ok(TOOLBOX_CSS.includes(".flag-pill"), "the shared stylesheet styles the pill");
+  assert.ok(TOOLBOX_CSS.includes(".flag-summary"), "the shared stylesheet styles the summary strip");
+});
+
 test("admin: seeded hostile data is escaped in every table", async () => {
   const db = await harness();
   const admin = await hostileUser(db, { admin: true, tag: "admin" });

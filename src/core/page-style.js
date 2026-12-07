@@ -83,7 +83,7 @@ header.site nav a { color: var(--fg); text-decoration: none; font-size: 14px; }
 header.site nav a:hover { text-decoration: underline; }
 header.site nav a[aria-current="page"] { color: var(--accent);
   font-weight: 600; }
-input[type="text"], input[type="email"], select {
+input[type="text"], input[type="email"], input[type="search"], select {
   height: 32px; padding: 4px 8px; font: inherit; font-size: 14px;
   color: var(--fg); background: var(--bg);
   border: 1px solid var(--border); border-radius: 3px; max-width: 100%;
@@ -168,6 +168,29 @@ dl.fields dd { margin: 0; }
   .admin-rail nav { flex-direction: row; flex-wrap: wrap; }
   .admin-nav-item { flex: 1 1 7rem; }
 }
+/* Flags panel revamp (issue #172): summary strip, filter chips,
+   one card per flag with an effective-state pill and a reach bar. */
+.flag-summary { display: flex; gap: 8px 24px; flex-wrap: wrap;
+  border: 1px solid var(--border); border-radius: 3px;
+  background: var(--panel); padding: 8px 16px; margin: 16px 0; }
+.flag-tools .row { margin: 8px 0; }
+.chip[aria-pressed="true"] { background: var(--accent);
+  border-color: var(--accent); color: var(--accent-fg); }
+.flag-card { border: 1px solid var(--border); border-radius: 3px;
+  padding: 16px; margin: 16px 0; }
+.flag-card-head { display: flex; align-items: center; gap: 16px;
+  flex-wrap: wrap; }
+.flag-card-head h4 { margin: 0; font-size: 15px; }
+.flag-pill { margin-left: auto; font-size: 12px; font-weight: 600;
+  padding: 4px 8px; border: 1px solid var(--border); border-radius: 3px;
+  color: var(--muted); }
+.flag-pill.on { color: var(--ok); border-color: var(--ok); }
+.flag-pill.partial { color: var(--accent); border-color: var(--accent); }
+.reach-bar { height: 8px; border: 1px solid var(--border);
+  border-radius: 3px; background: var(--panel); overflow: hidden;
+  margin: 8px 0; }
+.reach-bar > span { display: block; height: 100%; background: var(--accent); }
+.flag-targeting { border-top: 1px solid var(--rule); margin-top: 12px; }
 /* Stat grid (admin page) */
 .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px;
   margin: 16px 0; }
