@@ -15,6 +15,7 @@ import {
 } from "./observability.js";
 import { listInvites } from "./invites.js";
 import { listFlagsWithTargets, listGroupsWithMembers } from "./flags.js";
+import { PAGE_LIMIT_MAX } from "./pagination.js";
 import { countFeedback, listFeedback } from "./feedback.js";
 import { htmlPage, pageShell, scriptTag } from "./page-style.js";
 
@@ -61,6 +62,20 @@ function flagPresentation(f) {
   let pill, state;
   if (partialRollout) {
     pill = `PARTIAL — ${percent}%`;
+    // Against a probabilistic baseline every user/group target is an
+    // exception: enabled ones are deterministically on, disabled ones
+    // deterministically off. Name them in the pill so a targeted
+    // rollout does not read as a pure one.
+    const named = [];
+    const nameTargets = (targets, enabled, label) => {
+      const n = targets.filter((t) => t.enabled === enabled).length;
+      if (n > 0) named.push(`${n} ${label}${n === 1 ? "" : "S"} ${enabled ? "ON" : "OFF"}`);
+    };
+    nameTargets(userTargets, true, "USER");
+    nameTargets(userTargets, false, "USER");
+    nameTargets(groupTargets, true, "GROUP");
+    nameTargets(groupTargets, false, "GROUP");
+    if (named.length > 0) pill += ` (+${named.join(", ")})`;
     state = "partial";
   } else if (exceptions.length > 0) {
     const users = exceptions.filter((t) => t.target_type === "user").length;
@@ -107,7 +122,7 @@ export async function handleAdminPage(db, request, env = {}) {
     getUsage(db, 30),
     getSettings(db),
     listInvites(db),
-    listFlagsWithTargets(db),
+    listFlagsWithTargets(db, { limit: PAGE_LIMIT_MAX }),
     listGroupsWithMembers(db),
     listFeedback(db, { limit: 25 }),
     countFeedback(db),
@@ -249,7 +264,10 @@ ${targetRows}
 </p>
 </form>
 <p class="muted">Resolution order: a user target beats group targets,
-which beat a percentage rollout, which beats the default.</p>
+which beat a percentage rollout, which beats the default. Within
+groups, a member resolves on if any of their group targets is on, so
+an exception count names target rows: a member of several groups
+follows their most permissive group target.</p>
 </div>
 </article>`;
   };
