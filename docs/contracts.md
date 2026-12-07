@@ -138,7 +138,8 @@ a user who has switched on calories, tasks and maintenance sees):
   { "key": "tasks", "name": "Tasks", "implemented": true, "enabled": true },
   { "key": "expenses", "name": "Expenses", "implemented": false, "enabled": false },
   { "key": "maintenance", "name": "Maintenance", "implemented": true, "enabled": true },
-  { "key": "recipes", "name": "Recipes", "implemented": true, "enabled": false }
+  { "key": "recipes", "name": "Recipes", "implemented": true, "enabled": false },
+  { "key": "notes", "name": "Notes", "implemented": true, "enabled": false }
 ] }
 ```
 
@@ -159,7 +160,8 @@ false while it is closed even if a stored toggle is on:
   { "key": "tasks", "name": "Tasks", "description": "To-do lists and task tracking.", "implemented": true, "available": true, "enabled": true },
   { "key": "expenses", "name": "Expenses", "description": "Manual expense logging and spending review.", "implemented": false, "available": true, "enabled": false },
   { "key": "maintenance", "name": "Maintenance", "description": "Maintenance reminders for your home, vehicles, and equipment.", "implemented": true, "available": true, "enabled": true },
-  { "key": "recipes", "name": "Recipes", "description": "Store, find, and reuse recipes with per-serving nutrition.", "implemented": true, "available": false, "enabled": false }
+  { "key": "recipes", "name": "Recipes", "description": "Store, find, and reuse recipes with per-serving nutrition.", "implemented": true, "available": false, "enabled": false },
+  { "key": "notes", "name": "Notes", "description": "Free-form notes with tags and text search.", "implemented": true, "available": false, "enabled": false }
 ] }
 ```
 

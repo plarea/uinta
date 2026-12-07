@@ -163,6 +163,7 @@ src/core/               config (every env var, validated), auth, sessions, regis
 src/tools/calories/     calories module (+ upstream providers)
 src/tools/tasks/        tasks module
 src/tools/maintenance/  maintenance module
+src/tools/notes/        notes module
 src/tools/expenses/     stub (registered, not implemented)
 src/local/              node:sqlite D1 adapter, in-memory KV stub, dev servers, seed script
 migrations/             D1 migrations (core_ plus per-module prefixed tables); append-only

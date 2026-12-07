@@ -63,7 +63,7 @@ test("GET /api/v1/modules lists every module with metadata and per-user enabled 
   const { client, tokens } = await setup();
   const r = await client.req("GET", "/api/v1/modules", { token: tokens.a });
   assert.equal(r.status, 200);
-  assert.deepEqual(r.json.modules.map((m) => m.key), ["calories", "tasks", "expenses", "maintenance", "recipes"]);
+  assert.deepEqual(r.json.modules.map((m) => m.key), ["calories", "tasks", "expenses", "maintenance", "recipes", "notes"]);
   for (const m of r.json.modules) {
     assert.equal(typeof m.name, "string");
     assert.ok(m.name.length > 0, `${m.key} has a human name`);

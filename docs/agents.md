@@ -9,7 +9,7 @@ right and the guide is a bug.
 ## What Toolbox is
 
 Toolbox is an agent-first suite of small personal-admin modules —
-calories, tasks, maintenance tracking, and recipes — behind one MCP endpoint and
+calories, tasks, maintenance tracking, recipes, and notes — behind one MCP endpoint and
 one REST API. The account belongs to the human; you connect to it. The
 data lives in Toolbox, not in any one assistant, so when your human
 switches assistants, the new one reconnects to the same endpoint and
@@ -125,7 +125,7 @@ MCP run the same handlers, so names, arguments, and return shapes
 match across both surfaces.
 
 List tools (`list_lists`, `list_tasks`, `list_assets`,
-`get_asset_maintenance`, `list_recipes`) are paginated: they accept `limit`
+`get_asset_maintenance`, `list_recipes`, `list_notes`, `search_notes`) are paginated: they accept `limit`
 (default 50, max 200) and `cursor`, and return `next_cursor`. When
 `next_cursor` is non-null there may be more results: call again
 with `cursor` set to it to fetch the next page. Do not assume one
@@ -196,6 +196,20 @@ may be unavailable even when listed in the catalogue.
   `GET /api/v1/recipes/<id>`, `PATCH /api/v1/recipes/<id>`,
   `DELETE /api/v1/recipes/<id>`
 
+#### notes — Notes
+
+Free-form notes with a markdown body and tags, plus text search
+across title, body, and tags. The module is rolling out behind the
+`module:notes` feature flag: until the owner targets your human,
+the module stays off even if it is enabled (see The module model).
+
+- MCP tools: `create_note`, `list_notes`, `search_notes`,
+  `get_note`, `update_note`, `delete_note`
+- REST: `GET /api/v1/notes`, `POST /api/v1/notes`,
+  `GET /api/v1/notes/<id>`, `PATCH /api/v1/notes/<id>`,
+  `DELETE /api/v1/notes/<id>`; search is
+  `GET /api/v1/notes?q=<text>`
+
 #### expenses — Expenses
 
 Registered in the catalogue with `implemented: false`. It exposes no
@@ -206,14 +220,14 @@ tools and no routes yet; enabling it changes nothing today.
 - **Dates are America/Denver calendar days.** "Today", due dates, and
   daily totals all follow the America/Denver date, whatever your host's
   timezone is. Dates are `YYYY-MM-DD` strings.
-- **Creates are idempotent.** The create operations in all four
-  modules accept an `idempotency_key`. Repeating a call with the same
+- **Creates are idempotent.** The create operations in every
+  module accept an `idempotency_key`. Repeating a call with the same
   key and the same payload returns the original result with
   `idempotent_replay: true` instead of creating a duplicate. Reusing a
   key with a *different* payload is a `409` (`idempotency_conflict`).
   Use a fresh key per logical operation and retry safely with the same
   one.
-- **Deletes are soft.** Deleted entries, tasks, assets, and recipes are marked
+- **Deletes are soft.** Deleted entries, tasks, assets, recipes, and notes are marked
   deleted and stop appearing in reads; they are not instantly erased.
 - **Tenancy is strict.** Every id belongs to one user. Another user's
   id returns `404`, exactly like an id that does not exist. Treat a

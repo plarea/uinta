@@ -1,0 +1,272 @@
+// Notes module: CRUD, REST/MCP parity, tenant isolation, search
+// (including LIKE wildcard safety), tags normalization, idempotency,
+// soft deletes, pagination, registry gating, and the module:notes
+// flag gate the module ships behind (migration 0021 seeds the flag
+// definition default OFF; a user target turns it on per user).
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { setup } from "./helpers.js";
+import { registry } from "../src/index.js";
+import { all, first, run } from "../src/core/db.js";
+
+const NOTE_TOOLS = ["create_note", "delete_note", "get_note", "list_notes", "search_notes", "update_note"];
+
+// Turn the seeded module:notes flag on for one user, the way an
+// owner user-target in /admin would.
+async function grantNotesFlag(db, userId) {
+  const flag = await first(db, "SELECT id FROM core_flags WHERE key = 'module:notes'");
+  assert.ok(flag, "migration 0021 seeds the module:notes flag");
+  await run(
+    db,
+    `INSERT INTO core_flag_targets (flag_id, target_type, user_id, group_id, percent, enabled, created_at)
+     VALUES (?, 'user', ?, NULL, NULL, 1, ?)`,
+    flag.id, userId, new Date().toISOString(),
+  );
+}
+
+async function setupNotes() {
+  const s = await setup({ withSessions: true });
+  for (const u of [s.users.a, s.users.b]) {
+    await registry.setEnabled(s.db, u.id, "notes", true);
+    await grantNotesFlag(s.db, u.id);
+  }
+  // C: nothing enabled.
+  return s;
+}
+
+async function createNote(client, token, body) {
+  const r = await client.req("POST", "/api/v1/notes", { token, body });
+  assert.equal(r.status, 201, JSON.stringify(r.json));
+  return r.json.note;
+}
+
+// ---------- CRUD + parity ----------
+
+test("notes: create, get, update, delete happy path (REST)", async () => {
+  const { client, tokens } = await setupNotes();
+  const note = await createNote(client, tokens.a, {
+    title: "Furnace filter size",
+    body: "20x25x1, **buy the 3-pack**",
+    tags: [" home ", "hvac", "home"],
+  });
+  assert.equal(note.title, "Furnace filter size");
+  assert.equal(note.body, "20x25x1, **buy the 3-pack**");
+  assert.deepEqual(note.tags, ["home", "hvac"], "tags are trimmed and de-duplicated");
+  assert.equal(note.deleted_at, null);
+
+  const got = await client.req("GET", `/api/v1/notes/${note.id}`, { token: tokens.a });
+  assert.equal(got.status, 200);
+  assert.deepEqual(got.json.note, note);
+
+  const patched = await client.req("PATCH", `/api/v1/notes/${note.id}`, {
+    token: tokens.a, body: { body: "20x25x1 MERV 11" },
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.json.note.body, "20x25x1 MERV 11");
+  assert.equal(patched.json.note.title, "Furnace filter size", "untouched fields survive a partial update");
+  assert.deepEqual(patched.json.note.tags, ["home", "hvac"]);
+
+  const cleared = await client.req("PATCH", `/api/v1/notes/${note.id}`, {
+    token: tokens.a, body: { tags: null, body: null },
+  });
+  assert.deepEqual(cleared.json.note.tags, [], "null clears tags");
+  assert.equal(cleared.json.note.body, null, "null clears body");
+
+  const del = await client.req("DELETE", `/api/v1/notes/${note.id}`, { token: tokens.a });
+  assert.equal(del.status, 200);
+  assert.ok(del.json.deleted.deleted_at);
+  const after = await client.req("GET", `/api/v1/notes/${note.id}`, { token: tokens.a });
+  assert.equal(after.status, 404);
+  assert.equal(after.json.error.code, "note_not_found");
+});
+
+test("notes: MCP create is visible over REST and the tool list is exactly the six note tools", async () => {
+  const { client, tokens } = await setupNotes();
+  const names = (await client.mcpList(tokens.a)).map((t) => t.name);
+  assert.deepEqual(names.filter((n) => NOTE_TOOLS.includes(n)).sort(), NOTE_TOOLS);
+
+  const created = await client.mcpCall(tokens.a, "create_note", { title: "Via MCP", tags: ["meta"] });
+  assert.equal(created.note.title, "Via MCP");
+  const got = await client.req("GET", `/api/v1/notes/${created.note.id}`, { token: tokens.a });
+  assert.equal(got.status, 200);
+  assert.deepEqual(got.json.note.tags, ["meta"]);
+});
+
+test("notes: list is most-recently-updated first and paginates", async () => {
+  const { client, tokens } = await setupNotes();
+  const n1 = await createNote(client, tokens.a, { title: "one" });
+  const n2 = await createNote(client, tokens.a, { title: "two" });
+  const n3 = await createNote(client, tokens.a, { title: "three" });
+
+  const page1 = await client.req("GET", "/api/v1/notes?limit=2", { token: tokens.a });
+  assert.equal(page1.status, 200);
+  assert.deepEqual(page1.json.notes.map((n) => n.id), [n3.id, n2.id]);
+  assert.ok(page1.json.next_cursor);
+  const page2 = await client.req("GET", `/api/v1/notes?limit=2&cursor=${page1.json.next_cursor}`, { token: tokens.a });
+  assert.deepEqual(page2.json.notes.map((n) => n.id), [n1.id]);
+  assert.equal(page2.json.next_cursor, null);
+});
+
+// ---------- search ----------
+
+test("notes: search matches title, body and tags, case-insensitively", async () => {
+  const { client, tokens } = await setupNotes();
+  await createNote(client, tokens.a, { title: "Furnace filter size", body: "20x25x1" });
+  await createNote(client, tokens.a, { title: "Shopping", body: "eggs and Furnace tape" });
+  await createNote(client, tokens.a, { title: "Truck", body: "oil change", tags: ["furnace"] });
+  await createNote(client, tokens.a, { title: "Unrelated", body: "nothing here" });
+
+  const r = await client.req("GET", "/api/v1/notes?q=FURNACE", { token: tokens.a });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.notes.length, 3);
+  const mcp = await client.mcpCall(tokens.a, "search_notes", { q: "furnace" });
+  assert.equal(mcp.notes.length, 3, "MCP search agrees with REST");
+
+  const none = await client.req("GET", "/api/v1/notes?q=zzz-no-match", { token: tokens.a });
+  assert.deepEqual(none.json.notes, []);
+});
+
+test("notes: search treats % and _ as literals, not wildcards", async () => {
+  const { client, tokens } = await setupNotes();
+  await createNote(client, tokens.a, { title: "100% coverage plan" });
+  await createNote(client, tokens.a, { title: "1000 items inventory" });
+  await createNote(client, tokens.a, { title: "snake_case note" });
+
+  const pct = await client.req("GET", `/api/v1/notes?q=${encodeURIComponent("100%")}`, { token: tokens.a });
+  assert.deepEqual(pct.json.notes.map((n) => n.title), ["100% coverage plan"]);
+  const bare = await client.req("GET", `/api/v1/notes?q=${encodeURIComponent("%")}`, { token: tokens.a });
+  assert.deepEqual(bare.json.notes.map((n) => n.title), ["100% coverage plan"], "a bare % matches only a literal %");
+  const under = await client.req("GET", `/api/v1/notes?q=${encodeURIComponent("snake_case")}`, { token: tokens.a });
+  assert.deepEqual(under.json.notes.map((n) => n.title), ["snake_case note"]);
+  const underWild = await client.req("GET", `/api/v1/notes?q=${encodeURIComponent("snakeXcase")}`, { token: tokens.a });
+  assert.deepEqual(underWild.json.notes, [], "_ in the stored text is not matched by a different character");
+});
+
+test("notes: soft-deleted notes vanish from list and search", async () => {
+  const { client, tokens } = await setupNotes();
+  const note = await createNote(client, tokens.a, { title: "ephemeral furnace note" });
+  await client.req("DELETE", `/api/v1/notes/${note.id}`, { token: tokens.a });
+  const list = await client.req("GET", "/api/v1/notes", { token: tokens.a });
+  assert.deepEqual(list.json.notes, []);
+  const search = await client.req("GET", "/api/v1/notes?q=furnace", { token: tokens.a });
+  assert.deepEqual(search.json.notes, []);
+});
+
+// ---------- validation ----------
+
+test("notes: validation rejects bad creates identically on REST and MCP", async () => {
+  const { client, tokens } = await setupNotes();
+  for (const body of [
+    {},
+    { title: "" },
+    { title: "x", tags: "not-an-array" },
+    { title: "x", tags: [42] },
+    { title: "x", tags: Array.from({ length: 21 }, (_, i) => `t${i}`) },
+    { title: "x", tags: ["y".repeat(51)] },
+    { title: "x", bogus: 1 },
+  ]) {
+    const r = await client.req("POST", "/api/v1/notes", { token: tokens.a, body });
+    assert.equal(r.status, 400, JSON.stringify(body));
+    assert.equal(r.json.error.code, "validation_error");
+  }
+  const mcpBad = await client.mcp(tokens.a, "tools/call", { name: "create_note", arguments: { title: "x", tags: "nope" } });
+  assert.equal(mcpBad.json.result.isError, true);
+  assert.equal(mcpBad.json.result.structuredContent.error.code, "validation_error");
+});
+
+// ---------- idempotency ----------
+
+test("notes: create is idempotent per key, and a changed payload conflicts", async () => {
+  const { client, tokens, db, users } = await setupNotes();
+  const body = { idempotency_key: "note-key-1", title: "Once only", tags: ["a"] };
+  const first = await client.req("POST", "/api/v1/notes", { token: tokens.a, body });
+  assert.equal(first.status, 201);
+  assert.equal(first.json.idempotent_replay, false);
+  const replay = await client.req("POST", "/api/v1/notes", { token: tokens.a, body });
+  assert.equal(replay.json.note.id, first.json.note.id);
+  assert.equal(replay.json.idempotent_replay, true);
+  const rows = await all(db, "SELECT id FROM notes_notes WHERE user_id = ?", users.a.id);
+  assert.equal(rows.length, 1, "the replay created no second note");
+
+  const conflict = await client.req("POST", "/api/v1/notes", {
+    token: tokens.a, body: { idempotency_key: "note-key-1", title: "Different" },
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.json.error.code, "idempotency_conflict");
+});
+
+// ---------- tenant isolation ----------
+
+test("notes: user B cannot see or change user A's notes", async () => {
+  const { client, tokens } = await setupNotes();
+  const note = await createNote(client, tokens.a, { title: "A private furnace note", tags: ["secret"] });
+
+  for (const method of ["GET", "PATCH", "DELETE"]) {
+    const r = await client.req(method, `/api/v1/notes/${note.id}`, {
+      token: tokens.b, body: method === "PATCH" ? { title: "hijacked" } : undefined,
+    });
+    assert.equal(r.status, 404, `${method} by B`);
+    assert.equal(r.json.error.code, "note_not_found");
+  }
+  const bList = await client.req("GET", "/api/v1/notes", { token: tokens.b });
+  assert.deepEqual(bList.json.notes, []);
+  const bSearch = await client.req("GET", "/api/v1/notes?q=furnace", { token: tokens.b });
+  assert.deepEqual(bSearch.json.notes, []);
+  const bMcp = await client.mcp(tokens.b, "tools/call", { name: "get_note", arguments: { id: note.id } });
+  assert.equal(bMcp.json.result.isError, true);
+  assert.equal(bMcp.json.result.structuredContent.error.code, "note_not_found");
+
+  const stillThere = await client.req("GET", `/api/v1/notes/${note.id}`, { token: tokens.a });
+  assert.equal(stillThere.status, 200);
+  assert.equal(stillThere.json.note.title, "A private furnace note");
+});
+
+// ---------- gating ----------
+
+test("notes: a user without the module enabled gets tool_not_enabled and no tools", async () => {
+  const { client, tokens } = await setupNotes();
+  const r = await client.req("GET", "/api/v1/notes", { token: tokens.c });
+  assert.equal(r.status, 404);
+  assert.equal(r.json.error.code, "tool_not_enabled");
+  const names = (await client.mcpList(tokens.c)).map((t) => t.name);
+  assert.deepEqual(names.filter((n) => NOTE_TOOLS.includes(n)), []);
+});
+
+test("notes: the seeded module:notes flag ships dark — enablement alone is not enough", async () => {
+  const s = await setup({ withSessions: true });
+  const { client, tokens, db, users } = s;
+  // The flag definition exists, default OFF, before anyone touches it.
+  const flags = await client.req("GET", "/api/v1/flags", { token: tokens.a });
+  assert.equal(flags.json.flags["module:notes"], false);
+
+  await registry.setEnabled(db, users.a.id, "notes", true);
+  const r = await client.req("GET", "/api/v1/notes", { token: tokens.a });
+  assert.equal(r.status, 404);
+  assert.equal(r.json.error.code, "tool_not_enabled", "flag OFF gates the module even when enabled");
+  const names = (await client.mcpList(tokens.a)).map((t) => t.name);
+  assert.deepEqual(names.filter((n) => NOTE_TOOLS.includes(n)), []);
+
+  await grantNotesFlag(db, users.a.id);
+  const on = await client.req("GET", "/api/v1/flags", { token: tokens.a });
+  assert.equal(on.json.flags["module:notes"], true);
+  const ok = await client.req("GET", "/api/v1/notes", { token: tokens.a });
+  assert.equal(ok.status, 200, "a user target on the flag opens the module");
+});
+
+// ---------- account deletion ----------
+
+test("notes: account deletion cascades to the notes tables", async () => {
+  const s = await setupNotes();
+  const { client, tokens, sessions, db, users } = s;
+  await createNote(client, tokens.a, { title: "will be deleted with the account" });
+  assert.ok(registry.userTables().includes("notes_notes"));
+  assert.ok(registry.userTables().includes("notes_idempotency"));
+
+  const res = await client.req("DELETE", "/api/v1/account", { session: sessions.a });
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  for (const table of ["notes_notes", "notes_idempotency"]) {
+    const rows = await all(db, `SELECT COUNT(*) AS n FROM ${table} WHERE user_id = ?`, users.a.id);
+    assert.equal(rows[0].n, 0, `${table} has no rows for the deleted user`);
+  }
+});

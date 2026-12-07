@@ -375,10 +375,12 @@ test("admin: empty state renders for an admin", async () => {
   assert.ok(body.includes("No invites yet."));
   assert.ok(body.includes("No feedback yet."));
   // Not "No flags yet.": migration 0019 (#166) seeds the module:recipes
-  // flag and migration 0020 (#17) seeds the `feedback` flag (default
-  // off), so the Flags section lists exactly those two on a fresh DB.
+  // flag, migration 0020 (#17) seeds the `feedback` flag and migration
+  // 0021 (#18) seeds the module:notes flag (all default off), so the
+  // Flags section lists exactly those three on a fresh DB.
   assert.ok(body.includes("module:recipes"));
   assert.ok(body.includes("<code>feedback</code>"));
+  assert.ok(body.includes("module:notes"));
   assert.ok(body.includes("No groups yet."));
   assertEscaped(body, admin.email, `${XSS_ESCAPED}@example.com`);
 });

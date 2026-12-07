@@ -96,6 +96,8 @@ async function seedFixtures(db) {
     `INSERT INTO maint_mileage_readings (id, user_id, asset_id, reading, recorded_on, created_at, deleted_at)
      VALUES ('mr1', 1, 'a1', 45210, '2026-11-15', ?, NULL)`, TS);
 
+  // Flag ids 101/102, not 1/2: migration 0021 seeds the module:notes
+  // flag definition, which takes the first core_flags rowid.
   await run(db,
     "INSERT INTO core_flags (id, key, description, default_enabled, created_at, updated_at) VALUES (101, 'flag-a', NULL, 0, ?, ?)", TS, TS);
   await run(db,
