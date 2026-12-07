@@ -182,7 +182,9 @@ note, ingredients and instructions (arrays of strings), notes, and
 optional per-serving nutrition (`nutrition_kcal`,
 `nutrition_protein_g`, `nutrition_carbs_g`, `nutrition_fat_g`, with a
 `nutrition_note` for the basis). `list_recipes` takes an optional `q`
-title search. This module is rolling out behind a feature flag, so it
+title search; its case folding follows SQLite `LIKE` semantics, so it
+is ASCII case-insensitive only. This module is rolling out behind a
+feature flag, so it
 may be unavailable even when listed in the catalogue.
 
 - MCP tools: `create_recipe`, `get_recipe`, `list_recipes`,

@@ -123,8 +123,11 @@ async function listRecipes(ctx, args = {}) {
   const clauses = ["user_id = ?", "deleted_at IS NULL"];
   const binds = [user.id];
   if (typeof args.q === "string" && args.q.trim() !== "") {
+    // No case normalization of q: SQLite LIKE folds ASCII case itself,
+    // and lowercasing the pattern would break exact-case matches on
+    // non-ASCII capitals (É, Ñ, ...) against the raw title column.
     clauses.push("title LIKE ? ESCAPE '\\'");
-    binds.push(`%${escapeLike(args.q.trim().toLowerCase())}%`);
+    binds.push(`%${escapeLike(args.q.trim())}%`);
   }
   const page = pageParams(args);
   const rows = await all(
@@ -192,7 +195,7 @@ async function deleteRecipe(ctx, args = {}) {
 const STRING_LIST = (maxItem) => ({
   type: ["array", "null"],
   maxItems: 200,
-  items: { type: "string", maxLength: maxItem },
+  items: { type: "string", minLength: 1, maxLength: maxItem },
 });
 
 // The fields create and update share; update adds only the id.

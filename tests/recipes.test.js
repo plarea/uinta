@@ -69,6 +69,25 @@ test("rollout: migration seeds module:recipes default OFF; enablement alone surf
   assert.equal(mods.json.modules.find((m) => m.key === "calories").enabled, true);
 });
 
+test("rollout: PATCH /api/v1/modules reports the effective state, not the requested one", async () => {
+  const { client, db, users } = await setup();
+  const session = await sessionCookie(db, users.a.id);
+  // Flag off: the user turns recipes on, but the PATCH response must
+  // say enabled: false, matching what GET /api/v1/modules reports.
+  const patched = await client.req("PATCH", "/api/v1/modules", {
+    session, body: { key: "recipes", enabled: true },
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.json.module.key, "recipes");
+  assert.equal(patched.json.module.enabled, false, "flag off: the response must not echo the requested true");
+  // Once the gate opens for this user, the same PATCH reports true.
+  await openGate(db, users.a.id);
+  const patched2 = await client.req("PATCH", "/api/v1/modules", {
+    session, body: { key: "recipes", enabled: true },
+  });
+  assert.equal(patched2.json.module.enabled, true);
+});
+
 test("rollout: owner user-target ON (admin API) opens the module for that user only", async () => {
   const { client, db, tokens, users } = await setup();
   const admin = await createUser(db, { name: "Admin", email: "admin@example.com" });
@@ -178,6 +197,59 @@ test("list: title search q is case-insensitive and substring-based; pagination p
   const page2 = await client.req("GET", `/api/v1/recipes?limit=2&cursor=${page1.json.next_cursor}`, { token: tokens.a });
   assert.equal(page2.json.recipes.length, 2);
   assert.notEqual(page2.json.recipes[0].id, page1.json.recipes[0].id);
+
+  // Non-ASCII titles: an exact-case query must find them. (LIKE folds
+  // ASCII case only, so the pattern must not be lowercased first —
+  // %éclairs% would never match the stored É.)
+  const ecl = await client.req("POST", "/api/v1/recipes", { token: tokens.a, body: { title: "Éclairs" } });
+  assert.equal(ecl.status, 201);
+  const found = await client.req("GET", "/api/v1/recipes?q=" + encodeURIComponent("Éclairs"), { token: tokens.a });
+  assert.deepEqual(found.json.recipes.map((r) => r.title), ["Éclairs"]);
+});
+
+test("update: null lists clear to [], and a new array replaces the old list (both surfaces)", async () => {
+  const { client, tokens } = await setupRecipes();
+  const created = await client.req("POST", "/api/v1/recipes", { token: tokens.a, body: SOUP });
+  const id = created.json.recipe.id;
+
+  const clearedIng = await client.req("PATCH", `/api/v1/recipes/${id}`, {
+    token: tokens.a, body: { ingredients: null },
+  });
+  assert.equal(clearedIng.status, 200);
+  assert.deepEqual(clearedIng.json.recipe.ingredients, [], "null ingredients clears to an empty list");
+  assert.deepEqual(clearedIng.json.recipe.instructions, SOUP.instructions, "the other list is untouched");
+
+  const clearedIns = await client.mcpCall(tokens.a, "update_recipe", { id, instructions: null });
+  assert.deepEqual(clearedIns.recipe.instructions, [], "MCP: null instructions clears to an empty list");
+
+  const replaced = await client.req("PATCH", `/api/v1/recipes/${id}`, {
+    token: tokens.a, body: { ingredients: ["1 can tomatoes"] },
+  });
+  assert.deepEqual(replaced.json.recipe.ingredients, ["1 can tomatoes"], "a new array replaces the old list");
+  const got = await client.req("GET", `/api/v1/recipes/${id}`, { token: tokens.a });
+  assert.deepEqual(got.json.recipe.ingredients, ["1 can tomatoes"], "the replacement is what reads return");
+  assert.deepEqual(got.json.recipe.instructions, []);
+});
+
+test("update validation: bad updates are 400 on REST and -32602 on MCP, identically", async () => {
+  const { client, tokens } = await setupRecipes();
+  const created = await client.req("POST", "/api/v1/recipes", { token: tokens.a, body: SOUP });
+  const id = created.json.recipe.id;
+  const badBodies = [
+    [{ title: null }, "null title"],
+    [{ ingredients: [1] }, "non-string ingredient item"],
+    [{ bogus_field: 1 }, "unknown field"],
+  ];
+  for (const [body, why] of badBodies) {
+    const rest = await client.req("PATCH", `/api/v1/recipes/${id}`, { token: tokens.a, body });
+    assert.equal(rest.status, 400, `REST: ${why}`);
+    assert.equal(rest.json.error.code, "validation_error", `REST: ${why}`);
+    const mcp = await client.mcp(tokens.a, "tools/call", { name: "update_recipe", arguments: { id, ...body } });
+    assert.equal(mcp.json.error.code, -32602, `MCP: ${why}`);
+  }
+  const got = await client.req("GET", `/api/v1/recipes/${id}`, { token: tokens.a });
+  assert.equal(got.json.recipe.title, SOUP.title, "no rejected update wrote anything");
+  assert.deepEqual(got.json.recipe.ingredients, SOUP.ingredients);
 });
 
 // ---------- tenant isolation ----------
@@ -250,6 +322,8 @@ test("validation: bad creates are 400 on REST and -32602 on MCP, identically", a
     [{ title: "X", servings: 2.5 }, "servings not an integer"],
     [{ title: "X", ingredients: "not-an-array" }, "ingredients not an array"],
     [{ title: "X", ingredients: [42] }, "ingredient item not a string"],
+    [{ title: "X", ingredients: [""] }, "blank ingredient item"],
+    [{ title: "X", instructions: ["   "] }, "whitespace-only instruction item"],
     [{ title: "X", ingredients: Array(201).fill("a") }, "too many ingredients"],
     [{ title: "X", nutrition_protein_g: 1.25 }, "protein not 1dp"],
     [{ title: "X", nutrition_kcal: -1 }, "negative kcal"],
@@ -278,12 +352,17 @@ test("account deletion removes the user's recipes and idempotency rows", async (
     token: danaToken, body: { ...SOUP, idempotency_key: "dana-1" },
   });
   assert.equal(created.status, 201);
+  // User A's recipe exists BEFORE the deletion, so the survival check
+  // below is not vacuous.
+  const keep = await client.req("POST", "/api/v1/recipes", { token: tokens.a, body: { title: "Keeper" } });
+  assert.equal(keep.status, 201);
 
   const del = await client.req("DELETE", "/api/v1/account", { session: await sessionCookie(db, dana.id) });
   assert.equal(del.status, 200);
   assert.deepEqual(await all(db, "SELECT id FROM recipe_recipes WHERE user_id = ?", dana.id), []);
   assert.deepEqual(await all(db, "SELECT idem_key FROM recipe_idempotency WHERE user_id = ?", dana.id), []);
   // Another user's recipes are not Dana's data and survive.
-  const keep = await client.req("POST", "/api/v1/recipes", { token: tokens.a, body: { title: "Keeper" } });
-  assert.equal(keep.status, 201);
+  const stillThere = await client.req("GET", `/api/v1/recipes/${keep.json.recipe.id}`, { token: tokens.a });
+  assert.equal(stillThere.status, 200, "A's pre-existing recipe is still readable after Dana's deletion");
+  assert.equal(stillThere.json.recipe.title, "Keeper");
 });

@@ -300,7 +300,11 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
         const mod = registry.get(body.key);
         if (!mod) throw notFound("module_not_found", `unknown module: ${body.key}`);
         await registry.setEnabled(db, user.id, mod.key, body.enabled);
-        return jsonResponse(200, { module: moduleEntry(mod, body.enabled) });
+        // Report the EFFECTIVE state, not the requested one: a
+        // module:<key> flag can gate the module off even when the
+        // user's own toggle is on (PR #167 review, issue #166).
+        const enabled = (await registry.enabledKeys(db, user.id)).includes(mod.key);
+        return jsonResponse(200, { module: moduleEntry(mod, enabled) });
       } },
     { method: "GET", path: "/api/v1/tokens", auth: SESSION,
       handler: async ({ user }) => jsonResponse(200, { tokens: await listUserTokens(db, user.id) }) },
