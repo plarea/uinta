@@ -120,7 +120,7 @@ credentials may reach it:
 | `public` | no credential | `GET /health`, `POST /auth/magic-link`, `GET` + `POST /auth/verify`, `POST /auth/logout`, `POST /invite/:token/accept`, `GET /invite/:token`, the page shells `GET /`, `/account`, `/tools`, `/connect`, `/admin`, `/docs`, `/llms.txt`, and `GET /__test__/outbox` only when `TEST_OUTBOX=1` |
 | `session` | the browser session cookie only; non-GET also needs `X-Toolbox-Page: 1` | `GET\|POST /api/v1/tokens`, `DELETE /api/v1/tokens/:id`, `PATCH /api/v1/modules`, `/api/v1/account` and `/api/v1/account/*` |
 | `session`\|`data` | either | `GET /api/v1/modules`, `GET /api/v1/flags` (the pages read them with the cookie, assistants with a token) |
-| `data` | a `tb_` token, or an OAuth token with the `toolbox` scope and this deployment's audience; never the cookie | `/mcp`, `GET /api/v1/tools`, every module REST route (plus the module-enablement gate) |
+| `data` | a `tb_` token, or an OAuth token with the `toolbox` scope and this deployment's audience; never the cookie | `/mcp`, `GET /api/v1/tools`, every module REST route (plus the module-enablement gate), and `POST /api/v1/feedback` (a core route, not a module route: gated by the `feedback` feature flag, not by module enablement) |
 | `admin` | session + `is_admin`; never any bearer | `/api/v1/admin/*` |
 
 The public page shells hold no user data: each renders per the

@@ -36,6 +36,8 @@ export const FEEDBACK_CATEGORIES = ["bug", "feature_request", "praise", "other"]
 // this exists to stop, and 20 substantive reports a day is far past
 // plausible human use. Admins are exempt, matching the daily call
 // cap's convention (app.js). Excess answers 429 feedback_rate_limited.
+// The cap is a condition on the INSERT itself (see submitFeedback),
+// so concurrent submissions at the boundary cannot overshoot it.
 export const FEEDBACK_DAILY_LIMIT = 20;
 
 export async function feedbackEnabled(db, userId) {
@@ -90,9 +92,13 @@ const blankToNull = (v) => {
   return t === "" ? null : t;
 };
 
-// How many feedback rows this user has filed in the current Denver
-// day — the rate-limit count, read from the table itself (feedback
-// volume is tiny; no separate counter is warranted).
+// How many feedback rows this user has filed in the Denver day
+// containing `now` — the rate-limit count, read from the table
+// itself (feedback volume is tiny; no separate counter is
+// warranted). submitFeedback does not gate on this count directly —
+// its INSERT carries the same count as a condition, atomically —
+// but the count is the cap's definition, and tests pin the daily
+// reset against it.
 export async function countFeedbackToday(db, userId, now = new Date()) {
   const { start, end } = denverDayRangeUtc(denverDate(now));
   const row = await first(
@@ -106,31 +112,59 @@ export async function countFeedbackToday(db, userId, now = new Date()) {
 // The shared submission path for MCP and REST. ctx is the data
 // context ({ db, user, env, ... }); args are the raw arguments.
 // Returns { status, body } like a module operation.
+//
+// One clock drives the whole submission: ctx.now when the caller
+// supplies one (tests pin the instant), else the current time. The
+// cap's day window and the stored created_at both derive from that
+// one instant, so they can never disagree about which Denver day a
+// submission belongs to.
+//
+// The cap is enforced atomically: for non-admins the INSERT itself
+// is conditional on the day's count still being under the limit, so
+// parallel submissions at the boundary cannot each pass a separate
+// count-then-insert check and overshoot. Zero rows written means
+// the cap was already reached.
 export async function submitFeedback(ctx, args = {}) {
   const { db, user } = ctx;
   if (!(await feedbackEnabled(db, user.id))) {
     throw notFound("feature_not_available", "feedback is not available for this account");
   }
   validateArgs(SUBMIT_FEEDBACK_SCHEMA, args);
-  if (!isAdmin(user) && (await countFeedbackToday(db, user.id)) >= FEEDBACK_DAILY_LIMIT) {
-    throw new HttpError(
-      429,
-      "feedback_rate_limited",
-      `feedback limit of ${FEEDBACK_DAILY_LIMIT} submissions per day reached; try again tomorrow`,
-    );
-  }
-  const now = new Date().toISOString();
-  const res = await run(
-    db,
-    `INSERT INTO core_feedback (user_id, category, summary, detail, context, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+  const now = ctx.now ?? new Date();
+  const values = [
     user.id,
     args.category,
     args.summary.trim(),
     blankToNull(args.detail),
     blankToNull(args.context),
-    now,
-  );
+    now.toISOString(),
+  ];
+  let res;
+  if (isAdmin(user)) {
+    res = await run(
+      db,
+      `INSERT INTO core_feedback (user_id, category, summary, detail, context, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      ...values,
+    );
+  } else {
+    const { start, end } = denverDayRangeUtc(denverDate(now));
+    res = await run(
+      db,
+      `INSERT INTO core_feedback (user_id, category, summary, detail, context, created_at)
+       SELECT ?, ?, ?, ?, ?, ?
+        WHERE (SELECT COUNT(*) FROM core_feedback
+                WHERE user_id = ? AND created_at >= ? AND created_at < ?) < ?`,
+      ...values, user.id, start, end, FEEDBACK_DAILY_LIMIT,
+    );
+    if ((res.meta?.changes ?? 0) === 0) {
+      throw new HttpError(
+        429,
+        "feedback_rate_limited",
+        `feedback limit of ${FEEDBACK_DAILY_LIMIT} submissions per day reached; try again tomorrow`,
+      );
+    }
+  }
   const row = await first(db, "SELECT * FROM core_feedback WHERE id = ?", res.meta.last_row_id);
   return { status: 201, body: feedbackShape(row) };
 }

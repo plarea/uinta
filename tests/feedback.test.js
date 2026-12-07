@@ -17,9 +17,20 @@ import assert from "node:assert/strict";
 import { setup, sessionCookie } from "./helpers.js";
 import { createUser, issueToken } from "../src/core/auth.js";
 import { all, first, run } from "../src/core/db.js";
-import { FEEDBACK_DAILY_LIMIT } from "../src/core/feedback.js";
+import { FEEDBACK_DAILY_LIMIT, countFeedbackToday, submitFeedback } from "../src/core/feedback.js";
+import { addDays, denverDate, denverDayRangeUtc } from "../src/core/time.js";
 
 const NOW = new Date().toISOString();
+
+// Fixed instants for the rate-limit tests: one hour into the current
+// Denver day, and one hour into the previous one. Seeds are stamped
+// with these and direct submitFeedback calls pin ctx.now to them,
+// so the cap tests never depend on the wall clock — a run straddling
+// Denver midnight used to be able to flake the 429 assertions (the
+// seeds and the count each read their own `new Date()`).
+const TODAY = denverDate();
+const NOW_FIXED = new Date(Date.parse(denverDayRangeUtc(TODAY).start) + 3_600_000);
+const YESTERDAY_FIXED = new Date(Date.parse(denverDayRangeUtc(addDays(TODAY, -1)).start) + 3_600_000);
 
 async function flagRow(db) {
   return first(db, "SELECT * FROM core_flags WHERE key = 'feedback'");
@@ -45,13 +56,13 @@ async function makeAdmin(db) {
   return { user, session: await sessionCookie(db, user.id), token: await issueToken(db, user.id, "test") };
 }
 
-async function seedFeedback(db, userId, n, category = "bug") {
+async function seedFeedback(db, userId, n, { category = "bug", at = NOW_FIXED.toISOString() } = {}) {
   for (let i = 0; i < n; i++) {
     await run(
       db,
       `INSERT INTO core_feedback (user_id, category, summary, detail, context, created_at)
        VALUES (?, ?, ?, NULL, NULL, ?)`,
-      userId, category, `seeded ${i}`, new Date().toISOString(),
+      userId, category, `seeded ${i}`, at,
     );
   }
 }
@@ -211,6 +222,58 @@ test("rate limit: admins are exempt, matching the daily call cap convention", as
     token: admin.token, body: { category: "other", summary: "owner filing" },
   });
   assert.equal(r.status, 201);
+});
+
+test("rate limit: the cap resets on the next Denver day — yesterday's rows do not count", async () => {
+  const { db, client, tokens, users } = await setup();
+  await setFlagDefault(db, true);
+  await seedFeedback(db, users.a.id, FEEDBACK_DAILY_LIMIT, { at: YESTERDAY_FIXED.toISOString() });
+
+  // The count covers only the Denver day of the supplied instant.
+  assert.equal(await countFeedbackToday(db, users.a.id, YESTERDAY_FIXED), FEEDBACK_DAILY_LIMIT);
+  assert.equal(await countFeedbackToday(db, users.a.id, NOW_FIXED), 0);
+
+  // A submission pinned to today succeeds, and its created_at is the
+  // same instant the cap counted against (one clock for both).
+  const { status, body } = await submitFeedback(
+    { db, user: users.a, now: NOW_FIXED },
+    { category: "other", summary: "new day, new report" },
+  );
+  assert.equal(status, 201);
+  assert.equal(body.created_at, NOW_FIXED.toISOString());
+  assert.equal(await countFeedbackToday(db, users.a.id, NOW_FIXED), 1);
+
+  // Through the real surface too: its clock is the real today, the
+  // Denver day NOW_FIXED was derived from.
+  const rest = await client.req("POST", "/api/v1/feedback", {
+    token: tokens.a, body: { category: "other", summary: "via rest" },
+  });
+  assert.equal(rest.status, 201);
+});
+
+test("rate limit: concurrent submissions at the boundary cannot overshoot the cap", async () => {
+  const { db, users } = await setup();
+  await setFlagDefault(db, true);
+  await seedFeedback(db, users.a.id, FEEDBACK_DAILY_LIMIT - 1);
+
+  // Five submissions race for the one remaining slot, all pinned to
+  // the same instant. The cap is a condition on the INSERT itself,
+  // so exactly one lands no matter how the calls interleave — a
+  // count-then-insert check would let several through.
+  const ctx = { db, user: users.a, now: NOW_FIXED };
+  const results = await Promise.allSettled(
+    Array.from({ length: 5 }, (_, i) =>
+      submitFeedback(ctx, { category: "bug", summary: `racer ${i}` })),
+  );
+  const landed = results.filter((r) => r.status === "fulfilled");
+  const refused = results.filter((r) => r.status === "rejected");
+  assert.equal(landed.length, 1);
+  assert.equal(refused.length, 4);
+  for (const r of refused) {
+    assert.equal(r.reason.status, 429);
+    assert.equal(r.reason.code, "feedback_rate_limited");
+  }
+  assert.equal(await countFeedbackToday(db, users.a.id, NOW_FIXED), FEEDBACK_DAILY_LIMIT);
 });
 
 test("no user-facing read surface: GET /api/v1/feedback does not exist and no read tool is listed", async () => {

@@ -386,9 +386,10 @@ test("admin: empty state renders for an admin", async () => {
 test("admin: flags empty state renders once the seeded flags are deleted", async () => {
   const db = await harness();
   const admin = await hostileUser(db, { admin: true });
-  // Migrations 0019 (#166) and 0020 (#17) seed the module:recipes and
-  // feedback flags, so a fresh DB always has flags; deleting them
-  // restores the true empty state.
+  // A fresh database's flags list is never empty: migrations 0019
+  // (#166) and 0020 (#17) seed the module:recipes and feedback flags,
+  // so deleting those rows is the only way to reach the empty
+  // branch — pin it explicitly so it cannot rot unseen.
   await run(db, "DELETE FROM core_flags WHERE key IN ('module:recipes', 'feedback')");
   const res = await handleAdminPage(db, await sessionRequest(db, admin.id, "/admin"));
   assert.equal(res.status, 200);
