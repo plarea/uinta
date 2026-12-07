@@ -2,6 +2,16 @@
 // Admin page, Settings section (core/admin-page.js): the kill-switch
 // toggles (signups enabled, service paused).
 const statusEl = document.getElementById("status");
+// The rail's status line (core/admin-page.js) is server-rendered
+// once; keep it truthful after an in-place save by recomputing it
+// from the saved settings, in the server's wording.
+function refreshAdminStatus(s) {
+  const el = document.querySelector("[data-admin-status]");
+  if (!el) return;
+  el.textContent =
+    "Service: " + (s.service_paused ? "paused" : "live") +
+    " · Signups: " + (s.signups_enabled ? "on" : "off");
+}
 async function save(key, value) {
   const res = await fetch("/api/v1/admin/settings", {
     method: "PATCH",
@@ -22,6 +32,7 @@ for (const id of ["signups_enabled", "service_paused"]) {
     try {
       const s = await save(id, box.checked);
       box.checked = s[id];
+      refreshAdminStatus(s);
       statusEl.textContent = "";
     } catch (e) {
       box.checked = !box.checked;

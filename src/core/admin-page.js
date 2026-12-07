@@ -11,11 +11,11 @@ import { emailDeliveryConfigured, escapeHtml } from "./magic-links.js";
 import { resolveSession } from "./sessions.js";
 import { first } from "./db.js";
 import {
-  getOverview, getRecentErrors, getSettings, getUsage, isAdmin, parseSettings,
+  countRecentErrors, getOverview, getRecentErrors, getSettings, getUsage, isAdmin, parseSettings,
 } from "./observability.js";
 import { listInvites } from "./invites.js";
 import { listFlagsWithTargets, listGroupsWithMembers } from "./flags.js";
-import { listFeedback } from "./feedback.js";
+import { countFeedback, listFeedback } from "./feedback.js";
 import { htmlPage, pageShell, scriptTag } from "./page-style.js";
 
 function notFoundPage() {
@@ -39,17 +39,22 @@ export async function handleAdminPage(db, request, env = {}) {
   const row = await first(db, "SELECT is_admin FROM core_users WHERE id = ?", resolved.user.id);
   if (!isAdmin(row)) return notFoundPage();
 
-  const [overview, errors, usage, settingsRaw, invites, flags, groups, feedback] = await Promise.all([
+  const [overview, errors, errorCount, usage, settingsRaw, invites, flags, groups, feedback, feedbackCount] = await Promise.all([
     getOverview(db),
     getRecentErrors(db, { sinceHours: 24 * 30, limit: 25 }),
+    countRecentErrors(db, { sinceHours: 24 * 30 }),
     getUsage(db, 30),
     getSettings(db),
     listInvites(db),
     listFlagsWithTargets(db),
     listGroupsWithMembers(db),
     listFeedback(db, { limit: 25 }),
+    countFeedback(db),
   ]);
   const settings = parseSettings(settingsRaw);
+  const serviceStatus =
+    `Service: ${settings.service_paused ? "paused" : "live"} · ` +
+    `Signups: ${settings.signups_enabled ? "on" : "off"}`;
 
   const errorRows = errors.length === 0
     ? `<p>No errors in the last 30 days.</p>`
@@ -205,34 +210,55 @@ ${g.members.length === 0
     content: `
 <h1>Toolbox admin</h1>
 <p>Signed in as <strong>${escapeHtml(resolved.user.email ?? resolved.user.name ?? "")}</strong>.</p>
-
-<h2>Overview</h2>
 ${emailDeliveryConfigured(env) ? "" : `<p class="notice" data-email-not-configured><strong>Email delivery not configured.</strong>
 The EMAIL send_email binding is missing, so sign-in and invite emails are not being sent.</p>`}
+
+<div class="admin-layout">
+<aside class="admin-rail">
+<nav aria-label="Admin sections">
+<a class="admin-nav-item" href="#overview" data-admin-nav="overview" aria-current="true"><span>Overview</span></a>
+<a class="admin-nav-item" href="#errors" data-admin-nav="errors"><span>Errors</span><span class="tag admin-badge" data-admin-badge="errors">${errorCount}</span></a>
+<a class="admin-nav-item" href="#feedback" data-admin-nav="feedback"><span>Feedback</span><span class="tag admin-badge" data-admin-badge="feedback">${feedbackCount}</span></a>
+<a class="admin-nav-item" href="#invites" data-admin-nav="invites"><span>Invites</span></a>
+<a class="admin-nav-item" href="#flags" data-admin-nav="flags"><span>Flags</span></a>
+<a class="admin-nav-item" href="#settings" data-admin-nav="settings"><span>Settings</span></a>
+</nav>
+<p class="admin-status" data-admin-status>${serviceStatus}</p>
+</aside>
+
+<div class="admin-panels">
+<section class="admin-panel" data-admin-panel="overview">
+<h2>Overview</h2>
 <div class="stats">
 ${statBlock("Today", overview.today)}
 ${statBlock("Last 7 days", overview.last_7d)}
 ${statBlock("Last 30 days", overview.last_30d)}
 </div>
 
-<h2>Recent errors</h2>
-${errorRows}
-
 <h2>Usage by module (30 days)</h2>
 ${moduleRows}
+</section>
 
+<section class="admin-panel" data-admin-panel="errors" hidden>
+<h2>Recent errors</h2>
+${errorRows}
+</section>
+
+<section class="admin-panel" data-admin-panel="feedback" hidden>
 <h2>Feedback</h2>
 <p>Submissions filed by users' assistants
 (<code>submit_feedback</code> / <code>POST /api/v1/feedback</code>),
 newest first, the 25 most recent. The <code>feedback</code> flag
-below gates submissions; this list always shows what has arrived.
+in the Flags panel gates submissions; this list always shows what has arrived.
 The full list is at <code>GET /api/v1/admin/feedback</code>.</p>
 ${feedbackRows}
+</section>
 
+<section class="admin-panel" data-admin-panel="invites" hidden>
 <h2>Invites</h2>
 <p>Invites always work, whether or not open signups are on. To go
-invite-only, turn off <strong>Signups enabled</strong> in Settings
-below; pending invites keep working. Fully closed means signups off
+invite-only, turn off <strong>Signups enabled</strong> in the Settings
+panel; pending invites keep working. Fully closed means signups off
 and no pending invites.</p>
 <label class="field"><span>Email addresses (one per line, or comma-separated)</span>
 <textarea id="invite-emails" rows="5"></textarea></label>
@@ -243,7 +269,9 @@ and no pending invites.</p>
 <p id="invite-status" role="alert" class="error-text"></p>
 ${inviteRows}
 ${scriptTag("admin-invites.js")}
+</section>
 
+<section class="admin-panel" data-admin-panel="flags" hidden>
 <h2>Feature flags</h2>
 <p>Flags resolve per user: a user target beats group targets, which
 beat a percentage rollout, which beats the flag's default. A flag
@@ -273,7 +301,9 @@ ${flagBlocks}
 ${groupBlocks}
 <p id="flag-status" role="alert" class="error-text"></p>
 ${scriptTag("admin-flags.js")}
+</section>
 
+<section class="admin-panel" data-admin-panel="settings" hidden>
 <h2>Settings</h2>
 <p>Kill switches take effect immediately. While the service is paused,
 all API and MCP requests except these admin endpoints and /health are
@@ -297,6 +327,10 @@ in but no longer create accounts.</p>
 requests per day (admins exempt). Change it via
 <code>PATCH /api/v1/admin/settings</code>.</p>
 <p id="status" role="alert" class="error-text"></p>
-${scriptTag("admin-settings.js")}`,
+${scriptTag("admin-settings.js")}
+</section>
+</div>
+</div>
+${scriptTag("admin-nav.js")}`,
   }));
 }

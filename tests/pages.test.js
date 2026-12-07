@@ -385,6 +385,131 @@ test("admin: empty state renders for an admin", async () => {
   assertEscaped(body, admin.email, `${XSS_ESCAPED}@example.com`);
 });
 
+test("admin: sidebar rail carries badges and status, and sections render in panels (#170)", async () => {
+  const db = await harness();
+  const admin = await hostileUser(db, { admin: true, tag: "sidebar" });
+  const nowIso = new Date().toISOString();
+  await run(db, `INSERT INTO core_request_log
+    (request_id, ts, user_id, surface, name, module, status, duration_ms, error_code)
+    VALUES ('sidebar-error-request', ?, ?, 'rest', 'sidebar_error', 'core', 500, 5, 'boom')`,
+    nowIso, admin.id);
+  await run(db, `INSERT INTO core_feedback (user_id, category, summary, created_at)
+    VALUES (?, 'bug', 'Sidebar feedback one', ?)`, admin.id, nowIso);
+  await run(db, `INSERT INTO core_feedback (user_id, category, summary, created_at)
+    VALUES (?, 'praise', 'Sidebar feedback two', ?)`, admin.id, nowIso);
+
+  const res = await handleAdminPage(db, await sessionRequest(db, admin.id, "/admin"));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+
+  for (const [name, label] of [
+    ["overview", "Overview"],
+    ["errors", "Errors"],
+    ["feedback", "Feedback"],
+    ["invites", "Invites"],
+    ["flags", "Flags"],
+    ["settings", "Settings"],
+  ]) {
+    assert.ok(body.includes(`href="#${name}" data-admin-nav="${name}"`),
+      `rail links to the ${label} panel`);
+    assert.ok(body.includes(`<span>${label}</span>`), `rail labels the ${label} panel`);
+  }
+  assert.ok(body.includes(
+    `<span class="tag admin-badge" data-admin-badge="errors">1</span>`),
+    "rail shows the true recent-error count");
+  assert.ok(body.includes(
+    `<span class="tag admin-badge" data-admin-badge="feedback">2</span>`),
+    "rail shows the true feedback count");
+  assert.ok(body.includes(
+    `<p class="admin-status" data-admin-status>Service: live · Signups: off</p>`),
+    "rail shows the service status from the loaded settings");
+
+  const positions = [
+    ["overview panel", body.indexOf(`data-admin-panel="overview"`)],
+    ["overview stats", body.indexOf(`<div class="stats">`)],
+    ["usage heading", body.indexOf(`<h2>Usage by module (30 days)</h2>`)],
+    ["errors panel", body.indexOf(`data-admin-panel="errors"`)],
+    ["error row", body.indexOf("sidebar_error")],
+    ["feedback panel", body.indexOf(`data-admin-panel="feedback"`)],
+    ["feedback row", body.indexOf("Sidebar feedback one")],
+    ["invites panel", body.indexOf(`data-admin-panel="invites"`)],
+    ["invite form", body.indexOf(`id="invite-emails"`)],
+    ["flags panel", body.indexOf(`data-admin-panel="flags"`)],
+    ["flag form", body.indexOf(`id="flag-create"`)],
+    ["settings panel", body.indexOf(`data-admin-panel="settings"`)],
+    ["settings toggle", body.indexOf(`id="signups_enabled"`)],
+  ];
+  for (const [label, position] of positions) assert.ok(position >= 0, `${label} renders`);
+  assert.deepEqual(
+    positions.map(([, position]) => position),
+    [...positions.map(([, position]) => position)].sort((a, b) => a - b),
+    "each section's content renders inside its panel, in rail order",
+  );
+  assert.ok(body.includes(`<section class="admin-panel" data-admin-panel="overview">`),
+    "the overview panel starts visible");
+  for (const name of ["errors", "feedback", "invites", "flags", "settings"]) {
+    assert.ok(body.includes(`<section class="admin-panel" data-admin-panel="${name}" hidden>`),
+      `the ${name} panel starts hidden`);
+  }
+  assert.ok(body.includes(`src="${assetUrl("admin-nav.js")}"`),
+    "the admin page loads the panel-switching script");
+
+  const navScript = PAGE_ASSETS["admin-nav.js"];
+  assert.ok(navScript.includes("window.location.hash"), "the script reads the URL hash");
+  assert.ok(navScript.includes(`addEventListener("hashchange"`),
+    "the script follows hash changes");
+  assert.ok(navScript.includes("[data-admin-panel]"), "the script switches the panels");
+  assert.ok(navScript.includes(`: "overview"`), "unknown hashes fall back to overview");
+
+  const settingsScript = PAGE_ASSETS["admin-settings.js"];
+  assert.ok(settingsScript.includes("[data-admin-status]"),
+    "the settings script refreshes the rail status line after a save");
+  assert.ok(settingsScript.includes("Service: "),
+    "the settings script recomputes the status text from the saved settings");
+
+  // The email warning renders with no EMAIL binding in this harness.
+  // It sits above the layout, outside every panel, so it is visible
+  // no matter which panel a deep link lands on.
+  const noticeAt = body.indexOf("data-email-not-configured");
+  assert.ok(noticeAt >= 0, "the email notice renders when EMAIL is unconfigured");
+  assert.ok(noticeAt < body.indexOf(`<div class="admin-layout">`),
+    "the email notice renders above the admin layout");
+  assert.ok(noticeAt < body.indexOf("data-admin-panel="),
+    "the email notice renders outside every admin panel");
+  assert.ok(TOOLBOX_CSS.includes(".admin-layout"), "the shared stylesheet lays out the sidebar");
+  assert.ok(TOOLBOX_CSS.includes(".admin-nav-item { flex: 1 1 7rem; }"),
+    "the rail collapses to a wrapping row at narrow widths");
+});
+
+test("admin: rail badges show true counts above the panels' 25-row cap (#170)", async () => {
+  const db = await harness();
+  const admin = await hostileUser(db, { admin: true, tag: "badgecap" });
+  const nowIso = new Date().toISOString();
+  for (let i = 1; i <= 30; i++) {
+    await run(db, `INSERT INTO core_request_log
+      (request_id, ts, user_id, surface, name, module, status, duration_ms, error_code)
+      VALUES (?, ?, ?, 'rest', 'cap_error', 'core', 500, 5, 'boom')`,
+      `cap-error-${i}`, nowIso, admin.id);
+    await run(db, `INSERT INTO core_feedback (user_id, category, summary, created_at)
+      VALUES (?, 'bug', ?, ?)`, admin.id, `Cap feedback ${i}`, nowIso);
+  }
+
+  const res = await handleAdminPage(db, await sessionRequest(db, admin.id, "/admin"));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+
+  assert.ok(body.includes(
+    `<span class="tag admin-badge" data-admin-badge="errors">30</span>`),
+    "the errors badge shows the true 30-day count, not the capped list size");
+  assert.ok(body.includes(
+    `<span class="tag admin-badge" data-admin-badge="feedback">30</span>`),
+    "the feedback badge shows the true total, not the capped list size");
+  assert.equal((body.match(/cap_error/g) ?? []).length, 25,
+    "the errors panel still lists only the 25 most recent rows");
+  assert.equal((body.match(/Cap feedback \d+/g) ?? []).length, 25,
+    "the feedback panel still lists only the 25 most recent rows");
+});
+
 test("admin: flags empty state renders once every seeded flag is deleted", async () => {
   const db = await harness();
   const admin = await hostileUser(db, { admin: true });
