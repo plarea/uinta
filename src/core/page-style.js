@@ -145,6 +145,29 @@ dl.fields dd { margin: 0; }
   padding: 8px 2px; font-size: 14px; border-radius: 0; color: var(--muted); }
 .tabs button[aria-selected="true"] { color: var(--fg); font-weight: 600;
   box-shadow: inset 0 -2px 0 var(--accent); }
+/* Admin sidebar (issue #170) */
+.admin-layout { display: grid; grid-template-columns: 12rem minmax(0, 1fr);
+  gap: 32px; align-items: start; margin-top: 24px; }
+.admin-rail { border-right: 1px solid var(--border); padding-right: 16px;
+  position: sticky; top: 16px; }
+.admin-rail nav { display: flex; flex-direction: column; gap: 4px; }
+.admin-nav-item { display: flex; align-items: center; gap: 8px;
+  padding: 8px; color: var(--muted); text-decoration: none; }
+.admin-nav-item:hover { color: var(--fg); }
+.admin-nav-item[aria-current="true"] { color: var(--fg); font-weight: 600;
+  background: var(--panel); box-shadow: inset 2px 0 0 var(--accent); }
+.admin-badge { margin-left: auto; }
+.admin-status { border-top: 1px solid var(--rule); margin-top: 16px;
+  padding-top: 12px; color: var(--muted); font-size: 13px; }
+.admin-panels { min-width: 0; }
+.admin-panel > h2:first-child { margin-top: 0; }
+@media (max-width: 760px) {
+  .admin-layout { grid-template-columns: 1fr; gap: 16px; }
+  .admin-rail { border-right: none; border-bottom: 1px solid var(--border);
+    padding-right: 0; padding-bottom: 8px; position: static; }
+  .admin-rail nav { flex-direction: row; flex-wrap: wrap; }
+  .admin-nav-item { flex: 1 1 7rem; }
+}
 /* Stat grid (admin page) */
 .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px;
   margin: 16px 0; }
