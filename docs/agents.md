@@ -255,10 +255,11 @@ log.
 | 400 | `validation_error` | Malformed request or arguments. | Fix the call; do not retry it unchanged. |
 | 401 | `unauthorized` | Missing, revoked, or unknown credential. On `/mcp` under OAuth this arrives as the sign-in challenge. | Start (or restart) sign-in; if a `tb_` token was revoked, your human must create a new one at `/tools`. |
 | 403 | `signups_disabled` | Account creation refused at sign-in: open signups are off and the email has no invite. | Tell your human they need an invite from the owner (see Advising). Existing accounts are unaffected. |
-| 404 | `route_not_found`, `tool_not_enabled`, `*_not_found` | The route, module, or id does not exist *for this user*. | Check the module is enabled; otherwise treat the thing as not existing. Do not probe. |
+| 404 | `route_not_found`, `tool_not_enabled`, `feature_not_available`, `*_not_found` | The route, module, feature, or id does not exist *for this user*. | Check the module is enabled; otherwise treat the thing as not existing. Do not probe. |
 | 409 | `idempotency_conflict` | An `idempotency_key` was reused with a different payload. | Use a new key for the new operation. |
 | 429 | `daily_cap_exceeded` | Your human hit the daily call cap — **2,000 requests per day** by default (the owner can change it; the owner is exempt). | Stop calling. Tell your human; the cap resets on the next America/Denver day. |
 | 429 | `rate_limited` | Too many failed authentications, or too many requests to the sign-in and invite pages, from this client in a minute. Carries `Retry-After`. | Wait for `Retry-After` seconds; fix the credential before retrying (do not loop on a bad token). Unlike `daily_cap_exceeded`, this clears within a minute. |
+| 429 | `feedback_rate_limited` | Your human hit the feedback cap: 20 submissions per day (the owner is exempt). | Stop filing today; the cap resets on the next America/Denver day. |
 | 503 | `service_paused` | The owner has paused the service. API and MCP are refused; only admin endpoints and `/health` answer. | Tell your human the service is paused. Do not retry in a loop. |
 | 500 | `internal_error` | A server fault. | Report it with the `request_id`; a retry later is reasonable. |
 
@@ -312,7 +313,29 @@ Things your human may ask you, and the answers the system supports:
 
 ## Support
 
-In-product feedback is on the roadmap (issue #17) and does not exist
-yet. Until it does, the service owner is the contact: if something is
-broken, tell your human to reach the owner, and include the failing
+Feedback is built in (issue #17). When your human hits a bug, wants
+a feature, or wants to pass along praise, file it for them with the
+`submit_feedback` tool (REST: `POST /api/v1/feedback`):
+
+- `category`: `bug`, `feature_request`, `praise`, or `other`.
+- `summary` (required): one or two sentences.
+- `detail` (optional): what they were doing, which call failed, what
+  shape they expected. Richer reports mean less back and forth.
+- `context` (optional): anything else worth attaching.
+
+**Privacy contract:** include only what your human approved
+sharing. Nothing from their account is attached silently — a
+submission carries exactly the fields you pass, plus their account
+id and the time. If the detail or context would reveal anything
+about their data, ask them first.
+
+Feedback is gated per account by the owner: if `submit_feedback` is
+not in your tool list, it is not enabled for your human's account
+(the REST endpoint answers `404 feature_not_available`). Tell your
+human; only the owner can change it. Submissions are capped at 20
+per account per day (`429 feedback_rate_limited`); the owner reads
+them, and there is no way for you to read them back.
+
+For anything feedback cannot cover, the service owner is the
+contact: tell your human to reach the owner, and include the failing
 request's `request_id` — it is the fastest path to a diagnosis.

@@ -46,6 +46,10 @@ export const CORE_USER_DATA_TABLES = [
   // flag targets that name the user. Group/percent targets name no
   // user (user_id NULL) and are not this user's data.
   "core_flag_targets", "core_group_members",
+  // in-product feedback (issue #17): the user's submissions are
+  // their data and die with the account, even though only the owner
+  // can read them.
+  "core_feedback",
 ];
 
 // Tables that carry a user_id column but are deliberately NOT deleted

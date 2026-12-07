@@ -15,6 +15,7 @@ import {
 import { handleAdminInvitesApi } from "./invites.js";
 import { emailDeliveryConfigured } from "./magic-links.js";
 import { handleAdminFlagsApi } from "./flags.js";
+import { handleAdminFeedbackApi } from "./feedback.js";
 
 export function requireAdmin(user) {
   if (!isAdmin(user)) throw notFound("not_found", "not found");
@@ -42,6 +43,13 @@ export async function handleAdminApi(db, env, request, url, user, readJson) {
   if (url.pathname === "/api/v1/admin/flags" || url.pathname.startsWith("/api/v1/admin/flags/")
     || url.pathname === "/api/v1/admin/groups" || url.pathname.startsWith("/api/v1/admin/groups/")) {
     return handleAdminFlagsApi(db, env, request, url, user, readJson);
+  }
+
+  // In-product feedback (issue #17, core/feedback.js): the owner's
+  // read path for submissions. Readable regardless of the `feedback`
+  // flag — the flag gates submissions, never the owner's view.
+  if (url.pathname === "/api/v1/admin/feedback") {
+    return handleAdminFeedbackApi(db, request, url);
   }
 
   if (url.pathname === "/api/v1/admin/overview" && request.method === "GET") {

@@ -8,6 +8,9 @@
 //         (the caller's own API tokens: list / mint / revoke)
 //   Core: GET /api/v1/flags  (the caller's effective feature flags,
 //         core/flags.js, issue #22; administration is admin-only)
+//   Core: POST /api/v1/feedback + the submit_feedback MCP tool
+//         (core/feedback.js, issue #17; gated by the `feedback`
+//         feature flag, read by the owner under /api/v1/admin/*)
 //   Core: GET|DELETE /api/v1/account, GET /api/v1/account/sessions,
 //         DELETE /api/v1/account/sessions/<id>,
 //         POST /api/v1/account/sessions/revoke-all,
@@ -86,6 +89,7 @@ import { validateArgs } from "./core/validate.js";
 import { badRequest, errorResponse, jsonResponse, HttpError, notFound, unauthorized } from "./core/errors.js";
 import { Registry } from "./core/registry.js";
 import { effectiveFlags } from "./core/flags.js";
+import { SUBMIT_FEEDBACK_TOOL, feedbackEnabled, submitFeedback } from "./core/feedback.js";
 import { DATA_SCOPE, audienceIsResource, resourceFromEnv, scopeList } from "./core/resource.js";
 import { defineRoutes, describeRoutes, matchRoute } from "./core/routes.js";
 import { caloriesModule } from "./tools/calories/index.js";
@@ -374,6 +378,16 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
             key: m.key, name: m.name, implemented: m.implemented, enabled: enabled.has(m.key),
           })),
         });
+      } },
+    // In-product feedback (issue #17, core/feedback.js): a core
+    // feature, not a module — no enablement row, gated by the
+    // `feedback` feature flag inside submitFeedback (404
+    // feature_not_available while off for this user).
+    { method: "POST", path: "/api/v1/feedback", auth: DATA,
+      handler: async ({ request, user }) => {
+        const body = await readJson(request);
+        const { status, body: responseBody } = await submitFeedback(dataContext(user), body ?? {});
+        return jsonResponse(status, responseBody);
       } },
     // Module REST routes register through the same table, gated on the
     // module being enabled for this user.
@@ -915,9 +929,15 @@ async function handleMcp(ctx, request, obs) {
       return new Response(null, { status: 202 });
     case "ping":
       return reply({});
-    case "tools/list":
-      // Only this user's enabled modules contribute tools.
-      return reply({ tools: await registry.mcpToolsFor(ctx.db, ctx.user.id) });
+    case "tools/list": {
+      // Only this user's enabled modules contribute tools, plus the
+      // core submit_feedback tool (issue #17) while the `feedback`
+      // flag resolves on for this user; with the flag off the tool
+      // is not registered at all.
+      const tools = await registry.mcpToolsFor(ctx.db, ctx.user.id);
+      if (await feedbackEnabled(ctx.db, ctx.user.id)) tools.push(SUBMIT_FEEDBACK_TOOL.def);
+      return reply({ tools });
+    }
     case "tools/call": {
       const name = msg.params?.name;
       const args = msg.params?.arguments ?? {};
@@ -925,6 +945,43 @@ async function handleMcp(ctx, request, obs) {
       if (obs) {
         obs.name = typeof name === "string" ? name : "tools/call";
         obs.module = mod?.key ?? null;
+      }
+      // The core submit_feedback tool (issue #17) is not a module
+      // tool: it dispatches here while the `feedback` flag resolves
+      // on for this user, with the same schema enforcement and error
+      // shape as a module call. With the flag off it falls through to
+      // the unknown-tool error below, exactly like a tool that was
+      // never registered.
+      if (!mod && name === SUBMIT_FEEDBACK_TOOL.def.name
+        && await feedbackEnabled(ctx.db, ctx.user.id)) {
+        try {
+          validateArgs(SUBMIT_FEEDBACK_TOOL.def.inputSchema, args);
+        } catch (err) {
+          if (err instanceof HttpError && err.code === "validation_error") {
+            return rpcError(-32602, err.message);
+          }
+          throw err;
+        }
+        try {
+          const { body } = await SUBMIT_FEEDBACK_TOOL.handler(ctx, args);
+          return reply({ content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body });
+        } catch (err) {
+          if (err instanceof HttpError) {
+            const body = {
+              error: {
+                code: err.code,
+                message: err.message,
+                ...(obs ? { request_id: obs.requestId } : {}),
+              },
+            };
+            if (obs) {
+              obs.errorCode = err.code;
+              obs.errorMessage = err.message;
+            }
+            return reply({ content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, isError: true });
+          }
+          throw err;
+        }
       }
       if (!mod) return rpcError(-32602, `unknown tool: ${name}`);
       const enabled = await registry.enabledKeys(ctx.db, ctx.user.id);

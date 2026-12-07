@@ -1,7 +1,8 @@
 // GET /admin: the owner's observability page. Server-rendered in the
 // shared page shell (core/page-style.js): overview numbers, the 25
-// most recent errors, a 30-day usage table by module, and the
-// kill-switch settings with toggles.
+// most recent errors, a 30-day usage table by module, the 25 most
+// recent feedback submissions (issue #17), and the kill-switch
+// settings with toggles.
 //
 // Session-gated and admin-only: anyone else — signed out, or signed in
 // as a non-admin — gets a plain 404, exactly like the admin API.
@@ -14,6 +15,7 @@ import {
 } from "./observability.js";
 import { listInvites } from "./invites.js";
 import { listFlagsWithTargets, listGroupsWithMembers } from "./flags.js";
+import { listFeedback } from "./feedback.js";
 import { htmlPage, pageShell, scriptTag } from "./page-style.js";
 
 function notFoundPage() {
@@ -37,7 +39,7 @@ export async function handleAdminPage(db, request, env = {}) {
   const row = await first(db, "SELECT is_admin FROM core_users WHERE id = ?", resolved.user.id);
   if (!isAdmin(row)) return notFoundPage();
 
-  const [overview, errors, usage, settingsRaw, invites, flags, groups] = await Promise.all([
+  const [overview, errors, usage, settingsRaw, invites, flags, groups, feedback] = await Promise.all([
     getOverview(db),
     getRecentErrors(db, { sinceHours: 24 * 30, limit: 25 }),
     getUsage(db, 30),
@@ -45,6 +47,7 @@ export async function handleAdminPage(db, request, env = {}) {
     listInvites(db),
     listFlagsWithTargets(db),
     listGroupsWithMembers(db),
+    listFeedback(db, { limit: 25 }),
   ]);
   const settings = parseSettings(settingsRaw);
 
@@ -88,6 +91,22 @@ export async function handleAdminPage(db, request, env = {}) {
 <button type="button" data-invite-resend="${escapeHtml(inv.id)}">Resend</button>
 <button type="button" data-invite-revoke="${escapeHtml(inv.id)}">Revoke</button>
 </span>` : ""}</td>
+</tr>`).join("")}
+</tbody></table>`;
+
+  const feedbackRows = feedback.length === 0
+    ? `<p>No feedback yet.</p>`
+    : `<table>
+<thead><tr><th>When</th><th>From</th><th>Category</th>
+<th>Summary</th><th>Detail</th><th>Context</th></tr></thead>
+<tbody>${feedback.map((f) => `
+<tr>
+<td>${escapeHtml(f.created_at)}</td>
+<td>${escapeHtml(f.user_email ?? String(f.user_id))}</td>
+<td><span class="tag">${escapeHtml(f.category)}</span></td>
+<td>${escapeHtml(f.summary)}</td>
+<td>${f.detail ? escapeHtml(f.detail) : ""}</td>
+<td>${f.context ? escapeHtml(f.context) : ""}</td>
 </tr>`).join("")}
 </tbody></table>`;
 
@@ -201,6 +220,14 @@ ${errorRows}
 
 <h2>Usage by module (30 days)</h2>
 ${moduleRows}
+
+<h2>Feedback</h2>
+<p>Submissions filed by users' assistants
+(<code>submit_feedback</code> / <code>POST /api/v1/feedback</code>),
+newest first, the 25 most recent. The <code>feedback</code> flag
+below gates submissions; this list always shows what has arrived.
+The full list is at <code>GET /api/v1/admin/feedback</code>.</p>
+${feedbackRows}
 
 <h2>Invites</h2>
 <p>Invites always work, whether or not open signups are on. To go
