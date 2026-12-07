@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import { setup } from "./helpers.js";
 import { registry } from "../src/index.js";
 import { maintenanceModule } from "../src/tools/maintenance/index.js";
+import { stableStringify } from "../src/core/idempotency.js";
+import { sha256Hex } from "../src/core/auth.js";
 import { addDays, addMonths, denverDate } from "../src/core/time.js";
 import { all, first } from "../src/core/db.js";
 
@@ -413,10 +415,12 @@ test("one-offs: two concurrent completions — exactly one wins, the other is a 
   const asset = await makeAsset(client, tokens.a);
   const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
 
-  // Distinct idempotency keys (so neither request replays the other)
-  // and real async work in both lookups, so the two calls interleave:
-  // both can pass the already-completed read before either writes.
-  // The closes-exactly-once gate inside the batch is what decides.
+  // Distinct idempotency keys (so neither request replays the other).
+  // In practice the two calls serialize on the auth hash before
+  // either writes, so the loser is rejected by the already-completed
+  // read; the in-batch gate that decides a true interleave is pinned
+  // deterministically by the handler-level racing tests below. This
+  // test pins the API-level invariant: exactly one winner.
   const attempt = (title, performed_at, key) => client.req("POST", "/api/v1/maintenance/records", {
     token: tokens.a, body: { asset_id: asset.id, task_id: item.id, title, performed_at, idempotency_key: key },
   });
@@ -436,20 +440,17 @@ test("one-offs: two concurrent completions — exactly one wins, the other is a 
     "completed_at is the winner's performed date, never overwritten by the loser");
 });
 
-test("one-offs: a completion landing between the read and the write is a 400, not a second record", async () => {
-  const { client, tokens, db, users } = await setupMaint();
-  const asset = await makeAsset(client, tokens.a);
-  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
-
-  // Drive record_maintenance's handler with a db whose batch() first
-  // commits a competing completion (the race winner), then runs the
-  // handler's own batch — the lost-race interleaving two concurrent
-  // calls can produce, made deterministic. (Through the HTTP client
-  // the two calls serialize on the auth hash before either writes,
-  // so the interleaving cannot be forced from outside.)
-  const handler = maintenanceModule.mcpTools.find((t) => t.def.name === "record_maintenance").handler;
+// Drive record_maintenance's handler with a db whose batch() first
+// commits a competing completion of the item (the race winner,
+// performed 2026-12-18), then runs the handler's own batch — the
+// lost-race interleaving two concurrent calls can produce, made
+// deterministic. (Through the HTTP client the two calls serialize
+// on the auth hash before either writes, so the interleaving cannot
+// be forced from outside.) winnerIdem, when given, is the winner's
+// maint_idempotency row ({ key, hash, body }) for a same-key race.
+function racingDbFor(db, { userId, asset, item, winnerIdem = null }) {
   let raced = false;
-  const racingDb = {
+  return {
     ...db,
     batch: async (statements) => {
       if (!raced) {
@@ -461,13 +462,29 @@ test("one-offs: a completion landing between the read and the write is a 400, no
           `INSERT INTO maint_records (id, user_id, asset_id, task_id, title, performed_at, cost_cents,
              notes, created_at, updated_at, deleted_at)
            VALUES ('winner-record', ?, ?, ?, 'Winner', '2026-12-18', NULL, NULL, ?, ?, NULL)`,
-        ).bind(users.a.id, asset.id, item.id, "2026-12-18T00:00:00.000Z", "2026-12-18T00:00:00.000Z").run();
+        ).bind(userId, asset.id, item.id, "2026-12-18T00:00:00.000Z", "2026-12-18T00:00:00.000Z").run();
+        if (winnerIdem) {
+          await db.prepare(
+            `INSERT INTO maint_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
+             VALUES (?, 'create_record', ?, ?, 201, ?, '2026-12-18T00:00:00.000Z')`,
+          ).bind(userId, winnerIdem.key, winnerIdem.hash, JSON.stringify(winnerIdem.body)).run();
+        }
       }
       return db.batch(statements);
     },
   };
+}
+
+const recordHandler = maintenanceModule.mcpTools.find((t) => t.def.name === "record_maintenance").handler;
+
+test("one-offs: a completion landing between the read and the write is a 400, not a second record", async () => {
+  const { client, tokens, db, users } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
+
+  const racingDb = racingDbFor(db, { userId: users.a.id, asset, item });
   await assert.rejects(
-    handler({ db: racingDb, user: users.a }, {
+    recordHandler({ db: racingDb, user: users.a }, {
       asset_id: asset.id, task_id: item.id, title: "Loser", performed_at: "2026-12-19",
     }),
     (err) => err.status === 400 && err.code === "validation_error",
@@ -477,6 +494,83 @@ test("one-offs: a completion landing between the read and the write is a 400, no
   assert.equal(records[0].id, "winner-record");
   const row = await first(db, "SELECT completed_at FROM maint_tasks WHERE id = ?", item.id);
   assert.equal(row.completed_at, "2026-12-18", "the winner's completion was not overwritten");
+});
+
+test("one-offs: a keyed completion losing the race stores no idempotency row", async () => {
+  const { client, tokens, db, users } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
+
+  const racingDb = racingDbFor(db, { userId: users.a.id, asset, item });
+  await assert.rejects(
+    recordHandler({ db: racingDb, user: users.a }, {
+      asset_id: asset.id, task_id: item.id, title: "Loser", performed_at: "2026-12-19",
+      idempotency_key: "k-loser",
+    }),
+    (err) => err.status === 400 && err.code === "validation_error",
+  );
+  // The gated idempotency insert wrote nothing for the loser: an
+  // ungated one would leave a replayable 201 for a record that was
+  // never written, and a retry with this key would replay a phantom.
+  const idem = await all(db, "SELECT * FROM maint_idempotency WHERE idem_key = 'k-loser'");
+  assert.deepEqual(idem, []);
+  const records = await all(db, "SELECT * FROM maint_records WHERE task_id = ?", item.id);
+  assert.equal(records.length, 1, "only the winner's record exists");
+});
+
+test("one-offs: a same-key completion losing the race replays the winner, not a 400", async () => {
+  const { client, tokens, db, users } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
+
+  // The winner used the same key and payload (a racing retry of the
+  // same request), so its stored response is this call's replay.
+  const args = {
+    asset_id: asset.id, task_id: item.id, title: "Same job", performed_at: "2026-12-19",
+    idempotency_key: "k-race",
+  };
+  const payload = { ...args };
+  delete payload.idempotency_key;
+  const winnerBody = {
+    record: {
+      id: "winner-record", asset_id: asset.id, task_id: item.id, title: "Same job",
+      performed_at: "2026-12-18", cost_cents: null, notes: null,
+      created_at: "2026-12-18T00:00:00.000Z", updated_at: "2026-12-18T00:00:00.000Z", deleted_at: null,
+    },
+    task: { id: item.id, completed_at: "2026-12-18" },
+    idempotent_replay: false,
+  };
+  const racingDb = racingDbFor(db, {
+    userId: users.a.id, asset, item,
+    winnerIdem: { key: "k-race", hash: await sha256Hex(stableStringify(payload)), body: winnerBody },
+  });
+  const res = await recordHandler({ db: racingDb, user: users.a }, args);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.idempotent_replay, true);
+  assert.equal(res.body.record.id, "winner-record");
+  const records = await all(db, "SELECT * FROM maint_records WHERE task_id = ?", item.id);
+  assert.equal(records.length, 1, "the replay wrote no second record");
+});
+
+test("one-offs: a keyed completion repeated after the fact replays, not a 400", async () => {
+  const { client, tokens } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
+
+  const body = {
+    asset_id: asset.id, task_id: item.id, title: "Replace exhaust pipe",
+    performed_at: "2026-12-18", idempotency_key: "seq-1",
+  };
+  const firstTry = await client.req("POST", "/api/v1/maintenance/records", { token: tokens.a, body });
+  assert.equal(firstTry.status, 201);
+  const replay = await client.req("POST", "/api/v1/maintenance/records", { token: tokens.a, body });
+  assert.equal(replay.status, 200, "the same key and payload replay the original response");
+  assert.equal(replay.json.idempotent_replay, true);
+  assert.equal(replay.json.record.id, firstTry.json.record.id);
+
+  const maint = await client.req("GET", `/api/v1/maintenance/assets/${asset.id}/maintenance`, { token: tokens.a });
+  assert.equal(maint.json.records.length, 1, "the replay wrote no second record");
+  assert.equal(maint.json.tasks[0].completed_at, "2026-12-18");
 });
 
 test("one-offs: title and next_due are editable; conversion either direction is a 400; delete works", async () => {
