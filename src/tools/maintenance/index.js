@@ -393,41 +393,92 @@ async function createRecord(ctx, args = {}) {
     updated_at: now,
     deleted_at: null,
   };
-  const statements = [
-    db.prepare(
-      `INSERT INTO maint_records (id, user_id, asset_id, task_id, title, performed_at, cost_cents,
-         notes, created_at, updated_at, deleted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-    ).bind(record.id, user.id, record.asset_id, record.task_id, record.title, record.performed_at,
-      record.cost_cents, record.notes, record.created_at, record.updated_at),
-  ];
 
   // Completing a task updates it in the same atomic write (A6, #59):
   // a recurring schedule advances from the performed date; a one-off
   // item closes instead — completed_at is set and next_due is left
   // exactly where it was, so no new due date is generated (#174).
+  const isOneOff = task !== null && task.interval_value === null;
   let updatedTask = null;
   if (task) {
-    if (task.interval_value === null) {
+    updatedTask = isOneOff
+      ? maintTaskFromRow({ ...task, last_completed_date: performedAt, completed_at: performedAt, updated_at: now })
+      : maintTaskFromRow({
+        ...task,
+        last_completed_date: performedAt,
+        next_due: addInterval(performedAt, task.interval_value, task.interval_unit),
+        updated_at: now,
+      });
+  }
+  const body = { record, task: updatedTask, idempotent_replay: false };
+
+  let statements;
+  if (isOneOff) {
+    // Closes-exactly-once, enforced inside the batch rather than by
+    // the read above (which two concurrent calls could both pass):
+    // the record insert and the idempotency record are gated on the
+    // item still being open when the batch runs, and the closing
+    // update is conditional on the same fact. The gated inserts run
+    // first, while the pre-update state is what the gate must see.
+    // A call that loses the race writes nothing at all; the caller
+    // detects that below and answers as the sequential path would.
+    const gate = "EXISTS (SELECT 1 FROM maint_tasks WHERE id = ? AND user_id = ? AND completed_at IS NULL)";
+    statements = [
+      db.prepare(
+        `INSERT INTO maint_records (id, user_id, asset_id, task_id, title, performed_at, cost_cents,
+           notes, created_at, updated_at, deleted_at)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL WHERE ${gate}`,
+      ).bind(record.id, user.id, record.asset_id, record.task_id, record.title, record.performed_at,
+        record.cost_cents, record.notes, record.created_at, record.updated_at, task.id, user.id),
+    ];
+    if (args.idempotency_key) {
+      // The idempotency statement, gated the same way: an ungated one
+      // would store a replayable 201 for a request that lost the race
+      // and wrote no record.
       statements.push(db.prepare(
-        `UPDATE maint_tasks SET last_completed_date = ?, completed_at = ?, updated_at = ?
-         WHERE id = ? AND user_id = ?`,
-      ).bind(performedAt, performedAt, now, task.id, user.id));
-      updatedTask = maintTaskFromRow({ ...task, last_completed_date: performedAt, completed_at: performedAt, updated_at: now });
-    } else {
-      const nextDue = addInterval(performedAt, task.interval_value, task.interval_unit);
+        `INSERT INTO maint_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
+         SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${gate}`,
+      ).bind(user.id, "create_record", args.idempotency_key, idem?.hash, 201, JSON.stringify(body),
+        new Date().toISOString(), task.id, user.id));
+    }
+    statements.push(db.prepare(
+      `UPDATE maint_tasks SET last_completed_date = ?, completed_at = ?, updated_at = ?
+       WHERE id = ? AND user_id = ? AND completed_at IS NULL`,
+    ).bind(performedAt, performedAt, now, task.id, user.id));
+  } else {
+    statements = [
+      db.prepare(
+        `INSERT INTO maint_records (id, user_id, asset_id, task_id, title, performed_at, cost_cents,
+           notes, created_at, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      ).bind(record.id, user.id, record.asset_id, record.task_id, record.title, record.performed_at,
+        record.cost_cents, record.notes, record.created_at, record.updated_at),
+    ];
+    if (task) {
       statements.push(db.prepare(
         `UPDATE maint_tasks SET last_completed_date = ?, next_due = ?, updated_at = ?
          WHERE id = ? AND user_id = ?`,
-      ).bind(performedAt, nextDue, now, task.id, user.id));
-      updatedTask = maintTaskFromRow({ ...task, last_completed_date: performedAt, next_due: nextDue, updated_at: now });
+      ).bind(performedAt, updatedTask.next_due, now, task.id, user.id));
     }
+    statements.push(idempotency.statement(db, user.id, "create_record", args.idempotency_key, idem?.hash, 201, body));
   }
 
-  const body = { record, task: updatedTask, idempotent_replay: false };
-  statements.push(idempotency.statement(db, user.id, "create_record", args.idempotency_key, idem?.hash, 201, body));
   const replay = await idempotency.commit(db, statements, idem?.claim);
   if (replay) return replay;
+
+  if (isOneOff) {
+    // A lost race committed as a no-op above: the record is absent.
+    // Answer as the sequential already-completed path does — or, when
+    // the winner was this same key and payload, with its replay.
+    const written = await first(db, "SELECT id FROM maint_records WHERE id = ? AND user_id = ?", record.id, user.id);
+    if (!written) {
+      if (idem?.claim) {
+        const again = await idempotency.lookup(db, user.id, "create_record", args.idempotency_key, payload);
+        if (again?.replay) return again.replay;
+      }
+      throw badRequest("this one-off item is already completed");
+    }
+  }
   return { status: 201, body };
 }
 

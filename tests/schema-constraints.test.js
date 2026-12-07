@@ -13,6 +13,12 @@
 //  2. Enforcement: on a fully migrated database, out-of-range enum
 //     and percent inserts fail at the database level, not just in
 //     the API's JS validation.
+//
+// The same two halves are repeated for migration 0022 (#174), which
+// rebuilds maint_tasks again to make the interval pair nullable and
+// add completed_at: survival of pre-0022 rows (again including the
+// referencing maint_records row), and DB-level enforcement of the
+// both-or-neither interval pair.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -228,5 +234,102 @@ test("0018 enforcement: out-of-range enum and percent inserts fail at the databa
   await run(db,
     `INSERT INTO core_flag_targets (flag_id, target_type, user_id, group_id, percent, enabled, created_at)
      VALUES (101, 'user', 1, NULL, NULL, 1, ?)`, TS);
+  db.close();
+});
+
+// ---------- migration 0022 (#174): maint_tasks one-offs ----------
+
+const ONE_OFF_MIGRATION = "0022_maintenance_one_offs.sql";
+
+// A migrations dir holding every real migration EXCEPT 0022, so the
+// test can build a genuinely pre-0022 database (0018 applied, in
+// production order) and then apply 0022 to it.
+async function preOneOffDir(t) {
+  const dir = await mkdtemp(join(tmpdir(), "uinta-174-migrations-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const files = (await readdir(REAL_MIGRATIONS)).filter((f) => f.endsWith(".sql")).sort();
+  assert.ok(files.includes(ONE_OFF_MIGRATION), "test expects 0022 to exist in the repo");
+  for (const f of files) {
+    if (f !== ONE_OFF_MIGRATION) await copyFile(join(REAL_MIGRATIONS, f), join(dir, f));
+  }
+  return dir;
+}
+
+test("0022 survival: pre-0022 rows, the referencing record, and indexes survive the rebuild", async (t) => {
+  const dir = await preOneOffDir(t);
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, dir);
+
+  await run(db, "INSERT INTO core_users (id, name, email, created_at) VALUES (1, 'Tyler', NULL, ?)", TS);
+  await run(db,
+    "INSERT INTO maint_assets (id, user_id, name, type, details, created_at, updated_at, deleted_at) VALUES ('a1', 1, 'Furnace', 'home', NULL, ?, ?, NULL)", TS, TS);
+  await run(db,
+    `INSERT INTO maint_tasks (id, user_id, asset_id, title, interval_value, interval_unit,
+       last_completed_date, next_due, created_at, updated_at, deleted_at)
+     VALUES ('mt1', 1, 'a1', 'Replace filter', 3, 'month', '2026-11-01', '2027-02-01', ?, ?, NULL)`, TS, TS);
+  // A soft-deleted schedule must survive too.
+  await run(db,
+    `INSERT INTO maint_tasks (id, user_id, asset_id, title, interval_value, interval_unit,
+       last_completed_date, next_due, created_at, updated_at, deleted_at)
+     VALUES ('mt2', 1, 'a1', 'Old schedule', 1, 'year', NULL, '2026-06-01', ?, ?, ?)`, TS, TS, TS);
+  // The FK-critical row: references the maint_tasks row being rebuilt.
+  await run(db,
+    `INSERT INTO maint_records (id, user_id, asset_id, task_id, title, performed_at,
+       cost_cents, notes, created_at, updated_at, deleted_at)
+     VALUES ('r1', 1, 'a1', 'mt1', 'Replaced filter', '2026-11-01', 1200, NULL, ?, ?, NULL)`, TS, TS);
+
+  // Sanity: the pre-migration schema really has no completed_at, so
+  // the assertions below measure the migration, not the fixture.
+  const beforeCols = (await all(db, "PRAGMA table_info(maint_tasks)")).map((c) => c.name);
+  assert.ok(!beforeCols.includes("completed_at"));
+
+  await copyFile(join(REAL_MIGRATIONS, ONE_OFF_MIGRATION), join(dir, ONE_OFF_MIGRATION));
+  await applyMigrations(db, dir);
+
+  // Every row survives with values intact; completed_at starts NULL.
+  assert.equal((await first(db, "SELECT COUNT(*) AS n FROM maint_tasks")).n, 2);
+  assert.equal((await first(db, "SELECT COUNT(*) AS n FROM maint_records")).n, 1);
+  const task = await first(db, "SELECT * FROM maint_tasks WHERE id = 'mt1'");
+  assert.equal(task.interval_value, 3);
+  assert.equal(task.interval_unit, "month");
+  assert.equal(task.next_due, "2027-02-01");
+  assert.equal(task.completed_at, null);
+  const gone = await first(db, "SELECT deleted_at FROM maint_tasks WHERE id = 'mt2'");
+  assert.equal(gone.deleted_at, TS, "the soft-deleted row survives as soft-deleted");
+
+  // The child row still joins to the rebuilt parent, and SQLite's
+  // own FK audit is clean after the hold-table rebuild.
+  const joined = await first(db,
+    "SELECT mt.title AS title FROM maint_records r JOIN maint_tasks mt ON mt.id = r.task_id WHERE r.id = 'r1'");
+  assert.equal(joined.title, "Replace filter");
+  assert.deepEqual(await all(db, "PRAGMA foreign_key_check"), []);
+
+  // Indexes are recreated under their original names.
+  const idx = new Set((await all(db, "SELECT name FROM sqlite_master WHERE type = 'index'")).map((r) => r.name));
+  for (const name of ["idx_maint_tasks_user_asset", "idx_maint_tasks_user_due", "idx_maint_records_user_asset"]) {
+    assert.ok(idx.has(name), `index ${name} recreated`);
+  }
+  db.close();
+});
+
+test("0022 enforcement: the interval pair is both-or-neither at the database level", async () => {
+  const db = createLocalDb(":memory:");
+  await applyMigrations(db, REAL_MIGRATIONS);
+  await run(db, "INSERT INTO core_users (id, name, email, created_at) VALUES (1, 'Tyler', NULL, ?)", TS);
+  await run(db,
+    "INSERT INTO maint_assets (id, user_id, name, type, details, created_at, updated_at, deleted_at) VALUES ('a1', 1, 'Furnace', 'home', NULL, ?, ?, NULL)", TS, TS);
+
+  const taskSql =
+    `INSERT INTO maint_tasks (id, user_id, asset_id, title, interval_value, interval_unit,
+       next_due, created_at, updated_at)
+     VALUES (?, 1, 'a1', 'x', ?, ?, '2027-01-01', ?, ?)`;
+  // A one-off (both NULL) and a schedule (both set) are accepted.
+  await run(db, taskSql, "ok1", null, null, TS, TS);
+  await run(db, taskSql, "ok2", 6, "month", TS, TS);
+  // Exactly one of the pair fails the pair CHECK.
+  await assert.rejects(run(db, taskSql, "x1", 6, null, TS, TS), /CHECK constraint failed/);
+  await assert.rejects(run(db, taskSql, "x2", null, "month", TS, TS), /CHECK constraint failed/);
+  // An out-of-range unit still fails, with or without a value beside it.
+  await assert.rejects(run(db, taskSql, "x3", 2, "fortnight", TS, TS), /CHECK constraint failed/);
   db.close();
 });

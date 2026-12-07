@@ -2,10 +2,11 @@
 // next_due semantics (Pineapple's), get_due bucketing, mileage rules,
 // cascade soft deletes, idempotency, and registry gating.
 
-import { test } from "node:test";
+import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import { setup } from "./helpers.js";
 import { registry } from "../src/index.js";
+import { maintenanceModule } from "../src/tools/maintenance/index.js";
 import { addDays, addMonths, denverDate } from "../src/core/time.js";
 import { all, first } from "../src/core/db.js";
 
@@ -291,27 +292,35 @@ test("records: a task from a different asset is a 404; bad cost/date are 400s", 
 
 test("one-offs: create with no interval; null interval shape; due date from first_due_date or today", async () => {
   const { client, tokens } = await setupMaint();
-  const asset = await makeAsset(client, tokens.a);
-  const dated = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
-  assert.equal(dated.interval_value, null);
-  assert.equal(dated.interval_unit, null);
-  assert.equal(dated.next_due, "2026-12-20");
-  assert.equal(dated.completed_at, null);
-  assert.equal(dated.last_completed_date, null);
+  // Frozen Date (observability.test.js pattern): the test and the
+  // handlers must agree on "today" (Denver) even if the run
+  // crosses midnight between the two reads.
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    const asset = await makeAsset(client, tokens.a);
+    const dated = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
+    assert.equal(dated.interval_value, null);
+    assert.equal(dated.interval_unit, null);
+    assert.equal(dated.next_due, "2026-12-20");
+    assert.equal(dated.completed_at, null);
+    assert.equal(dated.last_completed_date, null);
 
-  const undated = await makeOneOff(client, tokens.a, asset.id, { title: "Touch up paint" });
-  assert.equal(undated.next_due, denverDate(), "no due date given: due today (Denver)");
+    const undated = await makeOneOff(client, tokens.a, asset.id, { title: "Touch up paint" });
+    assert.equal(undated.next_due, denverDate(), "no due date given: due today (Denver)");
 
-  const past = await makeOneOff(client, tokens.a, asset.id, { title: "Fix gate hinge", first_due_date: "2020-01-15" });
-  assert.equal(past.next_due, "2020-01-15", "a past due date is allowed, for already-due work");
+    const past = await makeOneOff(client, tokens.a, asset.id, { title: "Fix gate hinge", first_due_date: "2020-01-15" });
+    assert.equal(past.next_due, "2020-01-15", "a past due date is allowed, for already-due work");
 
-  // Explicit nulls are the same as omitting the pair.
-  const nulled = await makeOneOff(client, tokens.a, asset.id, {
-    title: "Seal driveway", interval_value: null, interval_unit: null, first_due_date: "2027-03-01",
-  });
-  assert.equal(nulled.interval_value, null);
-  assert.equal(nulled.interval_unit, null);
-  assert.equal(nulled.next_due, "2027-03-01");
+    // Explicit nulls are the same as omitting the pair.
+    const nulled = await makeOneOff(client, tokens.a, asset.id, {
+      title: "Seal driveway", interval_value: null, interval_unit: null, first_due_date: "2027-03-01",
+    });
+    assert.equal(nulled.interval_value, null);
+    assert.equal(nulled.interval_unit, null);
+    assert.equal(nulled.next_due, "2027-03-01");
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test("one-offs: exactly one of the interval pair is a 400", async () => {
@@ -331,43 +340,51 @@ test("one-offs: exactly one of the interval pair is a 400", async () => {
 
 test("one-offs: acceptance — due view shows it, recording completes it, history keeps the record", async () => {
   const { client, tokens } = await setupMaint();
-  const asset = await makeAsset(client, tokens.a);
-  const today = denverDate();
-  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: today });
-  const overdueItem = await makeOneOff(client, tokens.a, asset.id, {
-    title: "Patch roof vent", first_due_date: addDays(today, -1),
-  });
+  // Frozen Date (observability.test.js pattern): the test and the
+  // handlers must agree on "today" (Denver) even if the run
+  // crosses midnight between the two reads.
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    const asset = await makeAsset(client, tokens.a);
+    const today = denverDate();
+    const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: today });
+    const overdueItem = await makeOneOff(client, tokens.a, asset.id, {
+      title: "Patch roof vent", first_due_date: addDays(today, -1),
+    });
 
-  const dueBefore = await client.req("GET", "/api/v1/maintenance/due", { token: tokens.a });
-  assert.deepEqual(dueBefore.json.overdue.map((t) => t.id), [overdueItem.id]);
-  assert.deepEqual(dueBefore.json.next_30_days.map((t) => t.id), [item.id]);
-  assert.equal(dueBefore.json.next_30_days[0].interval_value, null, "a one-off is told apart by its null interval");
-  assert.equal(dueBefore.json.next_30_days[0].asset_name, "Truck");
+    const dueBefore = await client.req("GET", "/api/v1/maintenance/due", { token: tokens.a });
+    assert.deepEqual(dueBefore.json.overdue.map((t) => t.id), [overdueItem.id]);
+    assert.deepEqual(dueBefore.json.next_30_days.map((t) => t.id), [item.id]);
+    assert.equal(dueBefore.json.next_30_days[0].interval_value, null, "a one-off is told apart by its null interval");
+    assert.equal(dueBefore.json.next_30_days[0].asset_name, "Truck");
 
-  const rec = await client.req("POST", "/api/v1/maintenance/records", {
-    token: tokens.a,
-    body: {
-      asset_id: asset.id, task_id: item.id, title: "Replace exhaust pipe",
-      performed_at: "2026-12-10", cost_cents: 45000, notes: "Pipe and muffler",
-    },
-  });
-  assert.equal(rec.status, 201);
-  assert.equal(rec.json.record.task_id, item.id);
-  assert.equal(rec.json.task.completed_at, "2026-12-10");
-  assert.equal(rec.json.task.last_completed_date, "2026-12-10");
-  assert.equal(rec.json.task.next_due, today, "completion does not move or regenerate the due date");
-  assert.equal(rec.json.task.interval_value, null);
+    const rec = await client.req("POST", "/api/v1/maintenance/records", {
+      token: tokens.a,
+      body: {
+        asset_id: asset.id, task_id: item.id, title: "Replace exhaust pipe",
+        performed_at: "2026-12-10", cost_cents: 45000, notes: "Pipe and muffler",
+      },
+    });
+    assert.equal(rec.status, 201);
+    assert.equal(rec.json.record.task_id, item.id);
+    assert.equal(rec.json.task.completed_at, "2026-12-10");
+    assert.equal(rec.json.task.last_completed_date, "2026-12-10");
+    assert.equal(rec.json.task.next_due, today, "completion does not move or regenerate the due date");
+    assert.equal(rec.json.task.interval_value, null);
 
-  const dueAfter = await client.req("GET", "/api/v1/maintenance/due", { token: tokens.a });
-  assert.deepEqual(dueAfter.json.next_30_days, [], "completed one-off leaves the due view");
-  assert.deepEqual(dueAfter.json.overdue.map((t) => t.id), [overdueItem.id], "the still-open one-off remains due");
+    const dueAfter = await client.req("GET", "/api/v1/maintenance/due", { token: tokens.a });
+    assert.deepEqual(dueAfter.json.next_30_days, [], "completed one-off leaves the due view");
+    assert.deepEqual(dueAfter.json.overdue.map((t) => t.id), [overdueItem.id], "the still-open one-off remains due");
 
-  const maint = await client.req("GET", `/api/v1/maintenance/assets/${asset.id}/maintenance`, { token: tokens.a });
-  const done = maint.json.tasks.find((t) => t.id === item.id);
-  assert.ok(done, "completed one-off stays in the asset view");
-  assert.equal(done.completed_at, "2026-12-10");
-  assert.deepEqual(maint.json.records.map((r) => r.id), [rec.json.record.id],
-    "the record stays in the asset's history, linked to the item");
+    const maint = await client.req("GET", `/api/v1/maintenance/assets/${asset.id}/maintenance`, { token: tokens.a });
+    const done = maint.json.tasks.find((t) => t.id === item.id);
+    assert.ok(done, "completed one-off stays in the asset view");
+    assert.equal(done.completed_at, "2026-12-10");
+    assert.deepEqual(maint.json.records.map((r) => r.id), [rec.json.record.id],
+      "the record stays in the asset's history, linked to the item");
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test("one-offs: recording against a completed one-off is a 400 and writes nothing", async () => {
@@ -389,6 +406,77 @@ test("one-offs: recording against a completed one-off is a 400 and writes nothin
   const maint = await client.req("GET", `/api/v1/maintenance/assets/${asset.id}/maintenance`, { token: tokens.a });
   assert.equal(maint.json.records.length, 1, "the rejected record was not written");
   assert.equal(maint.json.tasks[0].completed_at, "2026-12-18", "the first completion stands");
+});
+
+test("one-offs: two concurrent completions — exactly one wins, the other is a 400", async () => {
+  const { client, tokens } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
+
+  // Distinct idempotency keys (so neither request replays the other)
+  // and real async work in both lookups, so the two calls interleave:
+  // both can pass the already-completed read before either writes.
+  // The closes-exactly-once gate inside the batch is what decides.
+  const attempt = (title, performed_at, key) => client.req("POST", "/api/v1/maintenance/records", {
+    token: tokens.a, body: { asset_id: asset.id, task_id: item.id, title, performed_at, idempotency_key: key },
+  });
+  const [r1, r2] = await Promise.all([
+    attempt("First crew", "2026-12-18", "race-1"),
+    attempt("Second crew", "2026-12-19", "race-2"),
+  ]);
+  assert.deepEqual([r1.status, r2.status].sort(), [201, 400], "exactly one completion is accepted");
+  const loser = r1.status === 400 ? r1 : r2;
+  assert.equal(loser.json.error.code, "validation_error");
+  const winner = r1.status === 201 ? r1 : r2;
+
+  const maint = await client.req("GET", `/api/v1/maintenance/assets/${asset.id}/maintenance`, { token: tokens.a });
+  assert.equal(maint.json.records.length, 1, "only the winner's record was written");
+  assert.equal(maint.json.records[0].id, winner.json.record.id);
+  assert.equal(maint.json.tasks[0].completed_at, winner.json.record.performed_at,
+    "completed_at is the winner's performed date, never overwritten by the loser");
+});
+
+test("one-offs: a completion landing between the read and the write is a 400, not a second record", async () => {
+  const { client, tokens, db, users } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
+
+  // Drive record_maintenance's handler with a db whose batch() first
+  // commits a competing completion (the race winner), then runs the
+  // handler's own batch — the lost-race interleaving two concurrent
+  // calls can produce, made deterministic. (Through the HTTP client
+  // the two calls serialize on the auth hash before either writes,
+  // so the interleaving cannot be forced from outside.)
+  const handler = maintenanceModule.mcpTools.find((t) => t.def.name === "record_maintenance").handler;
+  let raced = false;
+  const racingDb = {
+    ...db,
+    batch: async (statements) => {
+      if (!raced) {
+        raced = true;
+        await db.prepare(
+          "UPDATE maint_tasks SET last_completed_date = '2026-12-18', completed_at = '2026-12-18' WHERE id = ?",
+        ).bind(item.id).run();
+        await db.prepare(
+          `INSERT INTO maint_records (id, user_id, asset_id, task_id, title, performed_at, cost_cents,
+             notes, created_at, updated_at, deleted_at)
+           VALUES ('winner-record', ?, ?, ?, 'Winner', '2026-12-18', NULL, NULL, ?, ?, NULL)`,
+        ).bind(users.a.id, asset.id, item.id, "2026-12-18T00:00:00.000Z", "2026-12-18T00:00:00.000Z").run();
+      }
+      return db.batch(statements);
+    },
+  };
+  await assert.rejects(
+    handler({ db: racingDb, user: users.a }, {
+      asset_id: asset.id, task_id: item.id, title: "Loser", performed_at: "2026-12-19",
+    }),
+    (err) => err.status === 400 && err.code === "validation_error",
+  );
+  const records = await all(db, "SELECT * FROM maint_records WHERE task_id = ?", item.id);
+  assert.equal(records.length, 1, "only the winner's record exists");
+  assert.equal(records[0].id, "winner-record");
+  const row = await first(db, "SELECT completed_at FROM maint_tasks WHERE id = ?", item.id);
+  assert.equal(row.completed_at, "2026-12-18", "the winner's completion was not overwritten");
 });
 
 test("one-offs: title and next_due are editable; conversion either direction is a 400; delete works", async () => {
@@ -487,19 +575,27 @@ test("one-offs: MCP parity — create, complete, and pair validation match REST"
 
 test("due: bucketing against the Denver date, items carry asset name", async () => {
   const { client, tokens } = await setupMaint();
-  const asset = await makeAsset(client, tokens.a);
-  const today = denverDate();
-  await makeTask(client, tokens.a, asset.id, { title: "Overdue", first_due_date: addDays(today, -1) });
-  await makeTask(client, tokens.a, asset.id, { title: "Today", first_due_date: today });
-  await makeTask(client, tokens.a, asset.id, { title: "In 30", first_due_date: addDays(today, 30) });
-  await makeTask(client, tokens.a, asset.id, { title: "In 31", first_due_date: addDays(today, 31) });
+  // Frozen Date (observability.test.js pattern): the test and the
+  // handlers must agree on "today" (Denver) even if the run
+  // crosses midnight between the two reads.
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    const asset = await makeAsset(client, tokens.a);
+    const today = denverDate();
+    await makeTask(client, tokens.a, asset.id, { title: "Overdue", first_due_date: addDays(today, -1) });
+    await makeTask(client, tokens.a, asset.id, { title: "Today", first_due_date: today });
+    await makeTask(client, tokens.a, asset.id, { title: "In 30", first_due_date: addDays(today, 30) });
+    await makeTask(client, tokens.a, asset.id, { title: "In 31", first_due_date: addDays(today, 31) });
 
-  const r = await client.req("GET", "/api/v1/maintenance/due", { token: tokens.a });
-  assert.equal(r.status, 200);
-  assert.deepEqual(r.json.overdue.map((t) => t.title), ["Overdue"]);
-  assert.deepEqual(r.json.next_30_days.map((t) => t.title), ["Today", "In 30"]);
-  assert.equal(r.json.overdue[0].asset_id, asset.id);
-  assert.equal(r.json.overdue[0].asset_name, "Truck");
+    const r = await client.req("GET", "/api/v1/maintenance/due", { token: tokens.a });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.overdue.map((t) => t.title), ["Overdue"]);
+    assert.deepEqual(r.json.next_30_days.map((t) => t.title), ["Today", "In 30"]);
+    assert.equal(r.json.overdue[0].asset_id, asset.id);
+    assert.equal(r.json.overdue[0].asset_name, "Truck");
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 // ---------- mileage ----------
