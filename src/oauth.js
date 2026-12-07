@@ -43,6 +43,7 @@
 // `next` continuation, landing back here after the email round trip.
 
 import { isCrossOrigin } from "./core/origin.js";
+import { allowFormRedirectTo } from "./core/security-headers.js";
 import { OAuthProvider, AuthorizationError, CimdFetchError, OAuthError } from "@cloudflare/workers-oauth-provider";
 import { createApp, insufficientScopeChallenge, registry } from "./app.js";
 import { DATA_SCOPE, RESOURCE, SCOPES_SUPPORTED, resourceFromEnv, scopeList } from "./core/resource.js";
@@ -240,10 +241,15 @@ async function handleAuthorizeShow(request, env, helpers) {
     .map((key) => registry.get(key)?.name ?? key);
   const tx = await helpers.beginConsent(authRequest);
   tx.headers.set("content-type", "text/html; charset=utf-8");
-  return new Response(consentPageHtml(details, tx.handle, resolved.user, enabledNames), {
+  const page = new Response(consentPageHtml(details, tx.handle, resolved.user, enabledNames), {
     status: 200,
     headers: tx.headers,
   });
+  // Approve and Deny both answer 302 to the client's redirect URI, and
+  // Chromium enforces form-action on that redirect: without this the
+  // browser blocks it and a CLI client (Codex's loopback callback)
+  // never hears back. See core/security-headers.js.
+  return allowFormRedirectTo(page, details.redirectUri);
 }
 
 async function handleAuthorizeDecision(request, env, helpers) {

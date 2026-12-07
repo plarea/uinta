@@ -44,6 +44,81 @@ export const SECURITY_HEADERS = {
   "x-frame-options": "DENY",
 };
 
+// ---------- consent page: the redirect target joins form-action ----------
+//
+// Chromium-based browsers (and Safari) apply `form-action` to the
+// redirects that follow a form submission, not only to the form's own
+// URL. The consent page's POST answers `302` to the client's redirect
+// URI (the OAuth callback: https://client.example/..., or a loopback
+// listener such as http://127.0.0.1:1455/... for CLIs like Codex), so
+// with a bare `form-action 'self'` the browser silently refuses to
+// follow it: the user clicks Approve, nothing happens, and the client
+// never receives its code. Firefox does not enforce this, which is why
+// the failure is browser-dependent.
+//
+// The fix keeps the policy as tight as it can be: ONLY the consent page
+// (GET /oauth/authorize, 200) names ONE extra origin in form-action —
+// the redirect URI the provider already validated against the
+// client's registration — and every other response keeps the bare
+// policy. src/oauth.js marks the consent response with the redirect URI
+// via allowFormRedirectTo(); this wrapper turns the mark into a CSP
+// source and always strips it, so it never reaches a client.
+
+const REDIRECT_MARK = "x-toolbox-form-action-uri";
+
+// The CSP source expression that lets a form submission redirect to
+// `uri`: its exact origin (so a loopback port is pinned). Only http(s)
+// is ever named: the provider accepts only https, or http on a loopback
+// host, as a client redirect URI (private-use schemes such as myapp://
+// need its allowPrivateUseRedirectUris option, which this deployment
+// does not set; tests/security-headers.test.js pins that). Everything
+// else, javascript:/data: included, gets null: the page then keeps the
+// bare policy and the redirect is blocked, which fails closed.
+//
+// Known gap: an IPv6 literal (http://[::1]:PORT/...) also gets null.
+// The CSP host-source grammar has no IPv6 syntax, and Chromium discards
+// such a source (verified in a browser: the redirect stays blocked), so
+// naming it would only look like a fix. A client that registers an
+// IPv6-loopback redirect URI still cannot complete consent in Chromium;
+// the IPv4 and localhost forms (what Codex and other CLIs use) work.
+export function formActionSourceFor(uri) {
+  let url;
+  try {
+    url = new URL(String(uri));
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.hostname.startsWith("[")) return null; // IPv6 literal: see above
+  // url.origin is scheme://host[:port], already normalized (lowercase,
+  // IDN as punycode). The WHATWG parser accepts `*` in a host and the
+  // provider accepts `https://*/cb` as a redirect URI, which CSP would
+  // read as a WILDCARD host-source (every https origin), so the host is
+  // held to plain hostname/IPv4 characters: nothing that could end the
+  // directive, add a keyword or widen the match gets through.
+  return /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?$/.test(url.origin) ? url.origin : null;
+}
+
+// Mark a response with the redirect URI its form will be sent to.
+// Mutates and returns `response` (the consent response is ours).
+export function allowFormRedirectTo(response, redirectUri) {
+  response.headers.set(REDIRECT_MARK, String(redirectUri));
+  return response;
+}
+
+function isConsentPage(request, response) {
+  if (request.method !== "GET" || response.status !== 200) return false;
+  return new URL(request.url).pathname === "/oauth/authorize";
+}
+
+function contentSecurityPolicyFor(request, response) {
+  const mark = response.headers.get(REDIRECT_MARK);
+  if (!mark || !isConsentPage(request, response)) return CONTENT_SECURITY_POLICY;
+  const source = formActionSourceFor(mark);
+  if (!source) return CONTENT_SECURITY_POLICY;
+  return CONTENT_SECURITY_POLICY.replace("form-action 'self'", `form-action 'self' ${source}`);
+}
+
 const INVITE_PATH = /^\/invite\/[^/]+/;
 
 // The two confirmation pages that carry a token in the URL and post a
@@ -79,6 +154,8 @@ export function withSecurityHeaders(request, response) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(name, value);
   }
+  headers.set("content-security-policy", contentSecurityPolicyFor(request, response));
+  headers.delete(REDIRECT_MARK); // internal; never sent to a client
   if (mayUseSameOriginReferrer(request, response)) headers.set("referrer-policy", "same-origin");
   if (isNoStoreRequest(request)) {
     headers.set("cache-control", "no-store");

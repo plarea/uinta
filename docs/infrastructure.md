@@ -283,24 +283,33 @@ production data and no production secrets.
   production template never contains it, and the production render
   runs with `--forbid=TEST_OUTBOX`. Without the var the route 404s and
   nothing is stored.
-- **Settings.** A fresh database seeds `signups_enabled=true`, and the
-  deploy job re-asserts it on every deploy so it is deterministic, not
-  dashboard residue.
+- **Settings.** A fresh database is invite-only (`signups_enabled`
+  defaults to false, #47); staging opens it with
+  `scripts/staging-settings.sql`, which the deploy job re-asserts on
+  every deploy so it is deterministic, not dashboard residue.
 - **Smoke suite** (`scripts/smoke.mjs`, `npm run smoke`): zero
   dependencies, env `SMOKE_BASE_URL` (default the staging URL) and
   optional `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`, sent on
   every request when set. It covers health, docs, the full magic-link
-  login via the outbox, token minting, module enablement, one
+  login via the outbox, token minting, the OAuth consent redirect (the
+  consent page's CSP `form-action` must allow the redirect an Approve
+  to a loopback client, or a Deny to an https client, sends: browsers
+  block it otherwise and a CLI such as Codex never hears back), module
+  enablement, one
   create-and-read-back per module, MCP initialize/tools/list/call, and
   negative auth checks. Everything it creates is named with the run id
-  and cleaned up best-effort. Each run logs in as a unique-per-run
+  and cleaned up best-effort (except the two OAuth client registrations
+  the consent step makes: the provider has no HTTP deregistration, so
+  those accumulate, like the per-run accounts). Each run logs in as a unique-per-run
   account (`smoke+gha-<run>-<attempt>@toolbox.txe.app` in CI): magic
   links are rate-limited to 5 per email per hour on the exact address,
   so the earlier fixed smoke account capped the suite at about five
   runs an hour and a burst of merges blocked its own promotion gate
   (issue #117). A `SMOKE_EMAIL` env var overrides the address for
   deliberate manual runs. To run it locally, start `npm run dev:full` with
-  `TEST_OUTBOX=1` (and a fresh `TOOLBOX_DB`), then `npm run smoke` with
+  `TEST_OUTBOX=1` (and a fresh `TOOLBOX_DB`, with
+  `scripts/staging-settings.sql` applied: a fresh database is
+  invite-only), then `npm run smoke` with
   `SMOKE_BASE_URL` pointing at it (see the header of
   `scripts/smoke.mjs`).
 

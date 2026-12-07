@@ -28,6 +28,7 @@ merging auth- or pipeline-touching changes:
 ```sh
 rm -f /tmp/toolbox-full.db
 TOOLBOX_DB=/tmp/toolbox-full.db TEST_OUTBOX=1 PORT=8791 npm run dev:full &
+sleep 2; sqlite3 /tmp/toolbox-full.db < scripts/staging-settings.sql   # signups are closed on a fresh DB
 SMOKE_BASE_URL=http://localhost:8791 npm run smoke
 ```
 

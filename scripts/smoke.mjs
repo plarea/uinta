@@ -5,8 +5,10 @@
 // https://staging.toolbox.txe.app) and exercises the production code
 // paths end to end: health, the docs surfaces, the REAL magic-link
 // login flow (via the TEST_OUTBOX test outbox — no auth bypass, no
-// test-only login), token minting, one write+read per module, the MCP
-// surface, and two negative auth checks. Fixed assertions only; a
+// test-only login), token minting, the OAuth consent redirect (the
+// page's CSP must let the browser follow Approve/Deny to a loopback or
+// https client), one write+read per module, the MCP surface, and two
+// negative auth checks. Fixed assertions only; a
 // failing step exits non-zero with the step named. This suite is the
 // promotion gate: the deploy pipeline runs it after deploy-staging
 // and production is deployed only when it passes.
@@ -46,6 +48,7 @@
 // Deploy 47430010112 passed every local check and failed hosted.
 //   rm -f /tmp/toolbox-full.db
 //   TOOLBOX_DB=/tmp/toolbox-full.db TEST_OUTBOX=1 PORT=8791 npm run dev:full &
+//   sleep 2; sqlite3 /tmp/toolbox-full.db < scripts/staging-settings.sql
 //   SMOKE_BASE_URL=http://localhost:8791 npm run smoke
 
 const BASE = (process.env.SMOKE_BASE_URL ?? "https://staging.toolbox.txe.app").replace(/\/+$/, "");
@@ -207,6 +210,115 @@ step("mint a tb_ token via the account API", async () => {
     `token mint: got ${r.status} ${JSON.stringify(r.json)}`);
   apiToken = r.json.token;
   created.tokenId = r.json.id;
+});
+
+// ---- OAuth consent: the browser must be able to follow Approve/Deny ----
+//
+// Regression gate for "I click Approve and the CLI never hears back"
+// (Codex and any loopback-callback client). The consent decision POST
+// answers 302 to the client's redirect URI, and Chromium-based browsers
+// enforce the consent page's `form-action` on that redirect: with a bare
+// `form-action 'self'` the browser silently refuses to follow it. Node's
+// fetch cannot enforce CSP, so this step applies the browser's rule
+// itself: the redirect target must be allowed by the form-action
+// directive of the consent page's own Content-Security-Policy. It runs
+// the real flow (register, sign-in session, consent page, decision POST)
+// for both a loopback client (the Codex shape; approve) and an https
+// client (the Claude shape; deny), so Approve and Deny are both covered.
+// tests/security-headers.test.js pins the same rule in the unit suite;
+// this is the check that runs against the deployed entry.
+//
+// Cleanup: the grant the approve leaves behind is revoked through the
+// account API, but the two dynamically registered clients are NOT
+// removed: the provider has no HTTP deregistration endpoint
+// (deleteClient exists only on env.OAUTH_PROVIDER inside the Worker).
+// They carry no grant, so this is two small KV records per run, an
+// accepted cost like the per-run smoke accounts.
+
+// Whether `csp`'s form-action allows a form submission (and the
+// redirect after it) to reach `target`. No form-action directive means
+// the page is not restricted (form-action does not fall back to
+// default-src). Source forms handled: 'self', scheme-source (`myapp:`),
+// `*`, and scheme://host[:port]; anything else fails closed.
+function cspAllowsFormTarget(csp, target, selfOrigin) {
+  const directive = (csp ?? "").split(";").map((d) => d.trim())
+    .find((d) => d.toLowerCase().startsWith("form-action "));
+  if (!directive) return true;
+  const t = new URL(target);
+  return directive.split(/\s+/).slice(1).some((raw) => {
+    const src = raw.toLowerCase();
+    if (src === "'self'") return t.origin === selfOrigin;
+    if (src === "*") return ["http:", "https:"].includes(t.protocol);
+    if (/^[a-z][a-z0-9+.-]*:$/.test(src)) return t.protocol === src;
+    try { return new URL(src).origin === t.origin; } catch { return false; }
+  });
+}
+
+async function consentRoundTrip({ redirectUri, decision, label }) {
+  const reg = await request("POST", "/oauth/register", {
+    body: {
+      client_name: `smoke-${RUN_ID}-${label}`,
+      redirect_uris: [redirectUri],
+      grant_types: ["authorization_code"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    },
+  });
+  assert(reg.status === 201 && reg.json?.client_id, `${label}: client registration: got ${reg.status} ${reg.text.slice(0, 200)}`);
+  const verifier = `smoke-verifier-${RUN_ID}-${"v".repeat(30)}`;
+  const challenge = Buffer.from(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)),
+  ).toString("base64url");
+  const authorize = new URLSearchParams({
+    response_type: "code", client_id: reg.json.client_id, redirect_uri: redirectUri,
+    scope: "toolbox", state: `smoke-${label}`, code_challenge: challenge, code_challenge_method: "S256",
+  });
+  const page = await request("GET", `/oauth/authorize?${authorize}`, { cookie: sessionCookie });
+  assert(page.status === 200, `${label}: consent page: got ${page.status}`);
+  const handle = /name="handle" value="([^"]+)"/.exec(page.text)?.[1];
+  assert(handle, `${label}: consent page carries no transaction handle`);
+  const csp = page.headers.get("content-security-policy");
+  const selfOrigin = new URL(BASE).origin;
+  assert(cspAllowsFormTarget(csp, redirectUri, selfOrigin),
+    `${label}: the consent page's CSP (${csp}) does not allow its form to redirect to ${redirectUri}; `
+    + "browsers would silently block Approve/Deny and the client would never get its answer");
+
+  const consentCookie = page.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+  const form = new URLSearchParams({ handle, decision });
+  if (decision === "approve") form.append("scope", "toolbox");
+  const res = await fetch(`${BASE}/oauth/authorize`, {
+    method: "POST",
+    headers: { ...accessHeaders, "content-type": "application/x-www-form-urlencoded", cookie: `${sessionCookie}; ${consentCookie}` },
+    body: form.toString(),
+    redirect: "manual",
+    signal: AbortSignal.timeout(20000),
+  });
+  assert(res.status === 302, `${label}: ${decision} decision: got ${res.status}`);
+  const location = res.headers.get("location") ?? "";
+  assert(location.startsWith(redirectUri), `${label}: ${decision} redirects to the client, got ${location.slice(0, 80)}`);
+  const back = new URL(location);
+  if (decision === "approve") assert(back.searchParams.get("code"), `${label}: approve redirect carries no code`);
+  else assert(back.searchParams.get("error") === "access_denied", `${label}: deny redirect is not access_denied`);
+  // The redirect the browser will actually follow, under the page's policy.
+  assert(cspAllowsFormTarget(csp, location, selfOrigin), `${label}: the ${decision} redirect is outside the page's form-action`);
+}
+
+step("OAuth consent: Approve (loopback client) and Deny (https client) redirects are allowed by the page's CSP", async () => {
+  try {
+    await consentRoundTrip({ redirectUri: "http://127.0.0.1:1455/auth/callback", decision: "approve", label: "loopback" });
+    await consentRoundTrip({ redirectUri: "https://client.example.com/oauth/callback", decision: "deny", label: "https" });
+  } finally {
+    // Best effort: the approve above left one grant for this run's account.
+    try {
+      const h = { cookie: sessionCookie, headers: { "X-Toolbox-Page": "1" } };
+      const list = await request("GET", "/api/v1/account/connections", h);
+      for (const c of list.json?.connections ?? []) {
+        if (String(c.client_name ?? "").startsWith(`smoke-${RUN_ID}-`)) {
+          await request("DELETE", `/api/v1/account/connections/${encodeURIComponent(c.id)}`, h);
+        }
+      }
+    } catch { /* cleanup never masks the step's result */ }
+  }
 });
 
 step("modules: list, enable tasks + maintenance", async () => {

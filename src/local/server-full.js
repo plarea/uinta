@@ -21,6 +21,8 @@
 // now apply on every start, #92):
 //   rm -f /tmp/toolbox-full.db
 //   TOOLBOX_DB=/tmp/toolbox-full.db TEST_OUTBOX=1 PORT=8791 npm run dev:full
+//   sqlite3 /tmp/toolbox-full.db < scripts/staging-settings.sql  (signups are
+//     closed on a fresh DB; staging opens them the same way, #47)
 //   SMOKE_BASE_URL=http://localhost:8791 npm run smoke
 
 import { register } from "node:module";
