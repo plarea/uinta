@@ -199,6 +199,14 @@ export async function listFeedback(db, page = {}, { category = null } = {}) {
   }));
 }
 
+// The total number of submissions ever received — the /admin rail
+// badge count, where listFeedback's page cap must not read as the
+// total.
+export async function countFeedback(db) {
+  const row = await first(db, "SELECT COUNT(*) AS n FROM core_feedback");
+  return row?.n ?? 0;
+}
+
 // Dispatch for /api/v1/admin/feedback. The caller (core/admin.js)
 // has already applied requireAdmin.
 export async function handleAdminFeedbackApi(db, request, url) {

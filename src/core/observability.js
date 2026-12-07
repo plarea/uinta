@@ -289,6 +289,20 @@ export async function getRecentErrors(db, { sinceHours = 24, name = null, userId
   return all(db, sql, ...args);
 }
 
+// The total behind getRecentErrors: the same window and error
+// predicate with no LIMIT, for callers (the /admin rail badge) that
+// show a count rather than the capped row list.
+export async function countRecentErrors(db, { sinceHours = 24, name = null, userId = null } = {}) {
+  const since = new Date(Date.now() - sinceHours * 60 * 60 * 1000).toISOString();
+  let sql = `SELECT COUNT(*) AS n FROM core_request_log WHERE ts >= ? AND ${ERROR_PREDICATE}`;
+  /** @type {Array<string | number>} */
+  const args = [since];
+  if (name) { sql += " AND name = ?"; args.push(name); }
+  if (userId !== null && userId !== undefined) { sql += " AND user_id = ?"; args.push(userId); }
+  const row = await first(db, sql, ...args);
+  return row?.n ?? 0;
+}
+
 // Usage for the last `days` Denver days (including today): per-day
 // totals from core_usage_daily plus today's live log rows, and
 // per-module / per-name breakdowns over the whole window.

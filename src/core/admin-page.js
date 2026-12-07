@@ -11,11 +11,11 @@ import { emailDeliveryConfigured, escapeHtml } from "./magic-links.js";
 import { resolveSession } from "./sessions.js";
 import { first } from "./db.js";
 import {
-  getOverview, getRecentErrors, getSettings, getUsage, isAdmin, parseSettings,
+  countRecentErrors, getOverview, getRecentErrors, getSettings, getUsage, isAdmin, parseSettings,
 } from "./observability.js";
 import { listInvites } from "./invites.js";
 import { listFlagsWithTargets, listGroupsWithMembers } from "./flags.js";
-import { listFeedback } from "./feedback.js";
+import { countFeedback, listFeedback } from "./feedback.js";
 import { htmlPage, pageShell, scriptTag } from "./page-style.js";
 
 function notFoundPage() {
@@ -39,15 +39,17 @@ export async function handleAdminPage(db, request, env = {}) {
   const row = await first(db, "SELECT is_admin FROM core_users WHERE id = ?", resolved.user.id);
   if (!isAdmin(row)) return notFoundPage();
 
-  const [overview, errors, usage, settingsRaw, invites, flags, groups, feedback] = await Promise.all([
+  const [overview, errors, errorCount, usage, settingsRaw, invites, flags, groups, feedback, feedbackCount] = await Promise.all([
     getOverview(db),
     getRecentErrors(db, { sinceHours: 24 * 30, limit: 25 }),
+    countRecentErrors(db, { sinceHours: 24 * 30 }),
     getUsage(db, 30),
     getSettings(db),
     listInvites(db),
     listFlagsWithTargets(db),
     listGroupsWithMembers(db),
     listFeedback(db, { limit: 25 }),
+    countFeedback(db),
   ]);
   const settings = parseSettings(settingsRaw);
   const serviceStatus =
@@ -208,13 +210,15 @@ ${g.members.length === 0
     content: `
 <h1>Toolbox admin</h1>
 <p>Signed in as <strong>${escapeHtml(resolved.user.email ?? resolved.user.name ?? "")}</strong>.</p>
+${emailDeliveryConfigured(env) ? "" : `<p class="notice" data-email-not-configured><strong>Email delivery not configured.</strong>
+The EMAIL send_email binding is missing, so sign-in and invite emails are not being sent.</p>`}
 
 <div class="admin-layout">
 <aside class="admin-rail">
 <nav aria-label="Admin sections">
 <a class="admin-nav-item" href="#overview" data-admin-nav="overview" aria-current="true"><span>Overview</span></a>
-<a class="admin-nav-item" href="#errors" data-admin-nav="errors"><span>Errors</span><span class="tag admin-badge" data-admin-badge="errors">${errors.length}</span></a>
-<a class="admin-nav-item" href="#feedback" data-admin-nav="feedback"><span>Feedback</span><span class="tag admin-badge" data-admin-badge="feedback">${feedback.length}</span></a>
+<a class="admin-nav-item" href="#errors" data-admin-nav="errors"><span>Errors</span><span class="tag admin-badge" data-admin-badge="errors">${errorCount}</span></a>
+<a class="admin-nav-item" href="#feedback" data-admin-nav="feedback"><span>Feedback</span><span class="tag admin-badge" data-admin-badge="feedback">${feedbackCount}</span></a>
 <a class="admin-nav-item" href="#invites" data-admin-nav="invites"><span>Invites</span></a>
 <a class="admin-nav-item" href="#flags" data-admin-nav="flags"><span>Flags</span></a>
 <a class="admin-nav-item" href="#settings" data-admin-nav="settings"><span>Settings</span></a>
@@ -225,8 +229,6 @@ ${g.members.length === 0
 <div class="admin-panels">
 <section class="admin-panel" data-admin-panel="overview">
 <h2>Overview</h2>
-${emailDeliveryConfigured(env) ? "" : `<p class="notice" data-email-not-configured><strong>Email delivery not configured.</strong>
-The EMAIL send_email binding is missing, so sign-in and invite emails are not being sent.</p>`}
 <div class="stats">
 ${statBlock("Today", overview.today)}
 ${statBlock("Last 7 days", overview.last_7d)}
@@ -255,8 +257,8 @@ ${feedbackRows}
 <section class="admin-panel" data-admin-panel="invites" hidden>
 <h2>Invites</h2>
 <p>Invites always work, whether or not open signups are on. To go
-invite-only, turn off <strong>Signups enabled</strong> in Settings
-below; pending invites keep working. Fully closed means signups off
+invite-only, turn off <strong>Signups enabled</strong> in the Settings
+panel; pending invites keep working. Fully closed means signups off
 and no pending invites.</p>
 <label class="field"><span>Email addresses (one per line, or comma-separated)</span>
 <textarea id="invite-emails" rows="5"></textarea></label>
