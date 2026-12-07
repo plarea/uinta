@@ -159,7 +159,11 @@ To-do lists and task tracking, with due-date views.
 #### maintenance — Maintenance
 
 Maintenance reminders for a home, vehicles, and equipment: assets,
-recurring tasks, completion records, and mileage readings.
+recurring tasks and one-off items, completion records, and mileage
+readings. A one-off item is created with no `interval_value` /
+`interval_unit` (both null in its shape): its `next_due` is its due
+date, and recording maintenance against it completes it
+(`completed_at` set, no new due date) instead of advancing a schedule.
 
 - MCP tools: `create_asset`, `list_assets`, `get_asset`,
   `update_asset`, `delete_asset`, `create_maintenance_task`,

@@ -754,10 +754,12 @@ today + 7). Each bucket is sorted by due date, then `position`, then
 ## Maintenance operations
 
 Module key `maintenance`. Assets (a home, a vehicle, equipment),
-recurring maintenance schedules on an asset, records of completed work,
-and odometer readings. Thirteen tools; each has a REST route with the
-identical name, arguments and return shape. Over REST the `{id}` below is
-the path segment; over MCP it is the `id` argument.
+maintenance items on an asset, records of completed work, and odometer
+readings. An item is either a **recurring schedule** (it has an
+interval) or a **one-off** (no interval: a single repair or service
+with a due date, completed once). Thirteen tools; each has a REST route
+with the identical name, arguments and return shape. Over REST the
+`{id}` below is the path segment; over MCP it is the `id` argument.
 
 ```ts
 type IntervalUnit = "day" | "week" | "month" | "year";
@@ -772,14 +774,15 @@ interface Asset {
   deleted_at: string | null;
 }
 
-interface MaintenanceTask {    // a recurring schedule
+interface MaintenanceTask {    // a schedule, or a one-off when the interval is null
   id: string;
   asset_id: string;
   title: string;               // 1-200 characters
-  interval_value: number;      // integer >= 1
-  interval_unit: IntervalUnit;
+  interval_value: number | null;      // integer >= 1; null = one-off
+  interval_unit: IntervalUnit | null; // null = one-off (always null together)
   last_completed_date: string | null; // YYYY-MM-DD
-  next_due: string;                   // YYYY-MM-DD
+  next_due: string;                   // YYYY-MM-DD; a one-off's due date
+  completed_at: string | null;        // YYYY-MM-DD a one-off was completed; null while open
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
@@ -789,7 +792,7 @@ interface MaintenanceTask {    // a recurring schedule
 interface ServiceRecord {      // completed work
   id: string;
   asset_id: string;
-  task_id: string | null;      // the schedule it completed, if any
+  task_id: string | null;      // the item it completed, if any
   title: string;
   performed_at: string;        // YYYY-MM-DD
   cost_cents: number | null;   // integer >= 0
@@ -940,13 +943,17 @@ unknown or foreign id).
 
 ### create_maintenance_task — `POST /api/v1/maintenance/tasks` · MCP `create_maintenance_task`
 
-Creates a recurring schedule. Request: `asset_id`, `title`,
-`interval_value` (integer >= 1) and `interval_unit` (all required);
+Creates a maintenance item. Request: `asset_id`, `title` (required);
+`interval_value` (integer >= 1) and `interval_unit` (an optional pair);
 `first_due_date`, `last_completed_date` (optional, `YYYY-MM-DD` or
-`null`); `idempotency_key` (optional). `next_due` is `first_due_date` if
-given (today or a past date is allowed, for work already due); else
+`null`); `idempotency_key` (optional). With both interval fields the
+item is a recurring schedule: `next_due` is `first_due_date` if given
+(today or a past date is allowed, for work already due); else
 `last_completed_date` plus the interval; else today (Denver) plus the
-interval. Response `201`: `{ "task": MaintenanceTask, "idempotent_replay": false }`.
+interval. With neither, the item is a **one-off**: `interval_value` and
+`interval_unit` are `null` in its shape, and `next_due` is
+`first_due_date` if given, else today (Denver). Giving exactly one of
+the pair is a `400 validation_error`. Response `201`: `{ "task": MaintenanceTask, "idempotent_replay": false }`.
 Unknown or foreign asset: `404 asset_not_found`.
 
 <!-- example: maintenance/create_maintenance_task.request -->
@@ -970,6 +977,7 @@ Unknown or foreign asset: `404 asset_not_found`.
     "interval_unit": "month",
     "last_completed_date": "2098-06-01",
     "next_due": "2098-12-01",
+    "completed_at": null,
     "created_at": "2026-12-05T19:39:02.629Z",
     "updated_at": "2026-12-05T19:39:02.629Z",
     "deleted_at": null
@@ -981,8 +989,11 @@ Unknown or foreign asset: `404 asset_not_found`.
 ### update_maintenance_task — `PATCH /api/v1/maintenance/tasks/{id}` · MCP `update_maintenance_task`
 
 Partial update of `title`, `interval_value`, `interval_unit`, `next_due`
-(`YYYY-MM-DD`). Setting `next_due` reschedules; changing the interval
-alone does **not** move an existing `next_due`. Response `200`:
+(`YYYY-MM-DD`). Setting `next_due` reschedules (for a one-off, it moves
+the due date); changing the interval alone does **not** move an existing
+`next_due`. An item cannot change kind: setting an interval on a
+one-off, or clearing a schedule's interval (both fields `null`, or
+exactly one of them), is a `400 validation_error`. Response `200`:
 `{ "task": MaintenanceTask }`. `404 maintenance_task_not_found`.
 
 <!-- example: maintenance/update_maintenance_task.request -->
@@ -1000,6 +1011,7 @@ alone does **not** move an existing `next_due`. Response `200`:
     "interval_unit": "month",
     "last_completed_date": "2098-06-01",
     "next_due": "2098-12-15",
+    "completed_at": null,
     "created_at": "2026-12-05T19:39:02.629Z",
     "updated_at": "2026-12-05T19:39:02.629Z",
     "deleted_at": null
@@ -1009,7 +1021,7 @@ alone does **not** move an existing `next_due`. Response `200`:
 
 ### delete_maintenance_task — `DELETE /api/v1/maintenance/tasks/{id}` · MCP `delete_maintenance_task { id }`
 
-Soft-deletes the schedule. Response `200`: `{ "deleted": MaintenanceTask }`.
+Soft-deletes the item (schedule or one-off). Response `200`: `{ "deleted": MaintenanceTask }`.
 `404 maintenance_task_not_found`.
 
 <!-- example: maintenance/delete_maintenance_task.response 200 -->
@@ -1023,6 +1035,7 @@ Soft-deletes the schedule. Response `200`: `{ "deleted": MaintenanceTask }`.
     "interval_unit": "month",
     "last_completed_date": "2098-12-10",
     "next_due": "2099-06-10",
+    "completed_at": null,
     "created_at": "2026-12-05T19:39:02.629Z",
     "updated_at": "2026-12-05T19:39:02.639Z",
     "deleted_at": "2026-12-05T19:39:02.639Z"
@@ -1032,10 +1045,11 @@ Soft-deletes the schedule. Response `200`: `{ "deleted": MaintenanceTask }`.
 
 ### get_asset_maintenance — `GET /api/v1/maintenance/assets/{id}/maintenance?limit=&cursor=` · MCP `get_asset_maintenance`
 
-An asset's schedules (by `next_due` ascending) and service records
-(newest `performed_at` first). Both lists share **one** pagination
-window (`limit`/`cursor`): `next_cursor` is non-null when either list
-filled its page. Response `200`:
+An asset's items (schedules and one-offs, by `next_due` ascending;
+completed one-offs are included, with `completed_at` set) and service
+records (newest `performed_at` first). Both lists share **one**
+pagination window (`limit`/`cursor`): `next_cursor` is non-null when
+either list filled its page. Response `200`:
 `{ "tasks": MaintenanceTask[], "records": ServiceRecord[], "next_cursor": string | null }`.
 `404 asset_not_found`.
 
@@ -1051,6 +1065,7 @@ filled its page. Response `200`:
       "interval_unit": "month",
       "last_completed_date": "2098-12-10",
       "next_due": "2099-06-10",
+      "completed_at": null,
       "created_at": "2026-12-05T19:39:02.629Z",
       "updated_at": "2026-12-05T19:39:02.630Z",
       "deleted_at": null
@@ -1079,14 +1094,18 @@ filled its page. Response `200`:
 Records completed work. Request: `asset_id`, `title`, `performed_at`
 (`YYYY-MM-DD`) required; `task_id` (optional, `null` allowed),
 `cost_cents` (optional integer >= 0), `notes` (optional),
-`idempotency_key` (optional). With `task_id`, the schedule advances in
-the same atomic write: `last_completed_date` becomes `performed_at` and
-`next_due` becomes `performed_at` plus the interval. The schedule must
-belong to the same asset, else `404 maintenance_task_not_found`.
-Response `201`:
+`idempotency_key` (optional). With `task_id` for a recurring schedule,
+the schedule advances in the same atomic write: `last_completed_date`
+becomes `performed_at` and `next_due` becomes `performed_at` plus the
+interval. With `task_id` for a one-off item, the item is **completed**
+instead: `completed_at` and `last_completed_date` become `performed_at`
+and `next_due` does not move — no new due date is generated, and the
+item leaves the due view. Recording against an already-completed
+one-off is a `400 validation_error`. The item must belong to the same
+asset, else `404 maintenance_task_not_found`. Response `201`:
 `{ "record": ServiceRecord, "task": MaintenanceTask | null, "idempotent_replay": false }`
-where `task` is the advanced schedule, or `null` when no `task_id` was
-given.
+where `task` is the advanced schedule or the completed one-off, or
+`null` when no `task_id` was given.
 
 <!-- example: maintenance/record_maintenance.request -->
 ```json
@@ -1122,6 +1141,7 @@ given.
     "interval_unit": "month",
     "last_completed_date": "2098-12-10",
     "next_due": "2099-06-10",
+    "completed_at": null,
     "created_at": "2026-12-05T19:39:02.629Z",
     "updated_at": "2026-12-05T19:39:02.630Z",
     "deleted_at": null
@@ -1132,11 +1152,12 @@ given.
 
 ### get_due_maintenance — `GET /api/v1/maintenance/due` · MCP `get_due_maintenance`
 
-No arguments, not paginated. Schedules across all of the caller's
-non-deleted assets, in two buckets by America/Denver day: `overdue`
-(`next_due` before today) and `next_30_days` (today up to and including
-today + 30). Each bucket is sorted by `next_due`, then creation. Every
-item also carries `asset_name`. Response `200`:
+No arguments, not paginated. Open items (schedules and one-offs that
+have not been completed) across all of the caller's non-deleted assets,
+in two buckets by America/Denver day: `overdue` (`next_due` before
+today) and `next_30_days` (today up to and including today + 30). Each
+bucket is sorted by `next_due`, then creation. Completed one-offs are
+excluded. Every item also carries `asset_name`. Response `200`:
 `{ "overdue": MaintenanceTask[], "next_30_days": MaintenanceTask[] }`.
 
 <!-- example: maintenance/get_due_maintenance.response 200 -->
@@ -1151,6 +1172,7 @@ item also carries `asset_name`. Response `200`:
       "interval_unit": "year",
       "last_completed_date": null,
       "next_due": "2000-01-01",
+      "completed_at": null,
       "created_at": "2026-12-05T19:39:13.689Z",
       "updated_at": "2026-12-05T19:39:13.689Z",
       "deleted_at": null,
@@ -1166,6 +1188,7 @@ item also carries `asset_name`. Response `200`:
       "interval_unit": "year",
       "last_completed_date": null,
       "next_due": "2026-12-15",
+      "completed_at": null,
       "created_at": "2026-12-05T19:39:13.690Z",
       "updated_at": "2026-12-05T19:39:13.690Z",
       "deleted_at": null,
@@ -1510,7 +1533,9 @@ Soft-deletes the note. Response `200`: `{ "deleted": Note }` with
    atomic write.
 10. Completing a schedule (`record_maintenance` with `task_id`) records
     the work and advances `last_completed_date` and `next_due` in one
-    atomic write, together with the idempotency record.
+    atomic write, together with the idempotency record. Completing a
+    one-off item the same way sets its `completed_at` instead and never
+    moves its `next_due`; a second completion is a `400`.
 11. A mileage `reading` lower than the asset's highest recorded reading
     is a `400`. `recorded_on` is not considered, so readings do not
     necessarily increase with `recorded_on`.

@@ -5,9 +5,12 @@
 // Agent-first reimplementation informed by Pineapple's domain model, NOT
 // a port: only Pineapple's due-date/interval semantics carry over
 // (first_due_date wins; otherwise last_completed + interval; otherwise
-// today + interval; recording work advances the schedule). Pineapple's
-// archive lifecycle, activity journal, notifications, and team machinery
-// stay behind; Toolbox uses soft deletes like its other modules.
+// today + interval; recording work advances the schedule). Items with
+// no interval are one-offs (#174): next_due is simply their due date,
+// and recording work against one completes it instead of advancing
+// it. Pineapple's archive lifecycle, activity journal, notifications,
+// and team machinery stay behind; Toolbox uses soft deletes like its
+// other modules.
 //
 // Patterns match calories/tasks exactly: every query scoped by user_id
 // with cross-tenant access returning 404, soft deletes via deleted_at,
@@ -66,6 +69,7 @@ function maintTaskFromRow(r) {
     interval_unit: r.interval_unit,
     last_completed_date: r.last_completed_date,
     next_due: r.next_due,
+    completed_at: r.completed_at,
     created_at: r.created_at,
     updated_at: r.updated_at,
     deleted_at: r.deleted_at,
@@ -209,7 +213,7 @@ async function deleteAsset(ctx, args = {}) {
   return { status: 200, body: { deleted: assetFromRow({ ...row, deleted_at: now, updated_at: now }) } };
 }
 
-// ---------- maintenance tasks (recurring schedules) ----------
+// ---------- maintenance tasks (recurring schedules and one-off items) ----------
 
 async function createMaintTask(ctx, args = {}) {
   const { db, user } = ctx;
@@ -220,18 +224,28 @@ async function createMaintTask(ctx, args = {}) {
 
   const asset = await getAssetRow(db, user.id, args.asset_id);
   const title = args.title;
-  const intervalValue = args.interval_value;
-  const intervalUnit = args.interval_unit;
+  // The interval is an optional pair (#174): both given makes a
+  // recurring schedule; neither (absent or null) makes a one-off item;
+  // exactly one is a validation error.
+  const intervalValue = args.interval_value ?? null;
+  const intervalUnit = args.interval_unit ?? null;
+  if ((intervalValue === null) !== (intervalUnit === null)) {
+    throw badRequest("interval_value and interval_unit must be given together, or both omitted for a one-off item");
+  }
   const firstDue = args.first_due_date ?? null;
   const lastCompleted = args.last_completed_date ?? null;
 
-  // Pineapple's next_due semantics: an explicit first due date wins (today
-  // or past allowed, for already-due work); else last completed + interval;
-  // else a full interval out from today (Denver).
-  const nextDue = firstDue
-    ?? (lastCompleted
-      ? addInterval(lastCompleted, intervalValue, intervalUnit)
-      : addInterval(denverDate(), intervalValue, intervalUnit));
+  // Pineapple's next_due semantics for a schedule: an explicit first due
+  // date wins (today or past allowed, for already-due work); else last
+  // completed + interval; else a full interval out from today (Denver).
+  // A one-off has no interval to derive from: its next_due is simply its
+  // due date, the first due date if given, else today (Denver).
+  const nextDue = intervalValue === null
+    ? (firstDue ?? denverDate())
+    : firstDue
+      ?? (lastCompleted
+        ? addInterval(lastCompleted, intervalValue, intervalUnit)
+        : addInterval(denverDate(), intervalValue, intervalUnit));
 
   const now = new Date().toISOString();
   const task = {
@@ -242,6 +256,7 @@ async function createMaintTask(ctx, args = {}) {
     interval_unit: intervalUnit,
     last_completed_date: lastCompleted,
     next_due: nextDue,
+    completed_at: null,
     created_at: now,
     updated_at: now,
     deleted_at: null,
@@ -250,10 +265,10 @@ async function createMaintTask(ctx, args = {}) {
   const replay = await idempotency.commit(db, [
     db.prepare(
       `INSERT INTO maint_tasks (id, user_id, asset_id, title, interval_value, interval_unit,
-         last_completed_date, next_due, created_at, updated_at, deleted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+         last_completed_date, next_due, completed_at, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
     ).bind(task.id, user.id, task.asset_id, task.title, task.interval_value, task.interval_unit,
-      task.last_completed_date, task.next_due, task.created_at, task.updated_at),
+      task.last_completed_date, task.next_due, task.completed_at, task.created_at, task.updated_at),
     idempotency.statement(db, user.id, "create_maintenance_task", args.idempotency_key, idem?.hash, 201, body),
   ], idem?.claim);
   if (replay) return replay;
@@ -272,6 +287,18 @@ async function updateMaintTask(ctx, args = {}) {
   if (has(args, "title")) next.title = args.title;
   if (has(args, "interval_value")) next.interval_value = args.interval_value;
   if (has(args, "interval_unit")) next.interval_unit = args.interval_unit;
+  // No silent conversion between one-off and recurring (#174): the
+  // resulting interval pair must be the same shape as the stored one —
+  // both set for a schedule, both null for a one-off, never mixed.
+  if ((next.interval_value === null) !== (next.interval_unit === null)) {
+    throw badRequest("interval_value and interval_unit must be set together");
+  }
+  if (row.interval_value === null && next.interval_value !== null) {
+    throw badRequest("a one-off item cannot be given an interval; create a recurring schedule instead");
+  }
+  if (row.interval_value !== null && next.interval_value === null) {
+    throw badRequest("a recurring schedule's interval cannot be cleared; delete it and create a one-off item instead");
+  }
   // Rescheduling is just setting next_due directly; changing the interval
   // alone does not move an existing next_due.
   if (has(args, "next_due")) next.next_due = args.next_due;
@@ -346,6 +373,11 @@ async function createRecord(ctx, args = {}) {
   if (args.task_id !== undefined && args.task_id !== null) {
     task = await getMaintTaskRow(db, user.id, args.task_id);
     if (task.asset_id !== asset.id) throw notFound("maintenance_task_not_found", "maintenance task not found");
+    // A one-off item closes exactly once (#174): a second record
+    // against it is a validation error, not a re-completion.
+    if (task.interval_value === null && task.completed_at !== null) {
+      throw badRequest("this one-off item is already completed");
+    }
   }
 
   const now = new Date().toISOString();
@@ -370,17 +402,26 @@ async function createRecord(ctx, args = {}) {
       record.cost_cents, record.notes, record.created_at, record.updated_at),
   ];
 
-  // Completing a task advances its schedule from the performed date;
-  // the record, the schedule advance, and the idempotency record
-  // commit together or not at all (A6, #59).
+  // Completing a task updates it in the same atomic write (A6, #59):
+  // a recurring schedule advances from the performed date; a one-off
+  // item closes instead — completed_at is set and next_due is left
+  // exactly where it was, so no new due date is generated (#174).
   let updatedTask = null;
   if (task) {
-    const nextDue = addInterval(performedAt, task.interval_value, task.interval_unit);
-    statements.push(db.prepare(
-      `UPDATE maint_tasks SET last_completed_date = ?, next_due = ?, updated_at = ?
-       WHERE id = ? AND user_id = ?`,
-    ).bind(performedAt, nextDue, now, task.id, user.id));
-    updatedTask = maintTaskFromRow({ ...task, last_completed_date: performedAt, next_due: nextDue, updated_at: now });
+    if (task.interval_value === null) {
+      statements.push(db.prepare(
+        `UPDATE maint_tasks SET last_completed_date = ?, completed_at = ?, updated_at = ?
+         WHERE id = ? AND user_id = ?`,
+      ).bind(performedAt, performedAt, now, task.id, user.id));
+      updatedTask = maintTaskFromRow({ ...task, last_completed_date: performedAt, completed_at: performedAt, updated_at: now });
+    } else {
+      const nextDue = addInterval(performedAt, task.interval_value, task.interval_unit);
+      statements.push(db.prepare(
+        `UPDATE maint_tasks SET last_completed_date = ?, next_due = ?, updated_at = ?
+         WHERE id = ? AND user_id = ?`,
+      ).bind(performedAt, nextDue, now, task.id, user.id));
+      updatedTask = maintTaskFromRow({ ...task, last_completed_date: performedAt, next_due: nextDue, updated_at: now });
+    }
   }
 
   const body = { record, task: updatedTask, idempotent_replay: false };
@@ -400,7 +441,8 @@ async function getDueMaintenance(ctx) {
     SELECT t.*, a.name AS asset_name
     FROM maint_tasks t
     JOIN maint_assets a ON a.id = t.asset_id
-    WHERE t.user_id = ? AND t.deleted_at IS NULL AND a.deleted_at IS NULL`;
+    WHERE t.user_id = ? AND t.deleted_at IS NULL AND a.deleted_at IS NULL
+      AND t.completed_at IS NULL`;
   const order = "ORDER BY t.next_due ASC, t.created_at ASC";
   const overdue = await all(db, `${base} AND t.next_due < ? ${order}`, user.id, today);
   const next30 = await all(db, `${base} AND t.next_due >= ? AND t.next_due <= ? ${order}`, user.id, today, in30);
@@ -536,19 +578,19 @@ const TOOLS = [
   {
     def: {
       name: "create_maintenance_task",
-      description: "Create a recurring maintenance schedule for an asset. next_due: first_due_date if given, else last_completed_date + interval, else today + interval.",
+      description: "Create a maintenance item for an asset. With interval_value and interval_unit (both required together) it is a recurring schedule: next_due is first_due_date if given, else last_completed_date + interval, else today + interval. With neither, it is a one-off item: next_due is first_due_date if given, else today.",
       inputSchema: {
         type: "object",
         properties: {
           idempotency_key: { type: "string", maxLength: 128 },
           asset_id: { type: "string", maxLength: 128 },
           title: { type: "string", minLength: 1, maxLength: 200 },
-          interval_value: { type: "integer", minimum: 1 },
-          interval_unit: { type: "string", enum: INTERVAL_UNITS },
+          interval_value: { type: ["integer", "null"], minimum: 1 },
+          interval_unit: { type: ["string", "null"], enum: [...INTERVAL_UNITS, null] },
           first_due_date: { type: ["string", "null"], format: "date" },
           last_completed_date: { type: ["string", "null"], format: "date" },
         },
-        required: ["asset_id", "title", "interval_value", "interval_unit"],
+        required: ["asset_id", "title"],
       },
     },
     handler: createMaintTask,
@@ -556,14 +598,14 @@ const TOOLS = [
   {
     def: {
       name: "update_maintenance_task",
-      description: "Partially update a maintenance schedule. Setting next_due reschedules it; changing the interval alone does not move next_due.",
+      description: "Partially update a maintenance item. Setting next_due reschedules it; changing the interval alone does not move next_due. An interval cannot be set on a one-off item or cleared from a recurring schedule.",
       inputSchema: {
         type: "object",
         properties: {
           id: { type: "string", maxLength: 128 },
           title: { type: "string", minLength: 1, maxLength: 200 },
-          interval_value: { type: "integer", minimum: 1 },
-          interval_unit: { type: "string", enum: INTERVAL_UNITS },
+          interval_value: { type: ["integer", "null"], minimum: 1 },
+          interval_unit: { type: ["string", "null"], enum: [...INTERVAL_UNITS, null] },
           next_due: { type: "string", format: "date" },
         },
         required: ["id"],
@@ -572,13 +614,13 @@ const TOOLS = [
     handler: updateMaintTask,
   },
   {
-    def: { name: "delete_maintenance_task", description: "Soft-delete a maintenance schedule by id.", inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] } },
+    def: { name: "delete_maintenance_task", description: "Soft-delete a maintenance item by id.", inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 } }, required: ["id"] } },
     handler: deleteMaintTask,
   },
   {
     def: {
       name: "get_asset_maintenance",
-      description: "An asset's maintenance schedules (by next due) and service records (newest first). Both lists share one pagination window (limit/cursor, see next_cursor).",
+      description: "An asset's maintenance items (schedules and one-offs, by next due; completed one-offs included with completed_at set) and service records (newest first). Both lists share one pagination window (limit/cursor, see next_cursor).",
       inputSchema: { type: "object", properties: { id: { type: "string", maxLength: 128 }, ...PAGE_SCHEMA_PROPS }, required: ["id"] },
     },
     handler: getAssetMaintenance,
@@ -586,7 +628,7 @@ const TOOLS = [
   {
     def: {
       name: "record_maintenance",
-      description: "Record completed work on an asset. With task_id, the schedule advances: last_completed = performed_at, next_due = performed_at + interval.",
+      description: "Record completed work on an asset. With task_id: a recurring schedule advances (last_completed = performed_at, next_due = performed_at + interval); a one-off item is completed instead (completed_at set, next_due unchanged) and cannot be recorded against again.",
       inputSchema: {
         type: "object",
         properties: {
@@ -604,7 +646,7 @@ const TOOLS = [
     handler: createRecord,
   },
   {
-    def: { name: "get_due_maintenance", description: "Maintenance schedules bucketed across all assets: overdue and due in the next 30 days (America/Denver). Items carry asset_id and asset_name.", inputSchema: { type: "object", properties: {} } },
+    def: { name: "get_due_maintenance", description: "Open maintenance items bucketed across all assets: overdue and due in the next 30 days (America/Denver). Schedules and open one-offs are included; completed one-offs are not. Items carry asset_id and asset_name.", inputSchema: { type: "object", properties: {} } },
     handler: getDueMaintenance,
   },
   {

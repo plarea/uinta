@@ -139,7 +139,7 @@ test("parity: maintenance violations reject identically on REST and MCP", async 
     },
     mcpName: "create_maintenance_task",
     mcpArgs: { asset_id: "a1", title: "Oil", interval_value: 6, interval_unit: "fortnight" },
-    message: "interval_unit must be one of day|week|month|year",
+    message: "interval_unit must be one of day|week|month|year|null",
   });
   await assertParity(client, tokens.a, {
     rest: {

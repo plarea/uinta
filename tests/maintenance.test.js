@@ -41,6 +41,14 @@ async function makeTask(client, token, assetId, body = {}) {
   return r.json.task;
 }
 
+async function makeOneOff(client, token, assetId, body = {}) {
+  const r = await client.req("POST", "/api/v1/maintenance/tasks", {
+    token, body: { asset_id: assetId, title: "Replace exhaust pipe", ...body },
+  });
+  assert.equal(r.status, 201);
+  return r.json.task;
+}
+
 // ---------- assets ----------
 
 test("assets: create with defaults, list, get, patch, delete (REST)", async () => {
@@ -277,6 +285,202 @@ test("records: a task from a different asset is a 404; bad cost/date are 400s", 
     });
     assert.equal(r.status, 400, JSON.stringify(body));
   }
+});
+
+// ---------- one-off items (#174) ----------
+
+test("one-offs: create with no interval; null interval shape; due date from first_due_date or today", async () => {
+  const { client, tokens } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const dated = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
+  assert.equal(dated.interval_value, null);
+  assert.equal(dated.interval_unit, null);
+  assert.equal(dated.next_due, "2026-12-20");
+  assert.equal(dated.completed_at, null);
+  assert.equal(dated.last_completed_date, null);
+
+  const undated = await makeOneOff(client, tokens.a, asset.id, { title: "Touch up paint" });
+  assert.equal(undated.next_due, denverDate(), "no due date given: due today (Denver)");
+
+  const past = await makeOneOff(client, tokens.a, asset.id, { title: "Fix gate hinge", first_due_date: "2020-01-15" });
+  assert.equal(past.next_due, "2020-01-15", "a past due date is allowed, for already-due work");
+
+  // Explicit nulls are the same as omitting the pair.
+  const nulled = await makeOneOff(client, tokens.a, asset.id, {
+    title: "Seal driveway", interval_value: null, interval_unit: null, first_due_date: "2027-03-01",
+  });
+  assert.equal(nulled.interval_value, null);
+  assert.equal(nulled.interval_unit, null);
+  assert.equal(nulled.next_due, "2027-03-01");
+});
+
+test("one-offs: exactly one of the interval pair is a 400", async () => {
+  const { client, tokens } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  for (const body of [
+    { interval_value: 6 }, { interval_unit: "month" },
+    { interval_value: 6, interval_unit: null }, { interval_value: null, interval_unit: "month" },
+  ]) {
+    const r = await client.req("POST", "/api/v1/maintenance/tasks", {
+      token: tokens.a, body: { asset_id: asset.id, title: "X", ...body },
+    });
+    assert.equal(r.status, 400, JSON.stringify(body));
+    assert.equal(r.json.error.code, "validation_error");
+  }
+});
+
+test("one-offs: acceptance — due view shows it, recording completes it, history keeps the record", async () => {
+  const { client, tokens } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const today = denverDate();
+  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: today });
+  const overdueItem = await makeOneOff(client, tokens.a, asset.id, {
+    title: "Patch roof vent", first_due_date: addDays(today, -1),
+  });
+
+  const dueBefore = await client.req("GET", "/api/v1/maintenance/due", { token: tokens.a });
+  assert.deepEqual(dueBefore.json.overdue.map((t) => t.id), [overdueItem.id]);
+  assert.deepEqual(dueBefore.json.next_30_days.map((t) => t.id), [item.id]);
+  assert.equal(dueBefore.json.next_30_days[0].interval_value, null, "a one-off is told apart by its null interval");
+  assert.equal(dueBefore.json.next_30_days[0].asset_name, "Truck");
+
+  const rec = await client.req("POST", "/api/v1/maintenance/records", {
+    token: tokens.a,
+    body: {
+      asset_id: asset.id, task_id: item.id, title: "Replace exhaust pipe",
+      performed_at: "2026-12-10", cost_cents: 45000, notes: "Pipe and muffler",
+    },
+  });
+  assert.equal(rec.status, 201);
+  assert.equal(rec.json.record.task_id, item.id);
+  assert.equal(rec.json.task.completed_at, "2026-12-10");
+  assert.equal(rec.json.task.last_completed_date, "2026-12-10");
+  assert.equal(rec.json.task.next_due, today, "completion does not move or regenerate the due date");
+  assert.equal(rec.json.task.interval_value, null);
+
+  const dueAfter = await client.req("GET", "/api/v1/maintenance/due", { token: tokens.a });
+  assert.deepEqual(dueAfter.json.next_30_days, [], "completed one-off leaves the due view");
+  assert.deepEqual(dueAfter.json.overdue.map((t) => t.id), [overdueItem.id], "the still-open one-off remains due");
+
+  const maint = await client.req("GET", `/api/v1/maintenance/assets/${asset.id}/maintenance`, { token: tokens.a });
+  const done = maint.json.tasks.find((t) => t.id === item.id);
+  assert.ok(done, "completed one-off stays in the asset view");
+  assert.equal(done.completed_at, "2026-12-10");
+  assert.deepEqual(maint.json.records.map((r) => r.id), [rec.json.record.id],
+    "the record stays in the asset's history, linked to the item");
+});
+
+test("one-offs: recording against a completed one-off is a 400 and writes nothing", async () => {
+  const { client, tokens } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
+
+  const first = await client.req("POST", "/api/v1/maintenance/records", {
+    token: tokens.a, body: { asset_id: asset.id, task_id: item.id, title: "Replace exhaust pipe", performed_at: "2026-12-18" },
+  });
+  assert.equal(first.status, 201);
+
+  const second = await client.req("POST", "/api/v1/maintenance/records", {
+    token: tokens.a, body: { asset_id: asset.id, task_id: item.id, title: "Replace exhaust pipe again", performed_at: "2026-12-19" },
+  });
+  assert.equal(second.status, 400);
+  assert.equal(second.json.error.code, "validation_error");
+
+  const maint = await client.req("GET", `/api/v1/maintenance/assets/${asset.id}/maintenance`, { token: tokens.a });
+  assert.equal(maint.json.records.length, 1, "the rejected record was not written");
+  assert.equal(maint.json.tasks[0].completed_at, "2026-12-18", "the first completion stands");
+});
+
+test("one-offs: title and next_due are editable; conversion either direction is a 400; delete works", async () => {
+  const { client, tokens } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: "2026-12-20" });
+
+  const p = await client.req("PATCH", `/api/v1/maintenance/tasks/${item.id}`, {
+    token: tokens.a, body: { title: "Replace exhaust pipe and muffler", next_due: "2027-01-10" },
+  });
+  assert.equal(p.status, 200);
+  assert.equal(p.json.task.title, "Replace exhaust pipe and muffler");
+  assert.equal(p.json.task.next_due, "2027-01-10");
+  assert.equal(p.json.task.interval_value, null);
+
+  const give = await client.req("PATCH", `/api/v1/maintenance/tasks/${item.id}`, {
+    token: tokens.a, body: { interval_value: 1, interval_unit: "year" },
+  });
+  assert.equal(give.status, 400, "a one-off cannot be given an interval");
+  assert.equal(give.json.error.code, "validation_error");
+
+  const sched = await makeTask(client, tokens.a, asset.id);
+  for (const body of [
+    { interval_value: null, interval_unit: null },
+    { interval_value: null },
+    { interval_unit: null },
+  ]) {
+    const r = await client.req("PATCH", `/api/v1/maintenance/tasks/${sched.id}`, { token: tokens.a, body });
+    assert.equal(r.status, 400, JSON.stringify(body));
+    assert.equal(r.json.error.code, "validation_error");
+  }
+  const maint = await client.req("GET", `/api/v1/maintenance/assets/${asset.id}/maintenance`, { token: tokens.a });
+  const s = maint.json.tasks.find((t) => t.id === sched.id);
+  assert.equal(s.interval_value, 6, "the rejected clears left the schedule untouched");
+  assert.equal(s.interval_unit, "month");
+
+  const del = await client.req("DELETE", `/api/v1/maintenance/tasks/${item.id}`, { token: tokens.a });
+  assert.equal(del.status, 200);
+  assert.equal(del.json.deleted.completed_at, null);
+  const after = await client.req("GET", `/api/v1/maintenance/assets/${asset.id}/maintenance`, { token: tokens.a });
+  assert.deepEqual(after.json.tasks.map((t) => t.id), [sched.id]);
+});
+
+test("one-offs: tenant isolation — another user cannot see, patch, or record against them", async () => {
+  const { client, tokens } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const item = await makeOneOff(client, tokens.a, asset.id, { first_due_date: denverDate() });
+
+  const bDue = await client.req("GET", "/api/v1/maintenance/due", { token: tokens.b });
+  assert.deepEqual(bDue.json, { overdue: [], next_30_days: [] });
+
+  for (const [method, path, body] of [
+    ["PATCH", `/api/v1/maintenance/tasks/${item.id}`, { title: "Stolen" }],
+    ["DELETE", `/api/v1/maintenance/tasks/${item.id}`],
+    ["POST", "/api/v1/maintenance/records", { asset_id: asset.id, task_id: item.id, title: "X", performed_at: "2026-12-01" }],
+  ]) {
+    const r = await client.req(method, path, { token: tokens.b, body });
+    assert.equal(r.status, 404, `${method} ${path}`);
+  }
+
+  // A's item is untouched: still open, no records.
+  const maint = await client.req("GET", `/api/v1/maintenance/assets/${asset.id}/maintenance`, { token: tokens.a });
+  assert.equal(maint.json.tasks[0].completed_at, null);
+  assert.deepEqual(maint.json.records, []);
+});
+
+test("one-offs: MCP parity — create, complete, and pair validation match REST", async () => {
+  const { client, tokens } = await setupMaint();
+  const asset = await makeAsset(client, tokens.a);
+  const created = await client.mcpCall(tokens.a, "create_maintenance_task", {
+    asset_id: asset.id, title: "Repaint fence", first_due_date: "2027-04-01",
+  });
+  assert.equal(created.task.interval_value, null);
+  assert.equal(created.task.interval_unit, null);
+  assert.equal(created.task.next_due, "2027-04-01");
+  assert.equal(created.task.completed_at, null);
+
+  const rec = await client.mcpCall(tokens.a, "record_maintenance", {
+    asset_id: asset.id, task_id: created.task.id, title: "Repaint fence", performed_at: "2027-03-28",
+  });
+  assert.equal(rec.task.completed_at, "2027-03-28");
+  assert.equal(rec.task.next_due, "2027-04-01", "no new due date over MCP either");
+
+  const again = await client.mcpCall(tokens.a, "record_maintenance", {
+    asset_id: asset.id, task_id: created.task.id, title: "Repaint fence", performed_at: "2027-03-29",
+  });
+  assert.equal(again.error.code, "validation_error", "double completion is rejected over MCP too");
+
+  const badPair = await client.mcpCall(tokens.a, "create_maintenance_task", {
+    asset_id: asset.id, title: "X", interval_value: 3,
+  });
+  assert.equal(badPair.error.code, "validation_error", "exactly one interval field is rejected over MCP too");
 });
 
 // ---------- due view ----------
