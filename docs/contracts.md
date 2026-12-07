@@ -1,4 +1,4 @@
-# API Contracts — Core, Calories, Tasks, Maintenance
+# API Contracts — Core, Calories, Tasks, Maintenance, Notes
 
 Toolbox exposes every operation twice with identical names, arguments,
 and return shapes: as REST endpoints and as MCP tools. This document is
@@ -16,7 +16,7 @@ contracts; the only changes are the Toolbox tenancy rules — see
   token without the `toolbox` scope returns 403 `insufficient_scope`.
   Account, token, module-toggle and admin endpoints take the browser
   session only (docs/tenancy-and-auth.md).
-- Examples: in the Tasks, Maintenance and Core sections, the JSON
+- Examples: in the Tasks, Maintenance, Notes and Core sections, the JSON
   examples are checked against real responses by
   `tests/contracts-docs.test.js`. What is contractual, and enforced, is the
   **shape** (the exact set of keys, value types, null-ness, array
@@ -32,8 +32,8 @@ contracts; the only changes are the Toolbox tenancy rules — see
 - IDs: server-generated opaque strings (UUIDs). Clients never invent IDs
   except `idempotency_key`.
 - Idempotency: `log_entry`, `log_weight`, `create_list`, `create_task`,
-  `create_asset`, `create_maintenance_task`, `record_maintenance` and
-  `record_mileage` accept a client-generated `idempotency_key` (unique
+  `create_asset`, `create_maintenance_task`, `record_maintenance`,
+  `record_mileage` and `create_note` accept a client-generated `idempotency_key` (unique
   per logical operation, per user). Replaying
   the same key with the same payload returns the original result with
   HTTP 200 and `idempotent_replay: true` and creates no duplicate.
@@ -111,8 +111,9 @@ contracts; the only changes are the Toolbox tenancy rules — see
   non-null when the returned page is full (a full page may be
   followed by one empty final page), null when the list is
   exhausted. This applies to `list_lists`, `list_tasks`,
-  `list_assets`, and `get_asset_maintenance` (whose two lists share
-  one pagination window) on both surfaces, and to the core lists
+  `list_assets`, `get_asset_maintenance` (whose two lists share
+  one pagination window), `list_notes` and `search_notes` on both
+  surfaces, and to the core lists
   (API tokens, account sessions, admin invites, admin flags) with
   the same bounds. A `limit` outside 1–200 is rejected with 400
   `validation_error` (MCP: `-32602`); an undecodable `cursor` is a
@@ -138,7 +139,8 @@ a user who has switched on calories, tasks and maintenance sees):
   { "key": "tasks", "name": "Tasks", "implemented": true, "enabled": true },
   { "key": "expenses", "name": "Expenses", "implemented": false, "enabled": false },
   { "key": "maintenance", "name": "Maintenance", "implemented": true, "enabled": true },
-  { "key": "recipes", "name": "Recipes", "implemented": true, "enabled": false }
+  { "key": "recipes", "name": "Recipes", "implemented": true, "enabled": false },
+  { "key": "notes", "name": "Notes", "implemented": true, "enabled": false }
 ] }
 ```
 
@@ -159,7 +161,8 @@ false while it is closed even if a stored toggle is on:
   { "key": "tasks", "name": "Tasks", "description": "To-do lists and task tracking.", "implemented": true, "available": true, "enabled": true },
   { "key": "expenses", "name": "Expenses", "description": "Manual expense logging and spending review.", "implemented": false, "available": true, "enabled": false },
   { "key": "maintenance", "name": "Maintenance", "description": "Maintenance reminders for your home, vehicles, and equipment.", "implemented": true, "available": true, "enabled": true },
-  { "key": "recipes", "name": "Recipes", "description": "Store, find, and reuse recipes with per-serving nutrition.", "implemented": true, "available": false, "enabled": false }
+  { "key": "recipes", "name": "Recipes", "description": "Store, find, and reuse recipes with per-serving nutrition.", "implemented": true, "available": false, "enabled": false },
+  { "key": "notes", "name": "Notes", "description": "Free-form notes with tags and text search.", "implemented": true, "available": false, "enabled": false }
 ] }
 ```
 
@@ -1245,6 +1248,239 @@ newest recorded). Response `200`:
       "deleted_at": null
     }
   ]
+}
+```
+
+## Notes operations
+
+Module key `notes`. Free-form notes with tags and text search. Six
+tools; each has a REST route with the identical name, arguments and
+return shape. On REST the `{id}` below is the path segment; over MCP
+it is the `id` argument. Search is the one exception: it has no route
+of its own (a `/notes/search` segment would overlap `/notes/{id}`),
+so `GET /api/v1/notes?q=<text>` is the REST form of `search_notes`;
+the same route without `q` lists.
+
+```ts
+interface Note {
+  id: string;
+  title: string;              // 1-200 characters
+  body: string | null;        // markdown, <= 50,000 characters
+  tags: string[];             // <= 20 tags, each <= 50 characters;
+                              // trimmed, empties dropped, de-duplicated
+  created_at: string;         // RFC 3339 UTC
+  updated_at: string;
+  deleted_at: string | null;
+}
+```
+
+Unknown ids and ids that belong to another user are the same `404`
+(`note_not_found`). Deletes are soft. Lists and search results are
+ordered by `created_at` descending (newest first): the sort key never
+changes, so paging stays stable when a note is edited between pages.
+
+### create_note — `POST /api/v1/notes` · MCP `create_note`
+
+Request: `title` (required, 1-200), `body` (optional, `null` allowed),
+`tags` (optional; normalized as on the `Note` type), `idempotency_key`
+(optional). Response `201`: `{ "note": Note, "idempotent_replay": false }`.
+Replaying the same `idempotency_key` with the same payload returns the
+original result with `200` and `"idempotent_replay": true`; the same key
+with a different payload is `409 idempotency_conflict`.
+
+<!-- example: notes/create_note.request -->
+```json
+{ "title": "Garden plan", "body": "Tomatoes on the south fence; peppers in the raised bed.", "tags": ["garden", " home ", "garden"] }
+```
+<!-- example: notes/create_note.response 201 -->
+```json
+{
+  "note": {
+    "id": "3f6b1c8e-7a2d-4e5f-9b0a-1c2d3e4f5a6b",
+    "title": "Garden plan",
+    "body": "Tomatoes on the south fence; peppers in the raised bed.",
+    "tags": ["garden", "home"],
+    "created_at": "2026-12-05T19:39:02.640Z",
+    "updated_at": "2026-12-05T19:39:02.640Z",
+    "deleted_at": null
+  },
+  "idempotent_replay": false
+}
+```
+
+A replay (`200`):
+
+<!-- example: notes/replay.response 200 -->
+```json
+{
+  "note": {
+    "id": "8a1e5d3c-2b4f-4a6d-8c7e-5f0a9b8c7d6e",
+    "title": "Garden tools",
+    "body": "Sharpen the mower blade.",
+    "tags": ["garden", "tools"],
+    "created_at": "2026-12-05T19:39:02.641Z",
+    "updated_at": "2026-12-05T19:39:02.641Z",
+    "deleted_at": null
+  },
+  "idempotent_replay": true
+}
+```
+
+A reused key with a different payload (`409`):
+
+<!-- example: notes/error_idempotency_conflict.response 409 -->
+```json
+{
+  "error": {
+    "code": "idempotency_conflict",
+    "message": "idempotency_key was already used with a different payload",
+    "request_id": "5d2c8a1e-9f0b-4c3e-8a5d-7e6f1a2b3c4d"
+  }
+}
+```
+
+### list_notes — `GET /api/v1/notes?limit=&cursor=` · MCP `list_notes`
+
+Paginated (see Conventions). Response `200`:
+`{ "notes": Note[], "next_cursor": string | null }`, newest first.
+
+<!-- example: notes/list_notes.response 200 -->
+```json
+{
+  "notes": [
+    {
+      "id": "8a1e5d3c-2b4f-4a6d-8c7e-5f0a9b8c7d6e",
+      "title": "Garden tools",
+      "body": "Sharpen the mower blade.",
+      "tags": ["garden", "tools"],
+      "created_at": "2026-12-05T19:39:02.641Z",
+      "updated_at": "2026-12-05T19:39:02.641Z",
+      "deleted_at": null
+    },
+    {
+      "id": "3f6b1c8e-7a2d-4e5f-9b0a-1c2d3e4f5a6b",
+      "title": "Garden plan",
+      "body": "Tomatoes on the south fence; peppers in the raised bed.",
+      "tags": ["garden", "home"],
+      "created_at": "2026-12-05T19:39:02.640Z",
+      "updated_at": "2026-12-05T19:39:02.640Z",
+      "deleted_at": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+### search_notes — `GET /api/v1/notes?q=&limit=&cursor=` · MCP `search_notes`
+
+Full-text search over the caller's notes: `q` (required, 1-200; a
+blank `q` is a `400`) matches literally against the title, the body
+and each tag value (LIKE wildcards in `q` are escaped, and JSON
+punctuation in the stored tags never matches). Paginated, newest
+first; the response shape is the same as `list_notes`.
+
+<!-- example: notes/search_notes.response 200 -->
+```json
+{
+  "notes": [
+    {
+      "id": "8a1e5d3c-2b4f-4a6d-8c7e-5f0a9b8c7d6e",
+      "title": "Garden tools",
+      "body": "Sharpen the mower blade.",
+      "tags": ["garden", "tools"],
+      "created_at": "2026-12-05T19:39:02.641Z",
+      "updated_at": "2026-12-05T19:39:02.641Z",
+      "deleted_at": null
+    },
+    {
+      "id": "3f6b1c8e-7a2d-4e5f-9b0a-1c2d3e4f5a6b",
+      "title": "Garden plan",
+      "body": "Tomatoes on the south fence; peppers in the raised bed.",
+      "tags": ["garden", "home"],
+      "created_at": "2026-12-05T19:39:02.640Z",
+      "updated_at": "2026-12-05T19:39:02.640Z",
+      "deleted_at": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+### get_note — `GET /api/v1/notes/{id}` · MCP `get_note { id }`
+
+Response `200`: `{ "note": Note }`. Unknown, foreign or deleted note:
+`404 note_not_found`.
+
+<!-- example: notes/get_note.response 200 -->
+```json
+{
+  "note": {
+    "id": "3f6b1c8e-7a2d-4e5f-9b0a-1c2d3e4f5a6b",
+    "title": "Garden plan",
+    "body": "Tomatoes on the south fence; peppers in the raised bed.",
+    "tags": ["garden", "home"],
+    "created_at": "2026-12-05T19:39:02.640Z",
+    "updated_at": "2026-12-05T19:39:02.640Z",
+    "deleted_at": null
+  }
+}
+```
+
+### update_note — `PATCH /api/v1/notes/{id}` · MCP `update_note`
+
+Partial update: `id` (MCP; the path on REST) plus any of `title`,
+`body` (`null` clears), `tags` (`null` or `[]` clears; otherwise
+normalized as on the `Note` type). Response `200`: `{ "note": Note }`.
+Unknown, foreign or deleted note: `404 note_not_found`.
+
+<!-- example: notes/update_note.request -->
+```json
+{ "body": "Tomatoes on the south fence; add basil by the peppers." }
+```
+<!-- example: notes/update_note.response 200 -->
+```json
+{
+  "note": {
+    "id": "3f6b1c8e-7a2d-4e5f-9b0a-1c2d3e4f5a6b",
+    "title": "Garden plan",
+    "body": "Tomatoes on the south fence; add basil by the peppers.",
+    "tags": ["garden", "home"],
+    "created_at": "2026-12-05T19:39:02.640Z",
+    "updated_at": "2026-12-05T19:39:02.642Z",
+    "deleted_at": null
+  }
+}
+```
+
+### delete_note — `DELETE /api/v1/notes/{id}` · MCP `delete_note { id }`
+
+Soft-deletes the note. Response `200`: `{ "deleted": Note }` with
+`deleted_at` set. A note that is unknown, foreign, or already deleted:
+`404 note_not_found`.
+
+<!-- example: notes/delete_note.response 200 -->
+```json
+{
+  "deleted": {
+    "id": "3f6b1c8e-7a2d-4e5f-9b0a-1c2d3e4f5a6b",
+    "title": "Garden plan",
+    "body": "Tomatoes on the south fence; add basil by the peppers.",
+    "tags": ["garden", "home"],
+    "created_at": "2026-12-05T19:39:02.640Z",
+    "updated_at": "2026-12-05T19:39:02.643Z",
+    "deleted_at": "2026-12-05T19:39:02.643Z"
+  }
+}
+```
+
+<!-- example: notes/error_not_found.response 404 -->
+```json
+{
+  "error": {
+    "code": "note_not_found",
+    "message": "note not found",
+    "request_id": "9671a39a-621b-46fc-8a44-df11254afaf3"
+  }
 }
 ```
 

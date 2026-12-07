@@ -1,5 +1,5 @@
-// The scripted scenario behind docs/contracts.md's tasks and
-// maintenance examples (issue #104). tests/contracts-docs.test.js runs
+// The scripted scenario behind docs/contracts.md's tasks,
+// maintenance and notes examples (issue #104). tests/contracts-docs.test.js runs
 // it and checks every documented example against the real request and
 // response it produced, so the examples cannot drift from the code.
 //
@@ -7,6 +7,7 @@
 // name the doc references as `<!-- example: <name>.request|response -->`.
 
 import { registry } from "../src/index.js";
+import { first, run } from "../src/core/db.js";
 import { addDays, denverDate } from "../src/core/time.js";
 
 export async function runContractScenario({ app, db, user, token }) {
@@ -87,5 +88,43 @@ export async function runContractScenario({ app, db, user, token }) {
   await call("maintenance/delete_maintenance_task", "DELETE", `/api/v1/maintenance/tasks/${mtask.id}`);
   await call("maintenance/delete_asset", "DELETE", `/api/v1/maintenance/assets/${asset.id}`);
   await call("maintenance/error_not_found", "GET", `/api/v1/maintenance/assets/${asset.id}`);
+
+  // ---- notes ----
+  // Notes ships behind the module:notes flag (migration 0021, default
+  // OFF), so grant it to the scenario user the way an owner's user
+  // target in /admin would. This runs after the core catalogue calls
+  // above, whose exact examples show notes disabled.
+  await registry.setEnabled(db, user.id, "notes", true);
+  const notesFlag = await first(db, "SELECT id FROM core_flags WHERE key = 'module:notes'");
+  await run(
+    db,
+    `INSERT INTO core_flag_targets (flag_id, target_type, user_id, group_id, percent, enabled, created_at)
+     VALUES (?, 'user', ?, NULL, NULL, 1, ?)`,
+    notesFlag.id, user.id, new Date().toISOString(),
+  );
+  const note = (await call("notes/create_note", "POST", "/api/v1/notes", {
+    title: "Garden plan", body: "Tomatoes on the south fence; peppers in the raised bed.",
+    tags: ["garden", " home ", "garden"],
+  })).note;
+  // Idempotency: the same key and payload replays (200); a different payload is a 409.
+  await call("notes/_idem_first", "POST", "/api/v1/notes", {
+    idempotency_key: "7b2f9d41-5c1a-4e8b-b3d2-2a6f0c9e5d17", title: "Garden tools",
+    body: "Sharpen the mower blade.", tags: ["garden", "tools"],
+  });
+  await call("notes/replay", "POST", "/api/v1/notes", {
+    idempotency_key: "7b2f9d41-5c1a-4e8b-b3d2-2a6f0c9e5d17", title: "Garden tools",
+    body: "Sharpen the mower blade.", tags: ["garden", "tools"],
+  });
+  await call("notes/error_idempotency_conflict", "POST", "/api/v1/notes", {
+    idempotency_key: "7b2f9d41-5c1a-4e8b-b3d2-2a6f0c9e5d17", title: "Tool shed",
+  });
+  await call("notes/list_notes", "GET", "/api/v1/notes?limit=50");
+  await call("notes/search_notes", "GET", "/api/v1/notes?q=garden&limit=50");
+  await call("notes/get_note", "GET", `/api/v1/notes/${note.id}`);
+  await call("notes/update_note", "PATCH", `/api/v1/notes/${note.id}`, {
+    body: "Tomatoes on the south fence; add basil by the peppers.",
+  });
+  await call("notes/delete_note", "DELETE", `/api/v1/notes/${note.id}`);
+  await call("notes/error_not_found", "GET", `/api/v1/notes/${note.id}`);
   return out;
 }

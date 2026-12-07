@@ -176,8 +176,9 @@ test("A11 (#83): the real module set constructs cleanly", async () => {
   const { expensesModule } = await import("../src/tools/expenses/index.js");
   const { maintenanceModule } = await import("../src/tools/maintenance/index.js");
   const { recipesModule } = await import("../src/tools/recipes/index.js");
-  const r = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule, recipesModule]);
-  assert.deepEqual(r.list().map((m) => m.key), ["calories", "tasks", "expenses", "maintenance", "recipes"]);
+  const { notesModule } = await import("../src/tools/notes/index.js");
+  const r = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule, recipesModule, notesModule]);
+  assert.deepEqual(r.list().map((m) => m.key), ["calories", "tasks", "expenses", "maintenance", "recipes", "notes"]);
 });
 
 test("A5 (#58): every registered module declares userTables; an undeclared module throws", async () => {

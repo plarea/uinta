@@ -98,8 +98,9 @@ import { tasksModule } from "./tools/tasks/index.js";
 import { expensesModule } from "./tools/expenses/index.js";
 import { maintenanceModule } from "./tools/maintenance/index.js";
 import { recipesModule } from "./tools/recipes/index.js";
+import { notesModule } from "./tools/notes/index.js";
 
-export const registry = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule, recipesModule]);
+export const registry = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule, recipesModule, notesModule]);
 
 function isApiSurface(pathname) {
   return pathname === "/mcp" || pathname.startsWith("/api/v1/");

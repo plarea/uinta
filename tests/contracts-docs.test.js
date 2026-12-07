@@ -1,5 +1,5 @@
 // docs/contracts.md cannot drift from the code (issue #104): the
-// tasks, maintenance and core examples are checked against the real
+// tasks, maintenance, notes and core examples are checked against the real
 // requests and responses of a scripted scenario (tests/contract-examples.js),
 // and every tool and route of both modules must be documented.
 //
@@ -20,6 +20,7 @@ import { registry } from "../src/index.js";
 import { denverDate } from "../src/core/time.js";
 import { tasksModule } from "../src/tools/tasks/index.js";
 import { maintenanceModule } from "../src/tools/maintenance/index.js";
+import { notesModule } from "../src/tools/notes/index.js";
 
 const DOC = readFileSync(new URL("../docs/contracts.md", import.meta.url), "utf8");
 
@@ -163,19 +164,20 @@ test("mileage rule as documented: below the highest reading is a 400; recorded_o
   assert.equal((await reading(65000, "2099-01-01")).status, 400, "below the highest (70000), though above the latest-dated");
 });
 
-test("every tasks and maintenance tool, and REST-only route, has a section in docs/contracts.md", () => {
-  const names = [...tasksModule.mcpTools, ...maintenanceModule.mcpTools].map((t) => t.def.name);
-  assert.equal(names.length, 7 + 13);
+test("every tasks, maintenance and notes tool, and REST-only route, has a section in docs/contracts.md", () => {
+  const names = [...tasksModule.mcpTools, ...maintenanceModule.mcpTools, ...notesModule.mcpTools].map((t) => t.def.name);
+  assert.equal(names.length, 7 + 13 + 6);
   for (const name of [...names, "rename_list", "delete_list"]) {
     assert.ok(new RegExp(`^### ${name} — `, "m").test(DOC), `no "### ${name} — ..." section`);
   }
   // A new route must be documented (and counted here) deliberately.
   assert.equal(tasksModule.routes.length, 9, "tasks routes: document the new one, then update this count");
   assert.equal(maintenanceModule.routes.length, 13, "maintenance routes: document the new one, then update this count");
+  assert.equal(notesModule.routes.length, 5, "notes routes: document the new one, then update this count");
 });
 
-test("every registered tasks and maintenance tool has an MCP heading", () => {
-  const registered = new Set([...tasksModule.mcpTools, ...maintenanceModule.mcpTools].map((t) => t.def.name));
+test("every registered tasks, maintenance and notes tool has an MCP heading", () => {
+  const registered = new Set([...tasksModule.mcpTools, ...maintenanceModule.mcpTools, ...notesModule.mcpTools].map((t) => t.def.name));
   const heads = [...DOC.matchAll(/^### ([a-z_]+) — .*MCP `([a-z_]+)/gm)];
   const documented = new Set(heads.map((m) => m[2]));
   for (const name of registered) assert.ok(documented.has(name), `${name} has no "MCP \`${name}\`" heading`);

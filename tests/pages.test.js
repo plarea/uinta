@@ -375,22 +375,26 @@ test("admin: empty state renders for an admin", async () => {
   assert.ok(body.includes("No invites yet."));
   assert.ok(body.includes("No feedback yet."));
   // Not "No flags yet.": migration 0019 (#166) seeds the module:recipes
-  // flag and migration 0020 (#17) seeds the `feedback` flag (default
-  // off), so the Flags section lists exactly those two on a fresh DB.
+  // flag, migration 0020 (#17) seeds the `feedback` flag and migration
+  // 0021 (#18) seeds the module:notes flag (all default off), so the
+  // Flags section lists exactly those three on a fresh DB.
   assert.ok(body.includes("module:recipes"));
   assert.ok(body.includes("<code>feedback</code>"));
+  assert.ok(body.includes("module:notes"));
   assert.ok(body.includes("No groups yet."));
   assertEscaped(body, admin.email, `${XSS_ESCAPED}@example.com`);
 });
 
-test("admin: flags empty state renders once the seeded flags are deleted", async () => {
+test("admin: flags empty state renders once every seeded flag is deleted", async () => {
   const db = await harness();
   const admin = await hostileUser(db, { admin: true });
   // A fresh database's flags list is never empty: migrations 0019
-  // (#166) and 0020 (#17) seed the module:recipes and feedback flags,
-  // so deleting those rows is the only way to reach the empty
-  // branch — pin it explicitly so it cannot rot unseen.
-  await run(db, "DELETE FROM core_flags WHERE key IN ('module:recipes', 'feedback')");
+  // (#166), 0020 (#17) and 0021 (#18) seed the module:recipes,
+  // feedback and module:notes flags, so emptying the table is the
+  // only way to reach the empty branch — pin it explicitly so it
+  // cannot rot unseen. Delete every row, not just one seed, so the
+  // test still reaches the empty state as more seeded flags land.
+  await run(db, "DELETE FROM core_flags");
   const res = await handleAdminPage(db, await sessionRequest(db, admin.id, "/admin"));
   assert.equal(res.status, 200);
   const body = await res.text();
