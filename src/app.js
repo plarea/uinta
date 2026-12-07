@@ -93,8 +93,9 @@ import { defaultProviders } from "./tools/calories/providers.js";
 import { tasksModule } from "./tools/tasks/index.js";
 import { expensesModule } from "./tools/expenses/index.js";
 import { maintenanceModule } from "./tools/maintenance/index.js";
+import { recipesModule } from "./tools/recipes/index.js";
 
-export const registry = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule]);
+export const registry = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule, recipesModule]);
 
 function isApiSurface(pathname) {
   return pathname === "/mcp" || pathname.startsWith("/api/v1/");
@@ -298,8 +299,28 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
         }
         const mod = registry.get(body.key);
         if (!mod) throw notFound("module_not_found", `unknown module: ${body.key}`);
+        const flags = await effectiveFlags(db, user.id);
+        if (body.enabled && !moduleAvailable(flags, mod.key)) {
+          // A module:<key> flag that resolves OFF for this user makes
+          // the module unavailable, not merely ineffective: refuse the
+          // enable (400 module_not_available) instead of storing an
+          // enabled row that cannot take effect while the gate is
+          // closed (PR #167 review, #166). Disabling is always
+          // allowed, so an API caller can clear a stored row at any
+          // time. A stored enablement is the user's preference: if
+          // their gate closes and later reopens, the preference
+          // persists and the module returns with it — by design. The
+          // catalogue reports the gate (available: false) and the
+          // page renders the switch inert while gated, so the page
+          // never offers a toggle that can only error.
+          throw new HttpError(400, "module_not_available", `module '${mod.key}' is not available yet`);
+        }
         await registry.setEnabled(db, user.id, mod.key, body.enabled);
-        return jsonResponse(200, { module: moduleEntry(mod, body.enabled) });
+        // Report the EFFECTIVE state, not the requested one: a
+        // module:<key> flag can gate the module off even when the
+        // user's own toggle is on (PR #167 review, issue #166).
+        const enabled = (await registry.enabledKeys(db, user.id)).includes(mod.key);
+        return jsonResponse(200, { module: moduleEntry(mod, enabled, moduleAvailable(flags, mod.key)) });
       } },
     { method: "GET", path: "/api/v1/tokens", auth: SESSION,
       handler: async ({ user }) => jsonResponse(200, { tokens: await listUserTokens(db, user.id) }) },
@@ -331,8 +352,9 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     { method: "GET", path: "/api/v1/modules", auth: [SESSION, DATA],
       handler: async ({ user }) => {
         const enabled = new Set(await registry.enabledKeys(db, user.id));
+        const flags = await effectiveFlags(db, user.id);
         return jsonResponse(200, {
-          modules: registry.list().map((m) => moduleEntry(m, enabled.has(m.key))),
+          modules: registry.list().map((m) => moduleEntry(m, enabled.has(m.key), moduleAvailable(flags, m.key))),
         });
       } },
     // Caller read for feature flags (issue #22): the caller's own
@@ -689,14 +711,25 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
 }
 
 
+// Can this user enable module `key` at all right now? A module is
+// unavailable only while a module:<key> gate flag exists and resolves
+// OFF for the user; with no gate flag defined, or the flag on, the
+// module is available and enablement is purely the user's toggle.
+function moduleAvailable(flags, key) {
+  const gateKey = `module:${key}`;
+  return !(gateKey in flags) || Boolean(flags[gateKey]);
+}
+
 // The public shape of one module for /api/v1/modules: catalogue metadata
-// from the module definition plus this user's enablement state.
-function moduleEntry(m, enabled) {
+// from the module definition plus this user's enablement state and
+// whether the module is available to them at all (see moduleAvailable).
+function moduleEntry(m, enabled, available) {
   return {
     key: m.key,
     name: m.name,
     description: m.description ?? "",
     implemented: m.implemented,
+    available,
     enabled,
   };
 }
@@ -859,13 +892,25 @@ async function handleMcp(ctx, request, obs) {
   };
 
   switch (msg.method) {
-    case "initialize":
+    case "initialize": {
+      // Name only the modules this user could actually switch on.
+      // A module whose module:<key> flag resolves off for them is
+      // dark: enabling it at /tools is refused (module_not_available),
+      // so naming it here would send the agent down a path that does
+      // not exist (PR #167 review, #166). With no gate flag defined
+      // for a module this lists it exactly as the static string did.
+      const flags = await effectiveFlags(ctx.db, ctx.user.id);
+      const named = registry.list()
+        .filter((m) => m.implemented)
+        .filter((m) => !(`module:${m.key}` in flags) || flags[`module:${m.key}`])
+        .map((m) => m.key);
       return reply({
         protocolVersion: negotiateProtocolVersion(msg.params?.protocolVersion),
         capabilities: { tools: {} },
         serverInfo: { name: "toolbox", version: SERVER_VERSION },
-        instructions: "Toolbox is an agent-first suite of personal-admin modules (calories, tasks, maintenance) behind this one MCP endpoint. Your tool list contains only the modules your human has enabled; if one you need is missing, ask them to enable it at https://toolbox.txe.app/tools rather than failing silently. Dates are America/Denver calendar days. The full agent guide is at https://toolbox.txe.app/docs.",
+        instructions: `Toolbox is an agent-first suite of personal-admin modules (${named.join(", ")}) behind this one MCP endpoint. Your tool list contains only the modules your human has enabled; if one you need is missing, ask them to enable it at https://toolbox.txe.app/tools rather than failing silently. Dates are America/Denver calendar days. The full agent guide is at https://toolbox.txe.app/docs.`,
       });
+    }
     case "notifications/initialized":
       return new Response(null, { status: 202 });
     case "ping":

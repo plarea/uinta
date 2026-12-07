@@ -1,7 +1,7 @@
 # Architecture
 
 Toolbox is a suite of small, agent-first tools for personal-life admin
-(calories, tasks, maintenance reminders, expense logging) behind **one**
+(calories, tasks, maintenance reminders, recipes, expense logging) behind **one**
 endpoint. The suite is the persistent layer: a user can switch AI
 assistants (Claude, ChatGPT, or any MCP client), reconnect the same
 endpoint, and pick up where they left off.
@@ -18,7 +18,7 @@ endpoint, and pick up where they left off.
   registry, per-user enablement, DB helpers, time handling, and the
   standard error shape. Modules never re-implement any of it.
 - Tables are prefixed per module (`core_`, `cal_`, `task_`, `exp_`,
-  `maint_`) inside the single database, with migrations in `migrations/`.
+  `maint_`, `recipe_`) inside the single database, with migrations in `migrations/`.
 
 A module gets split into its own service only if it earns it (for example,
 if expense bank-sync ever needs a separate security boundary). Extracting
@@ -136,7 +136,10 @@ Core infrastructure in `src/core/`, always on, no module registration:
   invite flow lives in `invites.js`.
 - **Feature flags**: D1-backed flags with user, group and percentage
   targeting (`flags.js`), administered by the owner only. A flag named
-  `module:<key>` gates that module per user.
+  `module:<key>` gates that module per user. A migration can also seed
+  such a flag default-OFF, which is how a new module ships dark: the
+  flag exists, but no user is targeted until the owner enables it
+  (recipes, migration 0019, is the first module to ship this way).
 - **Account self-service**: account pages, session management, OAuth
   connections (list and disconnect the user's grants through the
   provider's helpers; "sign out everywhere" also disconnects them,

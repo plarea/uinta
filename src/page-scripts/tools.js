@@ -49,9 +49,12 @@ function render(modules) {
     box.type = "checkbox";
     box.checked = m.enabled;
     // Unimplemented modules cannot be enabled (the API refuses with
-    // module_not_implemented, #86): render the switch inert rather
+    // module_not_implemented, #86), and neither can a module whose
+    // module:<key> gate flag resolves off for this user, which the
+    // catalogue reports as available: false (the API refuses with
+    // module_not_available, #166): render the switch inert rather
     // than inviting a toggle that would only error.
-    if (!m.implemented) box.disabled = true;
+    if (!m.implemented || m.available === false) box.disabled = true;
     const track = document.createElement("span");
     track.className = "track";
     label.append(box, track);
@@ -75,8 +78,9 @@ function render(modules) {
     const text = document.createElement("span");
     const name = document.createElement("strong");
     name.textContent = m.name;
-    text.append(name, document.createTextNode(
-      " — " + m.description + (m.implemented ? "" : " (coming soon)")));
+    const suffix = !m.implemented ? " (coming soon)"
+      : (m.available === false ? " (not available yet)" : "");
+    text.append(name, document.createTextNode(" — " + m.description + suffix));
     row.append(label, text, tag);
     modulesEl.append(row);
   }

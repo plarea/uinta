@@ -273,6 +273,21 @@ test("connect: the unimplemented module's toggle is disabled (#86)", async () =>
   assert.ok(body.includes(`data-module="calories" checked>`), "implemented toggle stays live");
 });
 
+test("connect: a gated-off module's toggle is disabled and labelled (#166)", async () => {
+  const db = await harness();
+  const user = await createUser(db, { name: "Tyler", email: "gated@example.com" });
+  const res = await handleConnectPage(db, await sessionRequest(db, user.id, "/connect"), registry);
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  // Migration 0019 seeds module:recipes default OFF, so recipes is
+  // gated for this user: its switch renders inert, the same treatment
+  // /tools gives a module the catalogue reports available: false —
+  // a live switch would only ever PATCH into a refusal.
+  assert.ok(body.includes(`data-module="recipes" disabled>`), "gated toggle is inert");
+  assert.ok(body.includes("(not available yet)"), "gated module is labelled not available yet");
+  assert.ok(body.includes(`data-module="calories">`), "ungated toggle stays live");
+});
+
 // ---------- tools page ----------
 
 test("tools: public shell renders with and without a session", async () => {
@@ -358,9 +373,23 @@ test("admin: empty state renders for an admin", async () => {
   assert.ok(body.includes("Toolbox admin"));
   assert.ok(body.includes("No errors in the last 30 days."));
   assert.ok(body.includes("No invites yet."));
-  assert.ok(body.includes("No flags yet."));
+  // Not "No flags yet.": migration 0019 (#166) seeds the module:recipes
+  // flag, so the Flags section lists exactly that one on a fresh DB.
+  assert.ok(body.includes("module:recipes"));
   assert.ok(body.includes("No groups yet."));
   assertEscaped(body, admin.email, `${XSS_ESCAPED}@example.com`);
+});
+
+test("admin: flags empty state renders once the seeded flag is deleted", async () => {
+  const db = await harness();
+  const admin = await hostileUser(db, { admin: true });
+  // Migration 0019 (#166) seeds the module:recipes flag, so a fresh DB
+  // always has one flag; deleting it restores the true empty state.
+  await run(db, "DELETE FROM core_flags WHERE key = 'module:recipes'");
+  const res = await handleAdminPage(db, await sessionRequest(db, admin.id, "/admin"));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(body.includes("No flags yet."));
 });
 
 test("admin: seeded hostile data is escaped in every table", async () => {

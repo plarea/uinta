@@ -286,3 +286,27 @@ test("body cap: the MCP envelope is capped too", async () => {
   assert.equal(r.status, 413);
   assert.equal(r.json.error.code, "payload_too_large");
 });
+
+// ---------- arrays (#166: the recipes module's string lists) ----------
+
+import { validateArgs } from "../src/core/validate.js";
+
+const LIST_SCHEMA = {
+  type: "object",
+  properties: {
+    ingredients: { type: ["array", "null"], maxItems: 3, items: { type: "string", maxLength: 5 } },
+  },
+};
+
+test("kernel arrays: a valid array (or null, or absent) passes", () => {
+  assert.deepEqual(validateArgs(LIST_SCHEMA, { ingredients: ["a", "bc"] }), { ingredients: ["a", "bc"] });
+  assert.deepEqual(validateArgs(LIST_SCHEMA, { ingredients: null }), { ingredients: null });
+  assert.deepEqual(validateArgs(LIST_SCHEMA, {}), {});
+});
+
+test("kernel arrays: non-array, oversize, and bad items are 400s with field paths", () => {
+  assert.throws(() => validateArgs(LIST_SCHEMA, { ingredients: "nope" }), /ingredients must be an array or null/);
+  assert.throws(() => validateArgs(LIST_SCHEMA, { ingredients: ["a", "b", "c", "d"] }), /ingredients must have at most 3 items/);
+  assert.throws(() => validateArgs(LIST_SCHEMA, { ingredients: [42] }), /ingredients\.0 must be a string/);
+  assert.throws(() => validateArgs(LIST_SCHEMA, { ingredients: ["toolong"] }), /ingredients\.0 must be at most 5 characters/);
+});

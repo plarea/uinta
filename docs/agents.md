@@ -9,7 +9,7 @@ right and the guide is a bug.
 ## What Toolbox is
 
 Toolbox is an agent-first suite of small personal-admin modules —
-calories, tasks, and maintenance tracking — behind one MCP endpoint and
+calories, tasks, maintenance tracking, and recipes — behind one MCP endpoint and
 one REST API. The account belongs to the human; you connect to it. The
 data lives in Toolbox, not in any one assistant, so when your human
 switches assistants, the new one reconnects to the same endpoint and
@@ -102,7 +102,10 @@ Only the modules your human has enabled exist for you:
   (`-32602`): "tool module '<key>' is not enabled for this user". Its
   REST routes return `404` with code `tool_not_enabled`.
 - Check state with `GET /api/v1/modules`: every module with `key`,
-  `name`, `description`, `implemented`, and this user's `enabled`.
+  `name`, `description`, `implemented`, this user's `enabled`, and
+  `available` — false while the owner gates the module behind a
+  `module:<key>` flag that resolves off for this user, in which case
+  it cannot be enabled until the gate opens.
   (`GET /api/v1/tools` returns the same catalogue in shorter form.)
 - The owner can additionally gate a module behind a **feature flag**
   named `module:<key>` (for example `module:tasks`). When such a flag
@@ -122,7 +125,7 @@ MCP run the same handlers, so names, arguments, and return shapes
 match across both surfaces.
 
 List tools (`list_lists`, `list_tasks`, `list_assets`,
-`get_asset_maintenance`) are paginated: they accept `limit`
+`get_asset_maintenance`, `list_recipes`) are paginated: they accept `limit`
 (default 50, max 200) and `cursor`, and return `next_cursor`. When
 `next_cursor` is non-null there may be more results: call again
 with `cursor` set to it to fetch the next page. Do not assume one
@@ -175,6 +178,24 @@ recurring tasks, completion records, and mileage readings.
   `DELETE /api/v1/maintenance/tasks/<id>`,
   `POST /api/v1/maintenance/records`, `POST /api/v1/maintenance/mileage`
 
+#### recipes — Recipes
+
+Store, find, and reuse recipes: title, source, servings or a yield
+note, ingredients and instructions (arrays of strings), notes, and
+optional per-serving nutrition (`nutrition_kcal`,
+`nutrition_protein_g`, `nutrition_carbs_g`, `nutrition_fat_g`, with a
+`nutrition_note` for the basis). `list_recipes` takes an optional `q`
+title search; its case folding follows SQLite `LIKE` semantics, so it
+is ASCII case-insensitive only. This module is rolling out behind a
+feature flag, so it
+may be unavailable even when listed in the catalogue.
+
+- MCP tools: `create_recipe`, `get_recipe`, `list_recipes`,
+  `update_recipe`, `delete_recipe`
+- REST: `GET /api/v1/recipes`, `POST /api/v1/recipes`,
+  `GET /api/v1/recipes/<id>`, `PATCH /api/v1/recipes/<id>`,
+  `DELETE /api/v1/recipes/<id>`
+
 #### expenses — Expenses
 
 Registered in the catalogue with `implemented: false`. It exposes no
@@ -185,14 +206,14 @@ tools and no routes yet; enabling it changes nothing today.
 - **Dates are America/Denver calendar days.** "Today", due dates, and
   daily totals all follow the America/Denver date, whatever your host's
   timezone is. Dates are `YYYY-MM-DD` strings.
-- **Creates are idempotent.** The create operations in all three
+- **Creates are idempotent.** The create operations in all four
   modules accept an `idempotency_key`. Repeating a call with the same
   key and the same payload returns the original result with
   `idempotent_replay: true` instead of creating a duplicate. Reusing a
   key with a *different* payload is a `409` (`idempotency_conflict`).
   Use a fresh key per logical operation and retry safely with the same
   one.
-- **Deletes are soft.** Deleted entries, tasks, and assets are marked
+- **Deletes are soft.** Deleted entries, tasks, assets, and recipes are marked
   deleted and stop appearing in reads; they are not instantly erased.
 - **Tenancy is strict.** Every id belongs to one user. Another user's
   id returns `404`, exactly like an id that does not exist. Treat a

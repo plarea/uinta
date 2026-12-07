@@ -18,6 +18,7 @@
 // memory only, and the session is the server's cookie.
 
 import { listUserTokens } from "./auth.js";
+import { effectiveFlags } from "./flags.js";
 import { escapeHtml } from "./magic-links.js";
 import { resolveSession } from "./sessions.js";
 import { htmlPage, pageShell, scriptTag } from "./page-style.js";
@@ -59,17 +60,29 @@ ${scriptTag("connect-signin.js")}`;
 
 async function accountHtml(db, user, registry) {
   const enabled = new Set(await registry.enabledKeys(db, user.id));
+  const flags = await effectiveFlags(db, user.id);
   const tokens = await listUserTokens(db, user.id);
 
-  const modules = registry.list().map((m) => `
+  const modules = registry.list().map((m) => {
+    // Same availability semantics as the /api/v1/modules catalogue
+    // (app.js moduleAvailable): a module is unavailable only while a
+    // module:<key> gate flag exists and resolves OFF for this user.
+    // A gated module's switch renders inert, like an unimplemented
+    // one's — a live switch would only ever PATCH into a
+    // module_not_available refusal (#166).
+    const gateKey = `module:${m.key}`;
+    const available = !(gateKey in flags) || Boolean(flags[gateKey]);
+    const suffix = !m.implemented ? " (coming soon)" : (available ? "" : " (not available yet)");
+    return `
 <div class="row v16">
 <label class="switch">
-<input type="checkbox" data-module="${escapeHtml(m.key)}"${enabled.has(m.key) ? " checked" : ""}${m.implemented ? "" : " disabled"}>
+<input type="checkbox" data-module="${escapeHtml(m.key)}"${enabled.has(m.key) ? " checked" : ""}${m.implemented && available ? "" : " disabled"}>
 <span class="track"></span>
 </label>
-<span><strong>${escapeHtml(m.name)}</strong> — ${escapeHtml(m.description ?? "")}${m.implemented ? "" : " (coming soon)"}</span>
+<span><strong>${escapeHtml(m.name)}</strong> — ${escapeHtml(m.description ?? "")}${suffix}</span>
 <span class="tag${enabled.has(m.key) ? " on" : ""}" data-tag="${escapeHtml(m.key)}">${enabled.has(m.key) ? "Enabled" : "Disabled"}</span>
-</div>`).join("");
+</div>`;
+  }).join("");
 
   const tokenRows = tokens.length === 0
     ? `<p>No access tokens yet. Create one below for an assistant that

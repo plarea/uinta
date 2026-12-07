@@ -82,7 +82,8 @@ test("evaluation: flag default applies when no targets exist; unknown flag is fa
   assert.equal(await isEnabled(db, "on-by-default", users.a.id), true);
   assert.equal(await isEnabled(db, "no-such-flag", users.a.id), false);
   const eff = await effectiveFlags(db, users.a.id);
-  assert.deepEqual(eff, { "off-by-default": false, "on-by-default": true });
+  // module:recipes is seeded by migration 0019 (#166), default OFF.
+  assert.deepEqual(eff, { "module:recipes": false, "off-by-default": false, "on-by-default": true });
 });
 
 test("evaluation: user target overrides group, percent, and default", async () => {
@@ -470,10 +471,10 @@ test("GET /api/v1/flags returns the caller's own effective flags", async () => {
   const anon = await client.req("GET", "/api/v1/flags");
   assert.equal(anon.status, 401);
 
-  // No flags defined yet -> empty map.
+  // Only the migration-seeded module:recipes flag (#166) is defined.
   let r = await client.req("GET", "/api/v1/flags", { token: tokens.a });
   assert.equal(r.status, 200);
-  assert.deepEqual(r.json, { flags: {} });
+  assert.deepEqual(r.json, { flags: { "module:recipes": false } });
 
   const admin = await makeAdmin(db);
   await client.req("POST", "/api/v1/admin/flags", {
@@ -487,10 +488,10 @@ test("GET /api/v1/flags returns the caller's own effective flags", async () => {
   });
 
   r = await client.req("GET", "/api/v1/flags", { token: tokens.a });
-  assert.deepEqual(r.json.flags, { everyone: true, "just-a": true });
+  assert.deepEqual(r.json.flags, { "module:recipes": false, everyone: true, "just-a": true });
   // Another caller sees their own resolution, not A's target.
   r = await client.req("GET", "/api/v1/flags", { token: tokens.b });
-  assert.deepEqual(r.json.flags, { everyone: true, "just-a": false });
+  assert.deepEqual(r.json.flags, { "module:recipes": false, everyone: true, "just-a": false });
 });
 
 // ---------- module gating ----------
