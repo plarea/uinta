@@ -365,6 +365,18 @@ test("admin: empty state renders for an admin", async () => {
   assertEscaped(body, admin.email, `${XSS_ESCAPED}@example.com`);
 });
 
+test("admin: flags empty state renders once the seeded flag is deleted", async () => {
+  const db = await harness();
+  const admin = await hostileUser(db, { admin: true });
+  // Migration 0019 (#166) seeds the module:recipes flag, so a fresh DB
+  // always has one flag; deleting it restores the true empty state.
+  await run(db, "DELETE FROM core_flags WHERE key = 'module:recipes'");
+  const res = await handleAdminPage(db, await sessionRequest(db, admin.id, "/admin"));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.ok(body.includes("No flags yet."));
+});
+
 test("admin: seeded hostile data is escaped in every table", async () => {
   const db = await harness();
   const admin = await hostileUser(db, { admin: true, tag: "admin" });
