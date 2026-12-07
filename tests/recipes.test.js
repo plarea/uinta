@@ -14,15 +14,15 @@ const NOW = "2026-12-04T00:00:00.000Z";
 const RECIPE_TOOLS = ["create_recipe", "delete_recipe", "get_recipe", "list_recipes", "update_recipe"];
 
 const SOUP = {
-  title: "Slow Cooker Eight-Can Taco Soup",
-  source: "cookbook, by Camille",
-  servings: 8,
-  ingredients: ["2 cans chicken (12.5 oz each)", "1 can black beans"],
-  instructions: ["Combine everything in a slow cooker.", "Cook on low 6 hours."],
-  notes: "House modification: double the canned chicken.",
-  nutrition_kcal: 243,
-  nutrition_protein_g: 21,
-  nutrition_note: "per serving, excludes toppings",
+  title: "Garden Vegetable Soup",
+  source: "family cookbook",
+  servings: 6,
+  ingredients: ["2 carrots, diced", "1 yellow onion, chopped", "4 cups vegetable broth"],
+  instructions: ["Soften the onion and carrots in a large pot.", "Add the broth and simmer 25 minutes."],
+  notes: "Freezes well in single portions.",
+  nutrition_kcal: 150,
+  nutrition_protein_g: 5,
+  nutrition_note: "per serving, estimated",
 };
 
 // Open the rollout gate for the given users the way the owner's
@@ -163,13 +163,13 @@ test("create/get/list/update/delete happy path (REST), full shape round-trips", 
   assert.equal(r.title, SOUP.title);
   assert.equal(r.source, SOUP.source);
   assert.equal(r.source_url, null);
-  assert.equal(r.servings, 8);
+  assert.equal(r.servings, 6);
   assert.equal(r.yield_note, null);
   assert.deepEqual(r.ingredients, SOUP.ingredients);
   assert.deepEqual(r.instructions, SOUP.instructions);
   assert.equal(r.notes, SOUP.notes);
-  assert.equal(r.nutrition_kcal, 243);
-  assert.equal(r.nutrition_protein_g, 21);
+  assert.equal(r.nutrition_kcal, 150);
+  assert.equal(r.nutrition_protein_g, 5);
   assert.equal(r.nutrition_carbs_g, null);
   assert.equal(r.nutrition_fat_g, null);
   assert.equal(r.nutrition_note, SOUP.nutrition_note);

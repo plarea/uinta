@@ -7,10 +7,10 @@ CREATE TABLE IF NOT EXISTS recipe_recipes (
   id                  TEXT PRIMARY KEY,
   user_id             INTEGER NOT NULL REFERENCES core_users(id),
   title               TEXT NOT NULL,
-  source              TEXT,                    -- free text, e.g. "cookbook, by Camille"
+  source              TEXT,                    -- free text, e.g. "family cookbook"
   source_url          TEXT,
   servings            INTEGER,                 -- null when only a yield note exists
-  yield_note          TEXT,                    -- e.g. "enough sauce for ~2 lb pasta"
+  yield_note          TEXT,                    -- e.g. "makes about 6 cups"
   ingredients         TEXT NOT NULL,           -- JSON array of strings
   instructions        TEXT NOT NULL,           -- JSON array of step strings
   notes               TEXT,                    -- house modifications and tips
@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS recipe_recipes (
   nutrition_protein_g REAL,
   nutrition_carbs_g   REAL,
   nutrition_fat_g     REAL,
-  nutrition_note      TEXT,                    -- basis, e.g. "excludes cheese and tortilla chips"
+  nutrition_note      TEXT,                    -- basis, e.g. "per serving, estimated"
   created_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL,
   deleted_at          TEXT                     -- soft delete only
