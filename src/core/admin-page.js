@@ -247,7 +247,7 @@ ${errorRows}
 <p>Submissions filed by users' assistants
 (<code>submit_feedback</code> / <code>POST /api/v1/feedback</code>),
 newest first, the 25 most recent. The <code>feedback</code> flag
-below gates submissions; this list always shows what has arrived.
+in the Flags panel gates submissions; this list always shows what has arrived.
 The full list is at <code>GET /api/v1/admin/feedback</code>.</p>
 ${feedbackRows}
 </section>
