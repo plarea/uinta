@@ -1,7 +1,7 @@
 # Architecture
 
 Toolbox is a suite of small, agent-first tools for personal-life admin
-(calories, tasks, maintenance reminders, recipes, expense logging) behind **one**
+(calories, tasks, maintenance reminders, recipes, expense logging, notes) behind **one**
 endpoint. The suite is the persistent layer: a user can switch AI
 assistants (Claude, ChatGPT, or any MCP client), reconnect the same
 endpoint, and pick up where they left off.

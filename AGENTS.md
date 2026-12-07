@@ -43,7 +43,7 @@ src/index.js      app-only entry for dev and tests
 src/app.js        routing, auth, observability wrapper, MCP; the module registry is built here
 src/oauth.js      OAuth provider wiring + /oauth/authorize
 src/core/         auth, sessions, magic links, registry, account, admin, flags, db helpers, errors, pages
-src/tools/<key>/  one directory per module (calories, tasks, maintenance, expenses stub)
+src/tools/<key>/  one directory per module (calories, tasks, maintenance, notes, expenses stub)
 src/local/        node:sqlite D1 adapter, KV stub, dev servers, seed
 migrations/       D1 migrations, append-only (core_ plus per-module prefixes)
 tests/            node:test suites (tests/helpers.js sets up an in-memory DB with users A, B, C)

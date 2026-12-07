@@ -88,12 +88,18 @@ const idempotency = createIdempotency("notes_idempotency");
 
 async function createNote(ctx, args = {}) {
   const { db, user } = ctx;
-  const payload = { ...args };
+  // Normalize tags BEFORE the idempotency lookup, so the hashed
+  // payload is the payload as it will actually be stored: a retry
+  // whose raw tags differ but normalize identically ([" home ",
+  // "home"] vs ["home"]) replays instead of returning a 409, and an
+  // invalid-tags retry against a used key surfaces the 400 here
+  // rather than a conflict.
+  const tags = normalizeTags(args.tags ?? []);
+  const payload = { ...args, tags };
   delete payload.idempotency_key;
   const idem = await idempotency.lookup(db, user.id, "create_note", args.idempotency_key, payload);
   if (idem?.replay) return idem.replay;
 
-  const tags = normalizeTags(args.tags ?? []);
   const now = new Date().toISOString();
   const note = {
     id: crypto.randomUUID(),
@@ -139,14 +145,25 @@ function escapeLike(s) {
 
 async function searchNotes(ctx, args = {}) {
   const { db, user } = ctx;
-  const pattern = `%${escapeLike(args.q.trim().toLowerCase())}%`;
+  // A whitespace-only query would trim to an empty pattern and
+  // quietly turn into list_notes; reject it, as calories searchFood
+  // treats a blank q as missing.
+  if (args.q.trim() === "") throw badRequest("q must not be blank");
+  // Plain LIKE, no case folding on either side: SQLite LIKE folds
+  // ASCII case natively, while SQL LOWER() folds ASCII only and JS
+  // toLowerCase() folds full Unicode — pairing them made exact-case
+  // non-ASCII text (É, Ö, Cyrillic) unfindable. Tags match on their
+  // VALUES via json_each, never on the serialized JSON, so JSON
+  // punctuation in a query cannot match and matches cannot span
+  // tag boundaries.
+  const pattern = `%${escapeLike(args.q.trim())}%`;
   const page = pageParams(args);
   const rows = await all(
     db,
     `SELECT * FROM notes_notes WHERE user_id = ? AND deleted_at IS NULL
-       AND (LOWER(title) LIKE ? ESCAPE '\\'
-         OR LOWER(body) LIKE ? ESCAPE '\\'
-         OR LOWER(tags) LIKE ? ESCAPE '\\')
+       AND (title LIKE ? ESCAPE '\\'
+         OR body LIKE ? ESCAPE '\\'
+         OR EXISTS (SELECT 1 FROM json_each(notes_notes.tags) WHERE json_each.value LIKE ? ESCAPE '\\'))
       ORDER BY updated_at DESC, rowid DESC
       LIMIT ? OFFSET ?`,
     user.id, pattern, pattern, pattern, page.limit, page.offset,

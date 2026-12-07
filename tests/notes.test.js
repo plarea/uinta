@@ -143,6 +143,51 @@ test("notes: search treats % and _ as literals, not wildcards", async () => {
   assert.deepEqual(underWild.json.notes, [], "_ in the stored text is not matched by a different character");
 });
 
+test("notes: search finds non-ASCII text by its exact case", async () => {
+  const { client, tokens } = await setupNotes();
+  await createNote(client, tokens.a, { title: "Éclair recipe", body: "gateau" });
+  await createNote(client, tokens.a, { title: "Plain cake", body: "sponge" });
+
+  const r = await client.req("GET", `/api/v1/notes?q=${encodeURIComponent("Éclair")}`, { token: tokens.a });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.json.notes.map((n) => n.title), ["Éclair recipe"],
+    "an exact-case non-ASCII query finds the note (SQL LOWER() would not fold É)");
+  const mcp = await client.mcpCall(tokens.a, "search_notes", { q: "Éclair" });
+  assert.deepEqual(mcp.notes.map((n) => n.title), ["Éclair recipe"], "MCP search agrees with REST");
+});
+
+test("notes: search matches tag values, not the serialized tags JSON", async () => {
+  const { client, tokens } = await setupNotes();
+  await createNote(client, tokens.a, { title: "Plain note", body: "nothing special", tags: ["home"] });
+
+  for (const q of ["[", "]", '"', '","']) {
+    const r = await client.req("GET", `/api/v1/notes?q=${encodeURIComponent(q)}`, { token: tokens.a });
+    assert.deepEqual(r.json.notes, [], `q=${JSON.stringify(q)} matches JSON syntax only, so it must find nothing`);
+  }
+
+  await createNote(client, tokens.a, { title: "Bracket fan", body: "plain", tags: ["a[b"] });
+  const hit = await client.req("GET", `/api/v1/notes?q=${encodeURIComponent("[")}`, { token: tokens.a });
+  assert.deepEqual(hit.json.notes.map((n) => n.title), ["Bracket fan"],
+    "a [ inside an actual tag value is still searchable");
+});
+
+test("notes: a whitespace-only search query is a 400 on REST and MCP", async () => {
+  const { client, tokens } = await setupNotes();
+  // The shared kernel checks minLength against the TRIMMED value, so
+  // a whitespace-only q is rejected before the handler on both
+  // surfaces; searchNotes also carries the same guard itself.
+  const r = await client.req("GET", "/api/v1/notes?q=%20%20", { token: tokens.a });
+  assert.equal(r.status, 400);
+  assert.equal(r.json.error.code, "validation_error");
+  assert.equal(r.json.error.message, "q must be non-empty");
+
+  // Kernel rejections on MCP are JSON-RPC -32602 errors with the
+  // same message (the pagination tests pin the same pairing).
+  const mcpBad = await client.mcp(tokens.a, "tools/call", { name: "search_notes", arguments: { q: "  " } });
+  assert.equal(mcpBad.json.error.code, -32602);
+  assert.equal(mcpBad.json.error.message, "q must be non-empty");
+});
+
 test("notes: soft-deleted notes vanish from list and search", async () => {
   const { client, tokens } = await setupNotes();
   const note = await createNote(client, tokens.a, { title: "ephemeral furnace note" });
@@ -194,6 +239,33 @@ test("notes: create is idempotent per key, and a changed payload conflicts", asy
   });
   assert.equal(conflict.status, 409);
   assert.equal(conflict.json.error.code, "idempotency_conflict");
+});
+
+test("notes: idempotency hashes the normalized payload, so raw-different tag retries replay", async () => {
+  const { client, tokens, db, users } = await setupNotes();
+  const first = await client.req("POST", "/api/v1/notes", {
+    token: tokens.a,
+    body: { idempotency_key: "note-key-norm", title: "Same stored note", tags: [" home ", "home"] },
+  });
+  assert.equal(first.status, 201);
+  assert.deepEqual(first.json.note.tags, ["home"], "the stored tags are the normalized form");
+
+  const retry = await client.req("POST", "/api/v1/notes", {
+    token: tokens.a,
+    body: { idempotency_key: "note-key-norm", title: "Same stored note", tags: ["home"] },
+  });
+  assert.equal(retry.status, 200, "raw tags differ but normalize identically: replay, not 409");
+  assert.equal(retry.json.note.id, first.json.note.id);
+  assert.equal(retry.json.idempotent_replay, true);
+  const rows = await all(db, "SELECT id FROM notes_notes WHERE user_id = ?", users.a.id);
+  assert.equal(rows.length, 1, "the retry created no second note");
+
+  const invalid = await client.req("POST", "/api/v1/notes", {
+    token: tokens.a,
+    body: { idempotency_key: "note-key-norm", title: "Same stored note", tags: "not-an-array" },
+  });
+  assert.equal(invalid.status, 400, "an invalid-tags retry against a used key is the 400, not a 409");
+  assert.equal(invalid.json.error.code, "validation_error");
 });
 
 // ---------- tenant isolation ----------
