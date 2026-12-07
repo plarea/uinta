@@ -14,11 +14,10 @@ import { PAGE_SCHEMA_PROPS, pageParams, nextCursor } from "../../core/pagination
 // Argument validation lives in the shared kernel (core/validate.js,
 // #82): MCP calls are checked against the schemas below in app.js,
 // and the REST wrappers at the bottom run the same schemas over the
-// arguments they build. The one exception is `tags`: the kernel's
-// supported subset has no array type, so tags is declared
-// unconstrained in the schemas and validated semantically in
-// normalizeTags() below, in the handler both surfaces share — REST
-// and MCP still accept and reject identically.
+// arguments they build. `tags` is declared with the kernel's array
+// type; normalizeTags() below, in the handler both surfaces share,
+// remains the semantic layer on top (trim, de-duplicate, drop
+// empties) — REST and MCP still accept and reject identically.
 
 const has = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
@@ -211,13 +210,19 @@ async function deleteNote(ctx, args = {}) {
 
 // ---------- MCP tool definitions (terse on purpose: token-minimal) ----------
 
-// `tags` carries no `type` on purpose: the validation kernel has no
-// array type (see the header comment); normalizeTags() enforces it.
-// The description still advertises the shape so MCP clients building
-// arguments from inputSchema know to send an array of strings. The
-// typed array schema follows once the kernel gains array support
-// (landing with the recipes module, PR #167).
-const TAGS_PROP = { description: "array of strings" };
+// `tags` uses the kernel's array type (as the recipes module's
+// string lists do, #166): the kernel checks the shape — an array of
+// strings, at most MAX_TAGS items of at most MAX_TAG_LENGTH
+// characters, null allowed because null clears tags — and
+// normalizeTags() applies the semantics on top (trim, de-duplicate,
+// drop empties). The description stays so MCP clients building
+// arguments from inputSchema see the shape in words too.
+const TAGS_PROP = {
+  type: ["array", "null"],
+  maxItems: MAX_TAGS,
+  items: { type: "string", maxLength: MAX_TAG_LENGTH },
+  description: "array of strings",
+};
 
 const TOOLS = [
   {

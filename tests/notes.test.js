@@ -96,9 +96,9 @@ test("notes: MCP create is visible over REST and the tool list is exactly the si
 test("notes: tools/list advertises the tags shape on create_note and update_note", async () => {
   const { client, tokens } = await setupNotes();
   const tools = await client.mcpList(tokens.a);
-  // The kernel has no array type yet, so tags is validated in the
-  // handler; the advertised schema must still tell clients building
-  // arguments from inputSchema to send an array of strings.
+  // The advertised schema must tell clients building arguments from
+  // inputSchema to send an array of strings: the typed array schema
+  // plus the plain-words description.
   for (const name of ["create_note", "update_note"]) {
     const tool = tools.find((t) => t.name === name);
     assert.ok(tool, `${name} is listed`);
@@ -275,18 +275,18 @@ test("notes: validation rejects bad creates identically on REST and MCP", async 
     assert.equal(r.json.error.code, "validation_error");
   }
   const mcpBad = await client.mcp(tokens.a, "tools/call", { name: "create_note", arguments: { title: "x", tags: "nope" } });
-  assert.equal(mcpBad.json.result.isError, true);
-  assert.equal(mcpBad.json.result.structuredContent.error.code, "validation_error");
+  assert.equal(mcpBad.json.error.code, -32602);
+  assert.equal(mcpBad.json.error.message, "tags must be an array or null");
 });
 
 test("notes: tag validation guards the update path on REST and MCP", async () => {
   const { client, tokens } = await setupNotes();
   const note = await createNote(client, tokens.a, { title: "Update target", tags: ["orig"] });
 
-  // The kernel has no array type, so on update_note the handler's
-  // normalizeTags() call is the ONLY guard against a non-array tags
-  // value reaching the stored JSON. Each of these must be a 400 and
-  // must leave the stored tags untouched.
+  // The kernel's array schema is the first guard against a non-array
+  // tags value reaching the stored JSON, with normalizeTags() as the
+  // semantic layer behind it. Each of these must be a 400 and must
+  // leave the stored tags untouched.
   for (const tags of [
     "x",
     [42],
@@ -304,8 +304,8 @@ test("notes: tag validation guards the update path on REST and MCP", async () =>
   const mcpBad = await client.mcp(tokens.a, "tools/call", {
     name: "update_note", arguments: { id: note.id, tags: "nope" },
   });
-  assert.equal(mcpBad.json.result.isError, true);
-  assert.equal(mcpBad.json.result.structuredContent.error.code, "validation_error");
+  assert.equal(mcpBad.json.error.code, -32602);
+  assert.equal(mcpBad.json.error.message, "tags must be an array or null");
 
   const normalized = await client.req("PATCH", `/api/v1/notes/${note.id}`, {
     token: tokens.a, body: { tags: [" a ", "a"] },
