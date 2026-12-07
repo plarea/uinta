@@ -125,10 +125,15 @@ async function createNote(ctx, args = {}) {
 async function listNotes(ctx, args = {}) {
   const { db, user } = ctx;
   const page = pageParams(args);
+  // Sort on created_at, never updated_at: offset cursors assume the
+  // sort key is stable, and an edit bumps updated_at — sorting on it
+  // made an edited note jump to the front mid-pagination, so later
+  // pages repeated or skipped notes. created_at never changes, like
+  // every other module's sort key. updated_at is still returned.
   const rows = await all(
     db,
     `SELECT * FROM notes_notes WHERE user_id = ? AND deleted_at IS NULL
-      ORDER BY updated_at DESC, rowid DESC
+      ORDER BY created_at DESC, rowid DESC
       LIMIT ? OFFSET ?`,
     user.id, page.limit, page.offset,
   );
@@ -164,7 +169,7 @@ async function searchNotes(ctx, args = {}) {
        AND (title LIKE ? ESCAPE '\\'
          OR body LIKE ? ESCAPE '\\'
          OR EXISTS (SELECT 1 FROM json_each(notes_notes.tags) WHERE json_each.value LIKE ? ESCAPE '\\'))
-      ORDER BY updated_at DESC, rowid DESC
+      ORDER BY created_at DESC, rowid DESC
       LIMIT ? OFFSET ?`,
     user.id, pattern, pattern, pattern, page.limit, page.offset,
   );
@@ -233,13 +238,13 @@ const TOOLS = [
     handler: createNote,
   },
   {
-    def: { name: "list_notes", description: "List notes, most recently updated first (paginated: limit/cursor, see next_cursor).", inputSchema: { type: "object", properties: { ...PAGE_SCHEMA_PROPS } } },
+    def: { name: "list_notes", description: "List notes, newest first (paginated: limit/cursor, see next_cursor).", inputSchema: { type: "object", properties: { ...PAGE_SCHEMA_PROPS } } },
     handler: listNotes,
   },
   {
     def: {
       name: "search_notes",
-      description: "Search notes by text (title, body, tags), most recently updated first (paginated: limit/cursor, see next_cursor).",
+      description: "Search notes by text (title, body, tags), newest first (paginated: limit/cursor, see next_cursor).",
       inputSchema: {
         type: "object",
         properties: { q: { type: "string", minLength: 1, maxLength: 200 }, ...PAGE_SCHEMA_PROPS },

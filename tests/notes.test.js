@@ -106,7 +106,7 @@ test("notes: tools/list advertises the tags shape on create_note and update_note
   }
 });
 
-test("notes: list is most-recently-updated first and paginates", async () => {
+test("notes: list is newest first and paginates", async () => {
   const { client, tokens } = await setupNotes();
   const n1 = await createNote(client, tokens.a, { title: "one" });
   const n2 = await createNote(client, tokens.a, { title: "two" });
@@ -119,6 +119,52 @@ test("notes: list is most-recently-updated first and paginates", async () => {
   const page2 = await client.req("GET", `/api/v1/notes?limit=2&cursor=${page1.json.next_cursor}`, { token: tokens.a });
   assert.deepEqual(page2.json.notes.map((n) => n.id), [n1.id]);
   assert.equal(page2.json.next_cursor, null);
+});
+
+test("notes: paging is stable when a note is edited between page fetches", async () => {
+  const { client, tokens, db } = await setupNotes();
+  const created = [];
+  for (const title of ["one", "two", "three", "four", "five"]) {
+    created.push(await createNote(client, tokens.a, { title: `stable ${title}`, body: "paging drill" }));
+  }
+  const [n1, n2, n3, n4, n5] = created;
+
+  const page1 = await client.req("GET", "/api/v1/notes?limit=2", { token: tokens.a });
+  assert.deepEqual(page1.json.notes.map((n) => n.id), [n5.id, n4.id]);
+
+  // Edit a note that sits on page 2. List sorts on created_at, which
+  // an edit never changes, so the edit must not move it. The PATCH
+  // stamps updated_at from the wall clock; at millisecond resolution
+  // that can tie with the creates, so bump the stored value directly
+  // to make this note unambiguously the most recently updated one —
+  // under the old updated_at sort it would jump to position 0 and
+  // page 2 would repeat n4 instead of starting at n3.
+  const patched = await client.req("PATCH", `/api/v1/notes/${n3.id}`, {
+    token: tokens.a, body: { body: "paging drill, edited" },
+  });
+  assert.equal(patched.status, 200);
+  await run(db, "UPDATE notes_notes SET updated_at = ? WHERE id = ?", "2999-01-01T00:00:00.000Z", n3.id);
+
+  const page2 = await client.req("GET", `/api/v1/notes?limit=2&cursor=${page1.json.next_cursor}`, { token: tokens.a });
+  assert.deepEqual(page2.json.notes.map((n) => n.id), [n3.id, n2.id],
+    "the edited note keeps its created-order slot: no duplicate, no skip");
+  const page3 = await client.req("GET", `/api/v1/notes?limit=2&cursor=${page2.json.next_cursor}`, { token: tokens.a });
+  assert.deepEqual(page3.json.notes.map((n) => n.id), [n1.id]);
+  assert.equal(page3.json.next_cursor, null);
+
+  // Same for search: fetch page 1 of the matches, edit a page-2
+  // match (keeping it matching), and page 2 is exactly the remaining
+  // matches in created order.
+  const sPage1 = await client.req("GET", "/api/v1/notes?q=paging&limit=2", { token: tokens.a });
+  assert.deepEqual(sPage1.json.notes.map((n) => n.id), [n5.id, n4.id]);
+  const sPatched = await client.req("PATCH", `/api/v1/notes/${n2.id}`, {
+    token: tokens.a, body: { title: "stable two, edited" },
+  });
+  assert.equal(sPatched.status, 200);
+  await run(db, "UPDATE notes_notes SET updated_at = ? WHERE id = ?", "2999-06-01T00:00:00.000Z", n2.id);
+  const sPage2 = await client.req("GET", `/api/v1/notes?q=paging&limit=2&cursor=${sPage1.json.next_cursor}`, { token: tokens.a });
+  assert.deepEqual(sPage2.json.notes.map((n) => n.id), [n3.id, n2.id],
+    "search paging is equally stable across an edit");
 });
 
 // ---------- search ----------
