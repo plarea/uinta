@@ -69,23 +69,55 @@ test("rollout: migration seeds module:recipes default OFF; enablement alone surf
   assert.equal(mods.json.modules.find((m) => m.key === "calories").enabled, true);
 });
 
-test("rollout: PATCH /api/v1/modules reports the effective state, not the requested one", async () => {
+test("rollout: PATCH enabling recipes while the flag is off is refused and stores no row", async () => {
   const { client, db, users } = await setup();
   const session = await sessionCookie(db, users.a.id);
-  // Flag off: the user turns recipes on, but the PATCH response must
-  // say enabled: false, matching what GET /api/v1/modules reports.
+  // Flag off: the enable is refused outright (400 module_not_available)
+  // rather than stored-and-masked. A stored enabled row could never be
+  // cleared from the page (an unchecked box only ever sends
+  // enabled: true) and would silently activate when the flag flips.
+  const refused = await client.req("PATCH", "/api/v1/modules", {
+    session, body: { key: "recipes", enabled: true },
+  });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.json.error.code, "module_not_available");
+  const rows = await all(
+    db, "SELECT enabled FROM core_user_tools WHERE user_id = ? AND tool_key = 'recipes'", users.a.id,
+  );
+  assert.deepEqual(rows, [], "no enablement row was stored");
+  // Disabling stays allowed with the flag off, so a stale row written
+  // before the refusal existed can still be cleared.
+  await run(
+    db, "INSERT INTO core_user_tools (user_id, tool_key, enabled) VALUES (?, 'recipes', 1)", users.a.id,
+  );
+  const off = await client.req("PATCH", "/api/v1/modules", {
+    session, body: { key: "recipes", enabled: false },
+  });
+  assert.equal(off.status, 200);
+  assert.equal(off.json.module.enabled, false);
+  const cleared = await first(
+    db, "SELECT enabled FROM core_user_tools WHERE user_id = ? AND tool_key = 'recipes'", users.a.id,
+  );
+  assert.equal(cleared.enabled, 0, "the stale row was cleared");
+  // Once the gate opens for this user, the same enable succeeds and
+  // the PATCH reports the effective state: true.
+  await openGate(db, users.a.id);
   const patched = await client.req("PATCH", "/api/v1/modules", {
     session, body: { key: "recipes", enabled: true },
   });
   assert.equal(patched.status, 200);
-  assert.equal(patched.json.module.key, "recipes");
-  assert.equal(patched.json.module.enabled, false, "flag off: the response must not echo the requested true");
-  // Once the gate opens for this user, the same PATCH reports true.
+  assert.equal(patched.json.module.enabled, true);
+});
+
+test("rollout: MCP initialize names recipes only once the gate is open for the user", async () => {
+  const { client, db, tokens, users } = await setup();
+  const before = await client.mcp(tokens.a, "initialize", { protocolVersion: "2025-03-26" });
+  const beforeText = before.json.result.instructions;
+  assert.ok(beforeText.includes("maintenance"), "ungated modules are still named");
+  assert.ok(!beforeText.includes("recipes"), "the dark module is not named");
   await openGate(db, users.a.id);
-  const patched2 = await client.req("PATCH", "/api/v1/modules", {
-    session, body: { key: "recipes", enabled: true },
-  });
-  assert.equal(patched2.json.module.enabled, true);
+  const after = await client.mcp(tokens.a, "initialize", { protocolVersion: "2025-03-26" });
+  assert.ok(after.json.result.instructions.includes("recipes"), "named once the gate opens for this user");
 });
 
 test("rollout: owner user-target ON (admin API) opens the module for that user only", async () => {

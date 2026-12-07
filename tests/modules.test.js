@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setup } from "./helpers.js";
-import { run } from "../src/core/db.js";
+import { all, first, run } from "../src/core/db.js";
 import { PAGE_ASSETS } from "../src/core/page-assets-content.js";
 
 // Stub for the Cloudflare Email Sending binding: captures every send.
@@ -305,4 +305,63 @@ test("a stale enabled row for expenses never surfaces as enabled (A14, #86)", as
     session: sessions.a, body: { key: "expenses", enabled: false },
   });
   assert.equal(off.status, 200);
+});
+
+test("PATCH enabling a module whose module:<key> flag resolves off is refused (module_not_available)", async () => {
+  const { db, client, tokens, sessions, users } = await setup({ withSessions: true });
+  // Define a gate flag for tasks, default OFF, the way migration 0019
+  // gates recipes (#166): the refusal must apply to ANY gated module,
+  // not just recipes. Inserted before any request so the flag
+  // definitions cache starts out seeing it.
+  const now = new Date().toISOString();
+  await run(
+    db,
+    "INSERT INTO core_flags (key, description, default_enabled, created_at, updated_at) VALUES ('module:tasks', NULL, 0, ?, ?)",
+    now, now,
+  );
+
+  const r = await client.req("PATCH", "/api/v1/modules", {
+    session: sessions.a, body: { key: "tasks", enabled: true },
+  });
+  assert.equal(r.status, 400);
+  assert.equal(r.json.error.code, "module_not_available");
+  const rows = await all(
+    db, "SELECT enabled FROM core_user_tools WHERE user_id = ? AND tool_key = 'tasks'", users.a.id,
+  );
+  assert.deepEqual(rows, [], "no enablement row was stored");
+
+  // The gated-off module is not named in the MCP initialize
+  // instructions either: /tools cannot enable it, so the instructions
+  // must not send an agent there for it.
+  const init = await client.mcp(tokens.a, "initialize", { protocolVersion: "2025-03-26" });
+  assert.ok(!init.json.result.instructions.includes("tasks"), "gated-off module is not named");
+  assert.ok(init.json.result.instructions.includes("calories"), "ungated modules are still named");
+
+  // Disabling stays allowed while the gate is closed.
+  const off = await client.req("PATCH", "/api/v1/modules", {
+    session: sessions.a, body: { key: "tasks", enabled: false },
+  });
+  assert.equal(off.status, 200);
+  assert.equal(off.json.module.enabled, false);
+
+  // Ungated modules are unaffected by the new flag's existence.
+  const ok = await client.req("PATCH", "/api/v1/modules", {
+    session: sessions.a, body: { key: "maintenance", enabled: true },
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.module.enabled, true);
+
+  // A user target ON opens the gate for that user: enabling works.
+  const flag = await first(db, "SELECT id FROM core_flags WHERE key = 'module:tasks'");
+  await run(
+    db,
+    `INSERT INTO core_flag_targets (flag_id, target_type, user_id, group_id, percent, enabled, created_at)
+     VALUES (?, 'user', ?, NULL, NULL, 1, ?)`,
+    flag.id, users.a.id, now,
+  );
+  const on = await client.req("PATCH", "/api/v1/modules", {
+    session: sessions.a, body: { key: "tasks", enabled: true },
+  });
+  assert.equal(on.status, 200);
+  assert.equal(on.json.module.enabled, true);
 });

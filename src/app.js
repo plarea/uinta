@@ -299,6 +299,22 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
         }
         const mod = registry.get(body.key);
         if (!mod) throw notFound("module_not_found", `unknown module: ${body.key}`);
+        if (body.enabled) {
+          // A module:<key> flag that resolves OFF for this user makes
+          // the module unavailable, not merely ineffective: refuse the
+          // enable (400 module_not_available) instead of storing an
+          // enabled row the user can neither see take effect nor
+          // clear from the page (an unchecked box only ever sends
+          // enabled: true), which would then silently activate if
+          // the owner later flips the flag (PR #167 review, #166).
+          // Disabling always stays allowed, so a stale row written
+          // before this refusal existed can still be cleared.
+          const flags = await effectiveFlags(db, user.id);
+          const gateKey = `module:${mod.key}`;
+          if (gateKey in flags && !flags[gateKey]) {
+            throw new HttpError(400, "module_not_available", `module '${mod.key}' is not available yet`);
+          }
+        }
         await registry.setEnabled(db, user.id, mod.key, body.enabled);
         // Report the EFFECTIVE state, not the requested one: a
         // module:<key> flag can gate the module off even when the
@@ -864,13 +880,25 @@ async function handleMcp(ctx, request, obs) {
   };
 
   switch (msg.method) {
-    case "initialize":
+    case "initialize": {
+      // Name only the modules this user could actually switch on.
+      // A module whose module:<key> flag resolves off for them is
+      // dark: enabling it at /tools is refused (module_not_available),
+      // so naming it here would send the agent down a path that does
+      // not exist (PR #167 review, #166). With no gate flag defined
+      // for a module this lists it exactly as the static string did.
+      const flags = await effectiveFlags(ctx.db, ctx.user.id);
+      const named = registry.list()
+        .filter((m) => m.implemented)
+        .filter((m) => !(`module:${m.key}` in flags) || flags[`module:${m.key}`])
+        .map((m) => m.key);
       return reply({
         protocolVersion: negotiateProtocolVersion(msg.params?.protocolVersion),
         capabilities: { tools: {} },
         serverInfo: { name: "toolbox", version: SERVER_VERSION },
-        instructions: "Toolbox is an agent-first suite of personal-admin modules (calories, tasks, maintenance, recipes) behind this one MCP endpoint. Your tool list contains only the modules your human has enabled; if one you need is missing, ask them to enable it at https://toolbox.txe.app/tools rather than failing silently. Dates are America/Denver calendar days. The full agent guide is at https://toolbox.txe.app/docs.",
+        instructions: `Toolbox is an agent-first suite of personal-admin modules (${named.join(", ")}) behind this one MCP endpoint. Your tool list contains only the modules your human has enabled; if one you need is missing, ask them to enable it at https://toolbox.txe.app/tools rather than failing silently. Dates are America/Denver calendar days. The full agent guide is at https://toolbox.txe.app/docs.`,
       });
+    }
     case "notifications/initialized":
       return new Response(null, { status: 202 });
     case "ping":
