@@ -144,16 +144,22 @@ a user who has switched on calories, tasks and maintenance sees):
 
 ### GET /api/v1/modules
 
-Lists all modules with catalogue metadata and the caller's state:
+Lists all modules with catalogue metadata and the caller's state.
+`available` says whether the caller can enable the module at all: it
+is false while a `module:<key>` feature flag exists and resolves off
+for the caller (the module ships dark for them until the gate opens),
+and true when no such flag exists or the flag resolves on.
+`enabled` is the caller's effective state, which the gate holds at
+false while it is closed even if a stored toggle is on:
 
 <!-- example: core/modules.response 200 -->
 ```json
 { "modules": [
-  { "key": "calories", "name": "Calories", "description": "Log meals, search foods, and track calories and weight against daily targets.", "implemented": true, "enabled": true },
-  { "key": "tasks", "name": "Tasks", "description": "To-do lists and task tracking.", "implemented": true, "enabled": true },
-  { "key": "expenses", "name": "Expenses", "description": "Manual expense logging and spending review.", "implemented": false, "enabled": false },
-  { "key": "maintenance", "name": "Maintenance", "description": "Maintenance reminders for your home, vehicles, and equipment.", "implemented": true, "enabled": true },
-  { "key": "recipes", "name": "Recipes", "description": "Store, find, and reuse recipes with per-serving nutrition.", "implemented": true, "enabled": false }
+  { "key": "calories", "name": "Calories", "description": "Log meals, search foods, and track calories and weight against daily targets.", "implemented": true, "available": true, "enabled": true },
+  { "key": "tasks", "name": "Tasks", "description": "To-do lists and task tracking.", "implemented": true, "available": true, "enabled": true },
+  { "key": "expenses", "name": "Expenses", "description": "Manual expense logging and spending review.", "implemented": false, "available": true, "enabled": false },
+  { "key": "maintenance", "name": "Maintenance", "description": "Maintenance reminders for your home, vehicles, and equipment.", "implemented": true, "available": true, "enabled": true },
+  { "key": "recipes", "name": "Recipes", "description": "Store, find, and reuse recipes with per-serving nutrition.", "implemented": true, "available": false, "enabled": false }
 ] }
 ```
 
@@ -162,10 +168,15 @@ Lists all modules with catalogue metadata and the caller's state:
 Enables or disables one module for the caller. Body:
 `{ "key": "calories", "enabled": false }`. Returns the updated entry as
 `{ "module": { ... } }` (same shape as one element of the GET list).
-Idempotent. Unknown key: 404 `module_not_found`. Malformed body: 400
-`validation_error`. Users can only toggle their own modules; the
-tenant is implied by auth. The public page at `GET /tools` is a thin
-UI over these two endpoints.
+The returned `enabled` is the module's *effective* state for the
+caller, not merely the requested toggle: a `module:<key>` gate flag
+can hold it at false while the gate is closed. Enabling a module
+whose gate flag resolves off for the caller is refused with 400
+`module_not_available` and stores nothing; disabling is always
+allowed. Idempotent. Unknown key: 404 `module_not_found`. Malformed
+body: 400 `validation_error`. Users can only toggle their own modules;
+the tenant is implied by auth. The public page at `GET /tools` is a
+thin UI over these two endpoints.
 
 ### MCP endpoint
 

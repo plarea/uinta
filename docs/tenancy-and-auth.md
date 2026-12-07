@@ -48,16 +48,25 @@ user has turned on. Enablement gates everything:
 
 - `GET /api/v1/modules` (a data credential or the session) returns the
   full module catalogue for the caller:
-  `{ "modules": [{ "key", "name", "description", "implemented", "enabled" }] }`.
+  `{ "modules": [{ "key", "name", "description", "implemented", "available", "enabled" }] }`.
   `name`/`description` come from the module definitions; `enabled` is
-  this user's state.
+  this user's effective state. `available` is false while a
+  `module:<key>` gate flag exists and resolves off for this user —
+  the module cannot be enabled until the gate opens — and true when
+  no such flag exists or the flag resolves on.
 - `PATCH /api/v1/modules` (**browser session only**, with the
   `X-Toolbox-Page` header) with
   `{ "key": "<module key>", "enabled": true|false }` toggles one module
   for the caller and returns the updated entry as `{ "module": {...} }`.
-  It is idempotent. An unknown key is a `404 module_not_found`; a
-  malformed body is a `400 validation_error`. The tenant is always the
-  token's user — there is no way to toggle another user's modules.
+  The returned `enabled` is the *effective* state, not merely the
+  requested toggle: the gate can hold it at false even when the
+  caller's stored toggle is on. Enabling a module whose gate flag
+  resolves off for the caller is refused with a
+  `400 module_not_available` and stores nothing; disabling is always
+  allowed. It is idempotent. An unknown key is a
+  `404 module_not_found`; a malformed body is a `400 validation_error`.
+  The tenant is always the token's user — there is no way to toggle
+  another user's modules.
 - `GET /tools` is a public page (it serves only a static shell; all
   data flows through the authenticated endpoints above). When the
   browser is signed in, the page loads through the session cookie (see

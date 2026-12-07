@@ -102,7 +102,10 @@ Only the modules your human has enabled exist for you:
   (`-32602`): "tool module '<key>' is not enabled for this user". Its
   REST routes return `404` with code `tool_not_enabled`.
 - Check state with `GET /api/v1/modules`: every module with `key`,
-  `name`, `description`, `implemented`, and this user's `enabled`.
+  `name`, `description`, `implemented`, this user's `enabled`, and
+  `available` — false while the owner gates the module behind a
+  `module:<key>` flag that resolves off for this user, in which case
+  it cannot be enabled until the gate opens.
   (`GET /api/v1/tools` returns the same catalogue in shorter form.)
 - The owner can additionally gate a module behind a **feature flag**
   named `module:<key>` (for example `module:tasks`). When such a flag

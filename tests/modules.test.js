@@ -70,6 +70,7 @@ test("GET /api/v1/modules lists every module with metadata and per-user enabled 
     assert.equal(typeof m.description, "string");
     assert.ok(m.description.length > 0, `${m.key} has a description`);
     assert.equal(typeof m.enabled, "boolean");
+    assert.equal(typeof m.available, "boolean");
   }
   const a = byKey(r.json.modules);
   assert.equal(a.calories.enabled, true);
@@ -255,6 +256,14 @@ test("GET /tools serves the enablement page publicly, without a token", async ()
   assert.ok(r.text.includes('src="/assets/tools.js?v='), "page loads its script asset");
   const script = PAGE_ASSETS["tools.js"];
   assert.ok(script.includes("/api/v1/modules"), "page calls the modules API");
+  // A gated module (available: false) renders its switch inert, the
+  // same treatment unimplemented modules get: a live switch would
+  // only ever PATCH into a module_not_available refusal (#166).
+  assert.ok(
+    script.includes("if (!m.implemented || m.available === false) box.disabled = true;"),
+    "page renders the switch inert for unimplemented and gated modules",
+  );
+  assert.ok(script.includes('" (not available yet)"'), "gated modules are labelled not available yet");
   // The token must never be persisted by the page.
   assert.ok(!script.includes("localStorage"), "page does not use localStorage");
   assert.ok(!script.includes("document.cookie"), "page does not use cookies");
@@ -330,6 +339,14 @@ test("PATCH enabling a module whose module:<key> flag resolves off is refused (m
   );
   assert.deepEqual(rows, [], "no enablement row was stored");
 
+  // The catalogue reports the gate: tasks is unavailable (and so
+  // effectively disabled) for this user, while ungated modules stay
+  // available — the /tools page renders the gated switch inert.
+  const gated = byKey((await client.req("GET", "/api/v1/modules", { token: tokens.a })).json.modules);
+  assert.equal(gated.tasks.available, false);
+  assert.equal(gated.tasks.enabled, false);
+  assert.equal(gated.calories.available, true);
+
   // The gated-off module is not named in the MCP initialize
   // instructions either: /tools cannot enable it, so the instructions
   // must not send an agent there for it.
@@ -343,6 +360,7 @@ test("PATCH enabling a module whose module:<key> flag resolves off is refused (m
   });
   assert.equal(off.status, 200);
   assert.equal(off.json.module.enabled, false);
+  assert.equal(off.json.module.available, false, "the entry still reports the closed gate");
 
   // Ungated modules are unaffected by the new flag's existence.
   const ok = await client.req("PATCH", "/api/v1/modules", {
@@ -364,4 +382,8 @@ test("PATCH enabling a module whose module:<key> flag resolves off is refused (m
   });
   assert.equal(on.status, 200);
   assert.equal(on.json.module.enabled, true);
+  assert.equal(on.json.module.available, true);
+  const open = byKey((await client.req("GET", "/api/v1/modules", { token: tokens.a })).json.modules);
+  assert.equal(open.tasks.available, true, "the catalogue reports the gate open for this user");
+  assert.equal(open.tasks.enabled, true);
 });

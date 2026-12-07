@@ -65,8 +65,13 @@ test("rollout: migration seeds module:recipes default OFF; enablement alone surf
   assert.equal(rest.json.error.code, "tool_not_enabled");
   const mods = await client.req("GET", "/api/v1/modules", { token: tokens.a });
   assert.equal(mods.json.modules.find((m) => m.key === "recipes").enabled, false);
+  // The catalogue reports the gate itself: recipes is not available
+  // to this user while the flag is off, so the /tools page renders
+  // its switch inert instead of offering a toggle that only errors.
+  assert.equal(mods.json.modules.find((m) => m.key === "recipes").available, false);
   // Other modules are untouched by the new flag's existence.
   assert.equal(mods.json.modules.find((m) => m.key === "calories").enabled, true);
+  assert.equal(mods.json.modules.find((m) => m.key === "calories").available, true);
 });
 
 test("rollout: PATCH enabling recipes while the flag is off is refused and stores no row", async () => {
@@ -107,6 +112,10 @@ test("rollout: PATCH enabling recipes while the flag is off is refused and store
   });
   assert.equal(patched.status, 200);
   assert.equal(patched.json.module.enabled, true);
+  assert.equal(patched.json.module.available, true);
+  const mods = await client.req("GET", "/api/v1/modules", { session });
+  assert.equal(mods.json.modules.find((m) => m.key === "recipes").available, true);
+  assert.equal(mods.json.modules.find((m) => m.key === "recipes").enabled, true);
 });
 
 test("rollout: MCP initialize names recipes only once the gate is open for the user", async () => {

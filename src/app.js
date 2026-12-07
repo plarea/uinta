@@ -299,28 +299,28 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
         }
         const mod = registry.get(body.key);
         if (!mod) throw notFound("module_not_found", `unknown module: ${body.key}`);
-        if (body.enabled) {
+        const flags = await effectiveFlags(db, user.id);
+        if (body.enabled && !moduleAvailable(flags, mod.key)) {
           // A module:<key> flag that resolves OFF for this user makes
           // the module unavailable, not merely ineffective: refuse the
           // enable (400 module_not_available) instead of storing an
-          // enabled row the user can neither see take effect nor
-          // clear from the page (an unchecked box only ever sends
-          // enabled: true), which would then silently activate if
-          // the owner later flips the flag (PR #167 review, #166).
-          // Disabling always stays allowed, so a stale row written
-          // before this refusal existed can still be cleared.
-          const flags = await effectiveFlags(db, user.id);
-          const gateKey = `module:${mod.key}`;
-          if (gateKey in flags && !flags[gateKey]) {
-            throw new HttpError(400, "module_not_available", `module '${mod.key}' is not available yet`);
-          }
+          // enabled row that cannot take effect while the gate is
+          // closed (PR #167 review, #166). Disabling is always
+          // allowed, so an API caller can clear a stored row at any
+          // time. A stored enablement is the user's preference: if
+          // their gate closes and later reopens, the preference
+          // persists and the module returns with it — by design. The
+          // catalogue reports the gate (available: false) and the
+          // page renders the switch inert while gated, so the page
+          // never offers a toggle that can only error.
+          throw new HttpError(400, "module_not_available", `module '${mod.key}' is not available yet`);
         }
         await registry.setEnabled(db, user.id, mod.key, body.enabled);
         // Report the EFFECTIVE state, not the requested one: a
         // module:<key> flag can gate the module off even when the
         // user's own toggle is on (PR #167 review, issue #166).
         const enabled = (await registry.enabledKeys(db, user.id)).includes(mod.key);
-        return jsonResponse(200, { module: moduleEntry(mod, enabled) });
+        return jsonResponse(200, { module: moduleEntry(mod, enabled, moduleAvailable(flags, mod.key)) });
       } },
     { method: "GET", path: "/api/v1/tokens", auth: SESSION,
       handler: async ({ user }) => jsonResponse(200, { tokens: await listUserTokens(db, user.id) }) },
@@ -352,8 +352,9 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
     { method: "GET", path: "/api/v1/modules", auth: [SESSION, DATA],
       handler: async ({ user }) => {
         const enabled = new Set(await registry.enabledKeys(db, user.id));
+        const flags = await effectiveFlags(db, user.id);
         return jsonResponse(200, {
-          modules: registry.list().map((m) => moduleEntry(m, enabled.has(m.key))),
+          modules: registry.list().map((m) => moduleEntry(m, enabled.has(m.key), moduleAvailable(flags, m.key))),
         });
       } },
     // Caller read for feature flags (issue #22): the caller's own
@@ -710,14 +711,25 @@ export function createApp({ db, foodProviders = null, env = {}, waitUntil = null
 }
 
 
+// Can this user enable module `key` at all right now? A module is
+// unavailable only while a module:<key> gate flag exists and resolves
+// OFF for the user; with no gate flag defined, or the flag on, the
+// module is available and enablement is purely the user's toggle.
+function moduleAvailable(flags, key) {
+  const gateKey = `module:${key}`;
+  return !(gateKey in flags) || Boolean(flags[gateKey]);
+}
+
 // The public shape of one module for /api/v1/modules: catalogue metadata
-// from the module definition plus this user's enablement state.
-function moduleEntry(m, enabled) {
+// from the module definition plus this user's enablement state and
+// whether the module is available to them at all (see moduleAvailable).
+function moduleEntry(m, enabled, available) {
   return {
     key: m.key,
     name: m.name,
     description: m.description ?? "",
     implemented: m.implemented,
+    available,
     enabled,
   };
 }
