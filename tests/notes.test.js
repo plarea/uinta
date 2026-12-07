@@ -233,6 +233,43 @@ test("notes: validation rejects bad creates identically on REST and MCP", async 
   assert.equal(mcpBad.json.result.structuredContent.error.code, "validation_error");
 });
 
+test("notes: tag validation guards the update path on REST and MCP", async () => {
+  const { client, tokens } = await setupNotes();
+  const note = await createNote(client, tokens.a, { title: "Update target", tags: ["orig"] });
+
+  // The kernel has no array type, so on update_note the handler's
+  // normalizeTags() call is the ONLY guard against a non-array tags
+  // value reaching the stored JSON. Each of these must be a 400 and
+  // must leave the stored tags untouched.
+  for (const tags of [
+    "x",
+    [42],
+    {},
+    Array.from({ length: 21 }, (_, i) => `t${i}`),
+    ["y".repeat(51)],
+  ]) {
+    const r = await client.req("PATCH", `/api/v1/notes/${note.id}`, { token: tokens.a, body: { tags } });
+    assert.equal(r.status, 400, JSON.stringify(tags));
+    assert.equal(r.json.error.code, "validation_error");
+  }
+  const afterBad = await client.req("GET", `/api/v1/notes/${note.id}`, { token: tokens.a });
+  assert.deepEqual(afterBad.json.note.tags, ["orig"], "rejected updates write nothing");
+
+  const mcpBad = await client.mcp(tokens.a, "tools/call", {
+    name: "update_note", arguments: { id: note.id, tags: "nope" },
+  });
+  assert.equal(mcpBad.json.result.isError, true);
+  assert.equal(mcpBad.json.result.structuredContent.error.code, "validation_error");
+
+  const normalized = await client.req("PATCH", `/api/v1/notes/${note.id}`, {
+    token: tokens.a, body: { tags: [" a ", "a"] },
+  });
+  assert.equal(normalized.status, 200);
+  assert.deepEqual(normalized.json.note.tags, ["a"], "update trims and de-duplicates tags like create does");
+  const afterGood = await client.req("GET", `/api/v1/notes/${note.id}`, { token: tokens.a });
+  assert.deepEqual(afterGood.json.note.tags, ["a"]);
+});
+
 // ---------- idempotency ----------
 
 test("notes: create is idempotent per key, and a changed payload conflicts", async () => {
