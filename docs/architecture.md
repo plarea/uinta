@@ -18,7 +18,7 @@ endpoint, and pick up where they left off.
   registry, per-user enablement, DB helpers, time handling, and the
   standard error shape. Modules never re-implement any of it.
 - Tables are prefixed per module (`core_`, `cal_`, `task_`, `exp_`,
-  `maint_`, `recipe_`) inside the single database, with migrations in `migrations/`.
+  `maint_`, `recipe_`, `notes_`) inside the single database, with migrations in `migrations/`.
 
 A module gets split into its own service only if it earns it (for example,
 if expense bank-sync ever needs a separate security boundary). Extracting

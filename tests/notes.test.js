@@ -93,6 +93,19 @@ test("notes: MCP create is visible over REST and the tool list is exactly the si
   assert.deepEqual(got.json.note.tags, ["meta"]);
 });
 
+test("notes: tools/list advertises the tags shape on create_note and update_note", async () => {
+  const { client, tokens } = await setupNotes();
+  const tools = await client.mcpList(tokens.a);
+  // The kernel has no array type yet, so tags is validated in the
+  // handler; the advertised schema must still tell clients building
+  // arguments from inputSchema to send an array of strings.
+  for (const name of ["create_note", "update_note"]) {
+    const tool = tools.find((t) => t.name === name);
+    assert.ok(tool, `${name} is listed`);
+    assert.equal(tool.inputSchema.properties.tags.description, "array of strings");
+  }
+});
+
 test("notes: list is most-recently-updated first and paginates", async () => {
   const { client, tokens } = await setupNotes();
   const n1 = await createNote(client, tokens.a, { title: "one" });

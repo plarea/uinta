@@ -208,7 +208,11 @@ async function deleteNote(ctx, args = {}) {
 
 // `tags` carries no `type` on purpose: the validation kernel has no
 // array type (see the header comment); normalizeTags() enforces it.
-const TAGS_PROP = {};
+// The description still advertises the shape so MCP clients building
+// arguments from inputSchema know to send an array of strings. The
+// typed array schema follows once the kernel gains array support
+// (landing with the recipes module, PR #167).
+const TAGS_PROP = { description: "array of strings" };
 
 const TOOLS = [
   {

@@ -1,7 +1,7 @@
 -- Notes module (issue #18). All user-data tables prefixed notes_ and
 -- scoped by user_id. Soft deletes (deleted_at), matching the other
 -- modules. Tags are stored as a JSON array of strings in a TEXT
--- column; search matches title, body and the tags JSON with LIKE.
+-- column; search matches title, body and each tag value (json_each) with LIKE.
 --
 -- Rollout: the module ships dark. The seed at the bottom creates the
 -- module:notes flag definition with default OFF, so the registry's
