@@ -370,6 +370,8 @@ async function seedEveryUserTable(db, userId, tag) {
   await run(db, "INSERT OR IGNORE INTO core_group_members (group_id, user_id) VALUES (9001, ?)", userId);
   await run(db, `INSERT INTO core_flag_targets (flag_id, target_type, user_id, enabled, created_at)
     VALUES (9001, 'user', ?, 1, ?)`, userId, now);
+  await run(db, `INSERT INTO core_feedback (user_id, category, summary, created_at)
+    VALUES (?, 'other', ?, ?)`, userId, tag, now);
 }
 
 const countUserRows = async (db, table, userId) =>

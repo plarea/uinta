@@ -307,14 +307,18 @@ test("core list functions apply the shared bound", async () => {
       `page-flag-${String(i).padStart(2, "0")}`, NOW, NOW,
     );
   }
+  // 55 seeded here plus the `feedback` (0020, #17) and
+  // `module:recipes` (0019, #166) flags the migrations seed (they
+  // sort first): page 1 is the bound (the two seeds plus
+  // page-flag-00..47), page 2 is exactly the remaining seven —
+  // pinned by key, so an off-by-N offset cannot pass by returning
+  // the wrong page-flag rows.
   const flagsPage1 = await listFlagsWithTargets(db);
   assert.equal(flagsPage1.length, 50);
   const flagsPage2 = await listFlagsWithTargets(db, { cursor: encodeCursor(50) });
-  // 55 fixture flags + the module:recipes flag seeded by migration
-  // 0019 (#166), which sorts first: page 2 is the last six fixtures.
-  assert.equal(flagsPage2.length, 6);
+  assert.equal(flagsPage2.length, 7);
   assert.deepEqual(flagsPage2.map((f) => f.key), [
-    "page-flag-49", "page-flag-50", "page-flag-51", "page-flag-52", "page-flag-53", "page-flag-54",
+    "page-flag-48", "page-flag-49", "page-flag-50", "page-flag-51", "page-flag-52", "page-flag-53", "page-flag-54",
   ]);
 });
 

@@ -98,8 +98,12 @@ Details: "Failed-auth logging and throttling (#89)" in
 4. **Dispatch.** REST: the router matches the path against enabled
    modules' routes (a disabled module's route is `404
    tool_not_enabled`). MCP: `tools/list` is built from enabled modules
-   only; `tools/call` dispatches to the owning module's handler, or
-   errors if that module is not enabled.
+   plus the one core tool, `submit_feedback`, listed while the
+   `feedback` feature flag resolves on for the user; `tools/call`
+   dispatches to the owning module's handler, or errors if that
+   module is not enabled. `submit_feedback` has no owning module:
+   `app.js` dispatches it to `core/feedback.js` while its flag is on,
+   and it is an unknown tool while the flag is off.
 5. **Handle.** Handlers receive a context `{ db, user, env,
    foodProviders }` and return `{ status, body }`. All data access is
    scoped by `user.id`.
@@ -140,6 +144,15 @@ Core infrastructure in `src/core/`, always on, no module registration:
   such a flag default-OFF, which is how a new module ships dark: the
   flag exists, but no user is targeted until the owner enables it
   (recipes, migration 0019, is the first module to ship this way).
+- **Feedback**: in-product feedback that assistants file on their
+  user's behalf (`feedback.js`): the `submit_feedback` MCP tool and
+  `POST /api/v1/feedback`, gated by the `feedback` feature flag
+  (seeded by migration 0020, default off) rather than module
+  enablement, with a per-account daily cap enforced as a condition on
+  the insert itself. The owner reads submissions through
+  `GET /api/v1/admin/feedback` and the `/admin` page — never over
+  MCP — and `core_feedback` rows are part of the account-deletion
+  cascade (`account.js`).
 - **Account self-service**: account pages, session management, OAuth
   connections (list and disconnect the user's grants through the
   provider's helpers; "sign out everywhere" also disconnects them,

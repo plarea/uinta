@@ -162,6 +162,7 @@ test("PINNED: the core (non-module) routes and their auth classes", async () => 
     "GET /api/v1/flags [session|data]",
     "* /mcp [data]",
     "GET /api/v1/tools [data]",
+    "POST /api/v1/feedback [data]",
   ]);
   // Every module route is registered through the same table as `data`.
   const moduleRoutes = app.routes.describe().filter((r) => r.path.startsWith("^"));
