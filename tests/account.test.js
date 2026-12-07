@@ -349,6 +349,10 @@ async function seedEveryUserTable(db, userId, tag) {
     VALUES (?, ?, ?, 1000, '2026-12-01', ?)`, uuid(), userId, assetId, now);
   await run(db, `INSERT INTO maint_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
     VALUES (?, 'create_asset', ?, 'h', 200, '{}', ?)`, userId, `k-${tag}`, now);
+  await run(db, `INSERT INTO recipe_recipes (id, user_id, title, ingredients, instructions, created_at, updated_at)
+    VALUES (?, ?, ?, '[]', '[]', ?, ?)`, uuid(), userId, tag, now, now);
+  await run(db, `INSERT INTO recipe_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
+    VALUES (?, 'create_recipe', ?, 'h', 200, '{}', ?)`, userId, `k-${tag}`, now);
   await run(db, `INSERT INTO core_api_tokens (id, user_id, token_hash, label, created_at)
     VALUES (?, ?, ?, 'seed', ?)`, uuid(), userId, `hash-${tag}`, now);
   await run(db, `INSERT INTO core_sessions (id, user_id, token_hash, created_at, expires_at)

@@ -93,8 +93,9 @@ import { defaultProviders } from "./tools/calories/providers.js";
 import { tasksModule } from "./tools/tasks/index.js";
 import { expensesModule } from "./tools/expenses/index.js";
 import { maintenanceModule } from "./tools/maintenance/index.js";
+import { recipesModule } from "./tools/recipes/index.js";
 
-export const registry = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule]);
+export const registry = new Registry([caloriesModule, tasksModule, expensesModule, maintenanceModule, recipesModule]);
 
 function isApiSurface(pathname) {
   return pathname === "/mcp" || pathname.startsWith("/api/v1/");
@@ -864,7 +865,7 @@ async function handleMcp(ctx, request, obs) {
         protocolVersion: negotiateProtocolVersion(msg.params?.protocolVersion),
         capabilities: { tools: {} },
         serverInfo: { name: "toolbox", version: SERVER_VERSION },
-        instructions: "Toolbox is an agent-first suite of personal-admin modules (calories, tasks, maintenance) behind this one MCP endpoint. Your tool list contains only the modules your human has enabled; if one you need is missing, ask them to enable it at https://toolbox.txe.app/tools rather than failing silently. Dates are America/Denver calendar days. The full agent guide is at https://toolbox.txe.app/docs.",
+        instructions: "Toolbox is an agent-first suite of personal-admin modules (calories, tasks, maintenance, recipes) behind this one MCP endpoint. Your tool list contains only the modules your human has enabled; if one you need is missing, ask them to enable it at https://toolbox.txe.app/tools rather than failing silently. Dates are America/Denver calendar days. The full agent guide is at https://toolbox.txe.app/docs.",
       });
     case "notifications/initialized":
       return new Response(null, { status: 202 });

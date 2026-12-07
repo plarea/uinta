@@ -358,7 +358,9 @@ test("admin: empty state renders for an admin", async () => {
   assert.ok(body.includes("Toolbox admin"));
   assert.ok(body.includes("No errors in the last 30 days."));
   assert.ok(body.includes("No invites yet."));
-  assert.ok(body.includes("No flags yet."));
+  // Not "No flags yet.": migration 0019 (#166) seeds the module:recipes
+  // flag, so the Flags section lists exactly that one on a fresh DB.
+  assert.ok(body.includes("module:recipes"));
   assert.ok(body.includes("No groups yet."));
   assertEscaped(body, admin.email, `${XSS_ESCAPED}@example.com`);
 });

@@ -9,11 +9,13 @@
 //
 // The supported subset is exactly what the tools declare:
 //   type: "string" | "number" | "integer" | "boolean" | "object" |
-//         "null", or an array of those (e.g. ["string", "null"])
+//         "array" | "null", or an array of those (e.g. ["string", "null"])
 //   required / properties (objects; unknown keys are rejected)
 //   string: maxLength (raw length), minLength (measured on the TRIMMED
 //           value, so minLength: 1 is the suite's "non-empty" rule),
 //           enum, format: "date" (a real YYYY-MM-DD calendar date)
+//   array: maxItems / minItems, and items (a schema applied to every
+//          element; added for the recipes module's string lists, #166)
 //   number/integer: minimum, maximum, exclusiveMinimum (numeric form),
 //           multipleOf (with float tolerance, e.g. 0.1 for 1dp values)
 //   enum on any type (membership is exact, null included when listed)
@@ -40,12 +42,13 @@ function matchesType(v, t) {
     case "integer": return Number.isInteger(v);
     case "boolean": return typeof v === "boolean";
     case "object": return v !== null && typeof v === "object" && !Array.isArray(v);
+    case "array": return Array.isArray(v);
     case "null": return v === null;
     default: return false;
   }
 }
 
-const ARTICLES = { string: "a string", number: "a number", integer: "an integer", boolean: "a boolean", object: "an object", null: "null" };
+const ARTICLES = { string: "a string", number: "a number", integer: "an integer", boolean: "a boolean", object: "an object", array: "an array", null: "null" };
 
 function describeTypes(types) {
   return types.map((t) => ARTICLES[t] ?? t).join(" or ");
@@ -100,6 +103,18 @@ function validateValue(schema, value, field) {
           ? `${field} must be a number with max ${dp} decimal place${dp === 1 ? "" : "s"}`
           : `${field} must be a multiple of ${schema.multipleOf}`);
       }
+    }
+  }
+
+  if (Array.isArray(value)) {
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) {
+      throw badRequest(`${field} must have at most ${schema.maxItems} items`);
+    }
+    if (schema.minItems !== undefined && value.length < schema.minItems) {
+      throw badRequest(`${field} must have at least ${schema.minItems} items`);
+    }
+    if (schema.items !== undefined) {
+      value.forEach((item, i) => validateValue(schema.items, item, `${field}.${i}`));
     }
   }
 

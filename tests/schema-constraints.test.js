@@ -97,23 +97,23 @@ async function seedFixtures(db) {
      VALUES ('mr1', 1, 'a1', 45210, '2026-11-15', ?, NULL)`, TS);
 
   await run(db,
-    "INSERT INTO core_flags (id, key, description, default_enabled, created_at, updated_at) VALUES (1, 'flag-a', NULL, 0, ?, ?)", TS, TS);
+    "INSERT INTO core_flags (id, key, description, default_enabled, created_at, updated_at) VALUES (101, 'flag-a', NULL, 0, ?, ?)", TS, TS);
   await run(db,
-    "INSERT INTO core_flags (id, key, description, default_enabled, created_at, updated_at) VALUES (2, 'flag-b', NULL, 0, ?, ?)", TS, TS);
+    "INSERT INTO core_flags (id, key, description, default_enabled, created_at, updated_at) VALUES (102, 'flag-b', NULL, 0, ?, ?)", TS, TS);
   await run(db,
     "INSERT INTO core_groups (id, name, description, created_at) VALUES (1, 'beta', NULL, ?)", TS);
   await run(db,
     `INSERT INTO core_flag_targets (id, flag_id, target_type, user_id, group_id, percent, enabled, created_at)
-     VALUES (1, 1, 'user', 2, NULL, NULL, 1, ?)`, TS);
+     VALUES (1, 101, 'user', 2, NULL, NULL, 1, ?)`, TS);
   await run(db,
     `INSERT INTO core_flag_targets (id, flag_id, target_type, user_id, group_id, percent, enabled, created_at)
-     VALUES (2, 1, 'group', NULL, 1, NULL, 0, ?)`, TS);
+     VALUES (2, 101, 'group', NULL, 1, NULL, 0, ?)`, TS);
   await run(db,
     `INSERT INTO core_flag_targets (id, flag_id, target_type, user_id, group_id, percent, enabled, created_at)
-     VALUES (3, 1, 'percent', NULL, NULL, 25, 0, ?)`, TS);
+     VALUES (3, 101, 'percent', NULL, NULL, 25, 0, ?)`, TS);
   await run(db,
     `INSERT INTO core_flag_targets (id, flag_id, target_type, user_id, group_id, percent, enabled, created_at)
-     VALUES (4, 2, 'percent', NULL, NULL, 100, 0, ?)`, TS);
+     VALUES (4, 102, 'percent', NULL, NULL, 100, 0, ?)`, TS);
 }
 
 test("0018 survival: pre-0018 rows, foreign keys and indexes survive the rebuilds", async (t) => {
@@ -189,7 +189,7 @@ test("0018 enforcement: out-of-range enum and percent inserts fail at the databa
   await run(db,
     "INSERT INTO maint_assets (id, user_id, name, type, details, created_at, updated_at, deleted_at) VALUES ('a1', 1, 'Furnace', 'home', NULL, ?, ?, NULL)", TS, TS);
   await run(db,
-    "INSERT INTO core_flags (id, key, description, default_enabled, created_at, updated_at) VALUES (1, 'flag-a', NULL, 0, ?, ?)", TS, TS);
+    "INSERT INTO core_flags (id, key, description, default_enabled, created_at, updated_at) VALUES (101, 'flag-a', NULL, 0, ?, ?)", TS, TS);
 
   const entrySql =
     `INSERT INTO cal_entries (id, user_id, date, occurred_at, meal, description, quantity,
@@ -217,7 +217,7 @@ test("0018 enforcement: out-of-range enum and percent inserts fail at the databa
 
   const targetSql =
     `INSERT INTO core_flag_targets (flag_id, target_type, user_id, group_id, percent, enabled, created_at)
-     VALUES (1, ?, NULL, NULL, ?, 0, ?)`;
+     VALUES (101, ?, NULL, NULL, ?, 0, ?)`;
   await assert.rejects(run(db, targetSql, "cohort", null, TS), /CHECK constraint failed/);
   await assert.rejects(run(db, targetSql, "percent", 101, TS), /CHECK constraint failed/);
   await assert.rejects(run(db, targetSql, "percent", -1, TS), /CHECK constraint failed/);
@@ -225,6 +225,6 @@ test("0018 enforcement: out-of-range enum and percent inserts fail at the databa
   await run(db, targetSql, "percent", 0, TS);
   await run(db,
     `INSERT INTO core_flag_targets (flag_id, target_type, user_id, group_id, percent, enabled, created_at)
-     VALUES (1, 'user', 1, NULL, NULL, 1, ?)`, TS);
+     VALUES (101, 'user', 1, NULL, NULL, 1, ?)`, TS);
   db.close();
 });

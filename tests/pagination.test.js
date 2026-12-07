@@ -310,8 +310,12 @@ test("core list functions apply the shared bound", async () => {
   const flagsPage1 = await listFlagsWithTargets(db);
   assert.equal(flagsPage1.length, 50);
   const flagsPage2 = await listFlagsWithTargets(db, { cursor: encodeCursor(50) });
-  assert.equal(flagsPage2.length, 5);
-  assert.ok(flagsPage2.every((f) => f.key.startsWith("page-flag-5")));
+  // 55 fixture flags + the module:recipes flag seeded by migration
+  // 0019 (#166), which sorts first: page 2 is the last six fixtures.
+  assert.equal(flagsPage2.length, 6);
+  assert.deepEqual(flagsPage2.map((f) => f.key), [
+    "page-flag-49", "page-flag-50", "page-flag-51", "page-flag-52", "page-flag-53", "page-flag-54",
+  ]);
 });
 
 test("admin invites/flags and account sessions endpoints page via query params", async () => {

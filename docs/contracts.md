@@ -137,7 +137,8 @@ a user who has switched on calories, tasks and maintenance sees):
   { "key": "calories", "name": "Calories", "implemented": true, "enabled": true },
   { "key": "tasks", "name": "Tasks", "implemented": true, "enabled": true },
   { "key": "expenses", "name": "Expenses", "implemented": false, "enabled": false },
-  { "key": "maintenance", "name": "Maintenance", "implemented": true, "enabled": true }
+  { "key": "maintenance", "name": "Maintenance", "implemented": true, "enabled": true },
+  { "key": "recipes", "name": "Recipes", "implemented": true, "enabled": false }
 ] }
 ```
 
@@ -151,7 +152,8 @@ Lists all modules with catalogue metadata and the caller's state:
   { "key": "calories", "name": "Calories", "description": "Log meals, search foods, and track calories and weight against daily targets.", "implemented": true, "enabled": true },
   { "key": "tasks", "name": "Tasks", "description": "To-do lists and task tracking.", "implemented": true, "enabled": true },
   { "key": "expenses", "name": "Expenses", "description": "Manual expense logging and spending review.", "implemented": false, "enabled": false },
-  { "key": "maintenance", "name": "Maintenance", "description": "Maintenance reminders for your home, vehicles, and equipment.", "implemented": true, "enabled": true }
+  { "key": "maintenance", "name": "Maintenance", "description": "Maintenance reminders for your home, vehicles, and equipment.", "implemented": true, "enabled": true },
+  { "key": "recipes", "name": "Recipes", "description": "Store, find, and reuse recipes with per-serving nutrition.", "implemented": true, "enabled": false }
 ] }
 ```
 
