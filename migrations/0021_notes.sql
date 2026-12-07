@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS notes_notes (
   deleted_at TEXT                         -- soft delete only
 );
 CREATE INDEX IF NOT EXISTS idx_notes_notes_user
-  ON notes_notes(user_id, deleted_at, updated_at);
+  ON notes_notes(user_id, deleted_at, created_at);
 
 CREATE TABLE IF NOT EXISTS notes_idempotency (
   user_id         INTEGER NOT NULL REFERENCES core_users(id),

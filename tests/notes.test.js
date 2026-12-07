@@ -103,7 +103,27 @@ test("notes: tools/list advertises the tags shape on create_note and update_note
     const tool = tools.find((t) => t.name === name);
     assert.ok(tool, `${name} is listed`);
     assert.equal(tool.inputSchema.properties.tags.description, "array of strings");
+    assert.ok(
+      tool.inputSchema.properties.tags.type.includes("array"),
+      `${name} advertises tags as an array type`,
+    );
   }
+});
+
+test("notes: the list query's ORDER BY is served by the 0021 index (no temp B-tree sort)", async () => {
+  const { db, users } = await setupNotes();
+  // The exact listNotes query shape: if the index ever stops covering
+  // (user_id, deleted_at) + the created_at ordering, every page would
+  // re-sort the user's live notes before applying LIMIT/OFFSET.
+  const plan = await all(
+    db,
+    `EXPLAIN QUERY PLAN SELECT * FROM notes_notes WHERE user_id = ? AND deleted_at IS NULL
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT ? OFFSET ?`,
+    users.a.id, 50, 0,
+  );
+  const details = plan.map((r) => r.detail).join("\n");
+  assert.ok(!details.includes("USE TEMP B-TREE FOR ORDER BY"), details);
 });
 
 test("notes: list is newest first and paginates", async () => {
