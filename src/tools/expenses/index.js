@@ -1211,7 +1211,7 @@ const TOOLS = [
   {
     def: {
       name: "import_transactions",
-      description: "Sync a batch of feed transactions, upserted on (feed_name, external_id): new rows are created, changed rows updated in place (revived if removed), identical rows untouched; removed_external_ids soft-deletes rows the feed no longer reports. Re-running the same import changes nothing. Returns created/updated/removed/unchanged counts.",
+      description: "Sync a batch of feed transactions, upserted on (feed_name, external_id): new rows are created, changed rows updated in place (revived if removed), identical rows untouched; removed_external_ids soft-deletes rows the feed no longer reports. Re-running the same import changes nothing. Returns created/updated/removed/unchanged counts. Request bodies are capped at 64 KiB, so split a large sync into batches that fit; each batch is atomic and idempotent, so splitting loses nothing.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1235,8 +1235,8 @@ const TOOLS = [
           account_id: ID_PROP,
           balance_cents: { type: "integer" },
           captured_at: { type: "string", maxLength: 64 },
-          feed_name: { type: ["string", "null"], maxLength: 100 },
-          external_id: { type: ["string", "null"], maxLength: 200 },
+          feed_name: { type: ["string", "null"], minLength: 1, maxLength: 100 },
+          external_id: { type: ["string", "null"], minLength: 1, maxLength: 200 },
         },
         required: ["account_id", "balance_cents"],
       },
@@ -1331,7 +1331,7 @@ const TOOLS = [
   {
     def: {
       name: "import_recurring_streams",
-      description: "Sync a batch of feed recurring streams, upserted on (feed_name, external_id) exactly like import_transactions; removed_external_ids soft-deletes streams the feed no longer reports. Returns created/updated/removed/unchanged counts.",
+      description: "Sync a batch of feed recurring streams, upserted on (feed_name, external_id) exactly like import_transactions; removed_external_ids soft-deletes streams the feed no longer reports. Returns created/updated/removed/unchanged counts. Request bodies are capped at 64 KiB, so split a large sync into batches that fit; each batch is atomic and idempotent, so splitting loses nothing.",
       inputSchema: {
         type: "object",
         properties: {

@@ -38,7 +38,9 @@ after release. The spec is public too — see [`docs/`](docs/).
   `update_task`, `delete_task`, `get_due`), REST under `/api/v1/tasks`.
 - **Maintenance**: implemented — assets, recurring maintenance tasks,
   records, and mileage (13 tools), REST under `/api/v1/maintenance`.
-- **Expenses**: registered stub only, no tools yet.
+- **Expenses**: implemented — accounts, transactions, balance
+  snapshots, and recurring streams (20 tools), REST under
+  `/api/v1/expenses`; gated behind the `module:expenses` flag.
 - **Platform**: request logging with per-request ids, an owner admin
   page (`/admin`) with usage, errors, and kill switches (service pause,
   daily call cap, signup switch); invite-only entitlements with an
@@ -164,7 +166,7 @@ src/tools/calories/     calories module (+ upstream providers)
 src/tools/tasks/        tasks module
 src/tools/maintenance/  maintenance module
 src/tools/notes/        notes module
-src/tools/expenses/     stub (registered, not implemented)
+src/tools/expenses/     expenses module
 src/local/              node:sqlite D1 adapter, in-memory KV stub, dev servers, seed script
 migrations/             D1 migrations (core_ plus per-module prefixed tables); append-only
 tests/                  node:test suites

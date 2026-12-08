@@ -608,6 +608,34 @@ test("expenses: a failed import batch writes nothing — the error propagates an
   assert.equal(rows[0].n, 0, "the failed import wrote zero rows — atomic means all or nothing");
 });
 
+test("expenses: an import over the 64 KiB body cap is a 413 over HTTP, and one that fits succeeds", async () => {
+  const { client, tokens } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  // The documented caller behavior at the platform body limit: the
+  // schema allows 500 items, but request bodies are capped at
+  // MAX_BODY_BYTES (64 KiB), so a large sync must be split into
+  // batches that fit. These two calls pin both sides of that line.
+  const fits = Array.from({ length: 150 }, (_, i) => ({
+    external_id: `http-${i}`, account_id: account.id, date: "2026-12-02",
+    amount_cents: -100 - i, description: "Weekly grocery run at the neighborhood market", category: "groceries",
+  }));
+  const ok = await client.req("POST", "/api/v1/expenses/transactions/import", {
+    token: tokens.a, body: { feed_name: "httpfeed", transactions: fits },
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.equal(ok.json.created, 150);
+
+  const tooBig = Array.from({ length: 200 }, (_, i) => ({
+    external_id: `http-big-${i}`, account_id: account.id, date: "2026-12-02",
+    amount_cents: -100 - i, description: "x".repeat(450), category: "groceries",
+  }));
+  const over = await client.req("POST", "/api/v1/expenses/transactions/import", {
+    token: tokens.a, body: { feed_name: "httpfeed", transactions: tooBig },
+  });
+  assert.equal(over.status, 413);
+  assert.equal(over.json.error.code, "payload_too_large");
+});
+
 // ---------- balance snapshots ----------
 
 test("expenses: record_balance_snapshot's import form upserts with honest counts", async () => {
@@ -643,6 +671,33 @@ test("expenses: record_balance_snapshot's import form upserts with honest counts
   const balances = await client.req("GET", "/api/v1/expenses/balances", { token: tokens.a });
   assert.equal(balances.json.balances[0].balance_cents, 76000);
   assert.equal(balances.json.balances[0].source, "import");
+});
+
+test("expenses: record_balance_snapshot rejects empty feed_name / external_id instead of keying on them", async () => {
+  const { client, tokens } = await setupExpenses();
+  const a = await createAccount(client, tokens.a);
+  const b = await createAccount(client, tokens.a, { name: "Second" });
+  // "" is neither undefined nor null, so without minLength the call
+  // took the import form with the key ("", ""): a snapshot posted
+  // for one account then matched and moved the other's row. Empty
+  // (or whitespace-only) feed keys are a 400 on both surfaces.
+  for (const bad of [
+    { feed_name: "", external_id: "" },
+    { feed_name: " ", external_id: " " },
+    { feed_name: "", external_id: "bal-1" },
+  ]) {
+    const r = await client.req("POST", "/api/v1/expenses/balance-snapshots", {
+      token: tokens.a, body: { account_id: a.id, balance_cents: 100, ...bad },
+    });
+    assert.equal(r.status, 400, JSON.stringify(bad));
+    const m = await client.mcp(tokens.a, "tools/call", {
+      name: "record_balance_snapshot", arguments: { account_id: b.id, balance_cents: 200, ...bad },
+    });
+    assert.equal(m.json.error.code, -32602, JSON.stringify(bad));
+    assert.match(m.json.error.message, /feed_name|external_id/);
+  }
+  const balances = await client.req("GET", "/api/v1/expenses/balances", { token: tokens.a });
+  assert.ok(balances.json.balances.every((x) => x.balance_cents === null), "no snapshot row was written by the rejected calls");
 });
 
 test("expenses: an import-form snapshot re-sent without captured_at is unchanged and keeps its timestamp", async () => {

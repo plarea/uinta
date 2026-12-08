@@ -244,6 +244,9 @@ so re-running the same sync reports every row unchanged and creates
 nothing. `record_balance_snapshot` has the same import form (give
 `feed_name` and `external_id` together), and
 `import_recurring_streams` syncs recurring streams the same way.
+Request bodies are capped at 64 KiB, so split a large sync into
+import batches that fit; each batch is atomic and idempotent, so
+splitting loses nothing.
 
 Mark a transaction between your human's own accounts with
 `is_transfer: true`: `get_spending_summary` (totals by category over

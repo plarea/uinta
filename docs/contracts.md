@@ -1703,7 +1703,10 @@ Syncs one feed's transactions. Request: `feed_name` (required),
 `transactions` (optional, up to 500 items, each
 `{ external_id, account_id, date, amount_cents, description, merchant?, category, is_transfer?, notes? }`),
 `removed_external_ids` (optional, up to 500 of the feed's ids).
-Upsert key: `(feed_name, external_id)`, enforced by a database
+Request bodies are capped at 64 KiB platform-wide, so a sync that
+would exceed it must be split into batches that fit; each batch
+applies atomically and re-runs are no-ops, so splitting loses
+nothing. Upsert key: `(feed_name, external_id)`, enforced by a database
 unique index. A new key creates a row; a known key whose fields
 changed updates in place (a key the feed reports again after a
 removal revives, and counts as updated); an identical key is
@@ -1787,7 +1790,9 @@ imported_read_only`.
 ### import_recurring_streams — `POST /api/v1/expenses/recurring-streams/import` · MCP `import_recurring_streams`
 
 Syncs one feed's recurring streams with the same keying, batch
-guards, atomicity, and counts as `import_transactions`. Items are
+guards, atomicity, and counts as `import_transactions`, including
+the 64 KiB request-body cap: split a large sync into batches that
+fit. Items are
 `{ external_id, name, account_id?, amount_cents, cadence, category, last_seen_date?, next_expected_date?, active? }`.
 Response `200`: `ImportResult`.
 
