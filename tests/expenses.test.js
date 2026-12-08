@@ -63,6 +63,19 @@ function racingInsertDb(db, winner) {
   };
 }
 
+// Wrap a db to record the size of every batch() call, the same
+// spread-wrap shape as racingBatchDb: this is how a test can see
+// the import write chunking that production D1 limits require.
+function countingBatchDb(db, sizes) {
+  return {
+    ...db,
+    batch: async (statements) => {
+      sizes.push(statements.length);
+      return db.batch(statements);
+    },
+  };
+}
+
 const EXPENSE_TOOLS = [
   "create_account", "list_accounts", "get_account", "update_account", "delete_account",
   "create_transaction", "list_transactions", "get_transaction", "update_transaction", "delete_transaction",
@@ -531,6 +544,36 @@ test("expenses: a maximum-size import — 500 items plus 500 removals — applie
   assert.equal(live[0].n, 500, "the new batch is live and the removed batch is gone");
 });
 
+test("expenses: a large transaction import writes in bounded batch chunks, not one batch call", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const sizes = [];
+  const countingDb = countingBatchDb(db, sizes);
+  const items = Array.from({ length: 250 }, (_, i) => ({
+    external_id: `chunk-${i}`, account_id: account.id, date: "2026-12-02",
+    amount_cents: -100 - i, description: `row ${i}`, category: "misc",
+  }));
+  const r = await importTransactionsHandler({ db: countingDb, user: users.a }, { feed_name: "chunkfeed", transactions: items });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.created, 250);
+  assert.deepEqual(sizes, [100, 100, 50], "250 statements land as batch() calls of at most 100");
+});
+
+test("expenses: a large stream import writes in bounded batch chunks, not one batch call", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const sizes = [];
+  const countingDb = countingBatchDb(db, sizes);
+  const streams = Array.from({ length: 150 }, (_, i) => ({
+    external_id: `chunk-str-${i}`, name: `Service ${i}`, account_id: account.id, amount_cents: -999,
+    cadence: "monthly", category: "subscriptions",
+  }));
+  const r = await importStreamsHandler({ db: countingDb, user: users.a }, { feed_name: "chunkfeed", streams });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.created, 150);
+  assert.deepEqual(sizes, [100, 50], "150 statements land as batch() calls of at most 100");
+});
+
 // ---------- balance snapshots ----------
 
 test("expenses: record_balance_snapshot's import form upserts with honest counts", async () => {
@@ -625,7 +668,8 @@ test("expenses: an import-form snapshot whose insert loses the race compares aga
 test("expenses: captured_at must be an ISO 8601 timestamp, not any date-like string", async () => {
   const { client, tokens } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
-  for (const bad of ["12/07/2026", "Dec 7 2026", "2026-12-07 08:00:00", "2026-12-07T08:00:00", "2026-02-30T08:00:00Z"]) {
+  for (const bad of ["12/07/2026", "Dec 7 2026", "2026-12-07 08:00:00", "2026-12-07T08:00:00", "2026-02-30T08:00:00Z",
+    "2026-12-07T08:00:00+99:00", "2026-12-07T08:00:00+05:75", "2026-12-07T08:00:00+14:30"]) {
     const r = await client.req("POST", "/api/v1/expenses/balance-snapshots", {
       token: tokens.a, body: { account_id: account.id, balance_cents: 100, captured_at: bad },
     });
@@ -638,6 +682,11 @@ test("expenses: captured_at must be an ISO 8601 timestamp, not any date-like str
   });
   assert.equal(ok.status, 201);
   assert.equal(ok.json.snapshot.captured_at, "2026-12-07T07:00:00.000Z", "an explicit offset normalizes to UTC");
+  const edge = await client.req("POST", "/api/v1/expenses/balance-snapshots", {
+    token: tokens.a, body: { account_id: account.id, balance_cents: 100, captured_at: "2026-12-07T08:00:00+14:00" },
+  });
+  assert.equal(edge.status, 201, JSON.stringify(edge.json));
+  assert.equal(edge.json.snapshot.captured_at, "2026-12-06T18:00:00.000Z", "the widest real offset, +14:00, is accepted and normalizes to UTC");
 });
 
 test("expenses: list_balance_snapshots bounds the capture day in America/Denver, not UTC", async () => {

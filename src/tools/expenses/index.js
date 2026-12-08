@@ -70,6 +70,19 @@ function checkCapturedAt(value) {
   const m = typeof value === "string" ? CAPTURED_AT_RE.exec(value) : null;
   if (!m) throw badRequest("captured_at must be an ISO 8601 timestamp");
   const [, y, mo, da, h, mi, sec = "0", frac = "", zone] = m;
+  // The regex admits any [+-]HH:MM digits; the ISO 8601 bound for a
+  // zone offset is hours 00-14 (14 only with :00 minutes) and
+  // minutes 00-59. Anything wider (+99:00, +05:75) must be refused
+  // here: the arithmetic below would happily store it as a
+  // different instant, and the wall-clock read-back can't catch it
+  // because a bogus offset cancels out of that check.
+  if (zone !== "Z") {
+    const offH = Number(zone.slice(1, 3));
+    const offM = Number(zone.slice(4, 6));
+    if (offH > 14 || offM > 59 || (offH === 14 && offM !== 0)) {
+      throw badRequest("captured_at must be an ISO 8601 timestamp");
+    }
+  }
   const offsetMs = zone === "Z" ? 0
     : (zone[0] === "+" ? 1 : -1) * (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(4, 6))) * 60_000;
   const utcMs = Date.UTC(+y, +mo - 1, +da, +h, +mi, +sec, Number((frac + "000").slice(0, 3))) - offsetMs;
@@ -501,6 +514,26 @@ async function deleteTransaction(ctx, args = {}) {
 
 // ---------- transaction import (feed sync) ----------
 
+const IMPORT_BATCH_CHUNK = 100;
+
+// Import write statements run in bounded chunks instead of one
+// batch() call: a max-size import builds up to ~1,000 statements,
+// and a single D1 batch that large can hit per-invocation query
+// limits in production (the node:sqlite test adapter has no such
+// limit, so tests alone would never show it). Chunking sits inside
+// the attempt, below the callers' unique-conflict retry: if a chunk
+// dies on the feed-key unique index, the whole attempt re-runs once
+// and its fresh read sees any already-committed chunks as existing
+// rows, so the created/updated/unchanged counts stay honest. A
+// mid-import failure is likewise safe to retry: imports are
+// idempotent, so re-syncing the same feed converges to the same
+// final rows.
+async function batchImportStatements(db, statements) {
+  for (let i = 0; i < statements.length; i += IMPORT_BATCH_CHUNK) {
+    await batch(db, statements.slice(i, i + IMPORT_BATCH_CHUNK));
+  }
+}
+
 // The mutable columns an import upserts, normalized from an import
 // item the way they are stored, so "unchanged" compares like with
 // like.
@@ -583,7 +616,7 @@ async function importTransactions(ctx, args = {}) {
       // An id the feed never sent, or one already removed, changed
       // nothing and is counted nowhere.
     }
-    if (statements.length > 0) await batch(db, statements);
+    await batchImportStatements(db, statements);
     return counts;
   };
 
@@ -593,12 +626,12 @@ async function importTransactions(ctx, args = {}) {
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
     // A concurrent import of the same feed won the insert race: both
-    // attempts read "no row" and both queued INSERTs, and this batch
-    // died on the feed-key unique index. The batch is atomic, so
-    // nothing here was written; re-run once and the winner's rows
-    // now read as unchanged or updated, which is exactly what the
-    // sequential retry would have reported (the A6/#59 rule: a lost
-    // race is never a 500).
+    // attempts read "no row" and both queued INSERTs, and this
+    // attempt died on the feed-key unique index. Re-run once and the
+    // fresh read counts the winner's rows (and any chunk of this
+    // attempt that already landed) as unchanged or updated, which is
+    // exactly what the sequential retry would have reported (the
+    // A6/#59 rule: a lost race is never a 500).
     counts = await attempt();
   }
   return { status: 200, body: { feed_name: feedName, ...counts } };
@@ -965,7 +998,7 @@ async function importRecurringStreams(ctx, args = {}) {
         counts.removed += 1;
       }
     }
-    if (statements.length > 0) await batch(db, statements);
+    await batchImportStatements(db, statements);
     return counts;
   };
 
@@ -975,8 +1008,8 @@ async function importRecurringStreams(ctx, args = {}) {
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
     // Lost insert race against a concurrent import of the same feed:
-    // the batch rolled back whole, so re-run once against the
-    // winner's rows (see importTransactions).
+    // re-run once against a fresh read, where the winner's rows
+    // count as unchanged or updated (see importTransactions).
     counts = await attempt();
   }
   return { status: 200, body: { feed_name: feedName, ...counts } };
