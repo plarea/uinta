@@ -9,7 +9,59 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setup } from "./helpers.js";
 import { registry } from "../src/index.js";
+import { expensesModule } from "../src/tools/expenses/index.js";
 import { all, first, run } from "../src/core/db.js";
+
+const importTransactionsHandler = expensesModule.mcpTools.find((t) => t.def.name === "import_transactions").handler;
+const importStreamsHandler = expensesModule.mcpTools.find((t) => t.def.name === "import_recurring_streams").handler;
+const recordSnapshotHandler = expensesModule.mcpTools.find((t) => t.def.name === "record_balance_snapshot").handler;
+
+// Wrap a db so that just before the first batch() lands, a "winner"
+// runs to completion — the deterministic form of two imports racing:
+// both sides read "no row", the winner commits, and the loser's
+// batch then hits the feed-key unique index.
+function racingBatchDb(db, winner) {
+  let raced = false;
+  return {
+    ...db,
+    batch: async (statements) => {
+      if (!raced) {
+        raced = true;
+        await winner();
+      }
+      return db.batch(statements);
+    },
+  };
+}
+
+// The same race for record_balance_snapshot, whose import form
+// writes with a bare run() instead of a batch: the winner commits
+// its INSERT just before the loser's INSERT executes.
+function racingInsertDb(db, winner) {
+  let raced = false;
+  return {
+    ...db,
+    prepare: (sql) => {
+      const stmt = db.prepare(sql);
+      return {
+        bind: (...args) => {
+          const bound = stmt.bind(...args);
+          return {
+            run: async () => {
+              if (!raced && sql.includes("INSERT INTO exp_balance_snapshots")) {
+                raced = true;
+                await winner();
+              }
+              return bound.run();
+            },
+            first: () => bound.first(),
+            all: () => bound.all(),
+          };
+        },
+      };
+    },
+  };
+}
 
 const EXPENSE_TOOLS = [
   "create_account", "list_accounts", "get_account", "update_account", "delete_account",
@@ -368,6 +420,117 @@ test("expenses: import batch guards — duplicates and foreign accounts fail bef
   assert.equal(rows[0].n, 0, "the failed imports wrote nothing");
 });
 
+test("expenses: two concurrent identical imports — neither 500s, the rows are created exactly once", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const body = { feed_name: "testfeed", transactions: FEED_BATCH(account.id) };
+  const [r1, r2] = await Promise.all([
+    client.req("POST", "/api/v1/expenses/transactions/import", { token: tokens.a, body }),
+    client.req("POST", "/api/v1/expenses/transactions/import", { token: tokens.a, body }),
+  ]);
+  assert.equal(r1.status, 200, JSON.stringify(r1.json));
+  assert.equal(r2.status, 200, JSON.stringify(r2.json));
+  assert.equal(r1.json.created + r2.json.created, 2, "exactly one call created the rows");
+  assert.equal(r1.json.unchanged + r2.json.unchanged, 2, "the other call counted them unchanged");
+  const rows = await all(db, "SELECT COUNT(*) AS n FROM exp_transactions WHERE user_id = ? AND source = 'import'", users.a.id);
+  assert.equal(rows[0].n, 2, "exactly the created rows exist");
+});
+
+test("expenses: two concurrent identical stream imports — neither 500s, the rows are created exactly once", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const body = {
+    feed_name: "testfeed",
+    streams: [{
+      external_id: "str-1", name: "Streaming Service", account_id: account.id, amount_cents: -1599,
+      cadence: "monthly", category: "subscriptions", last_seen_date: "2026-12-01", next_expected_date: "2027-01-01",
+    }],
+  };
+  const [r1, r2] = await Promise.all([
+    client.req("POST", "/api/v1/expenses/recurring-streams/import", { token: tokens.a, body }),
+    client.req("POST", "/api/v1/expenses/recurring-streams/import", { token: tokens.a, body }),
+  ]);
+  assert.equal(r1.status, 200, JSON.stringify(r1.json));
+  assert.equal(r2.status, 200, JSON.stringify(r2.json));
+  assert.equal(r1.json.created + r2.json.created, 1, "exactly one call created the stream");
+  assert.equal(r1.json.unchanged + r2.json.unchanged, 1, "the other call counted it unchanged");
+  const rows = await all(db, "SELECT COUNT(*) AS n FROM exp_recurring_streams WHERE user_id = ?", users.a.id);
+  assert.equal(rows[0].n, 1, "exactly the created row exists");
+});
+
+test("expenses: an import whose batch loses the insert race re-runs and reports the winner's rows unchanged", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const body = { feed_name: "testfeed", transactions: FEED_BATCH(account.id) };
+  let winner;
+  const loserDb = racingBatchDb(db, async () => {
+    winner = await importTransactionsHandler({ db, user: users.a }, body);
+  });
+  const loser = await importTransactionsHandler({ db: loserDb, user: users.a }, body);
+  assert.equal(winner.body.created, 2);
+  assert.equal(loser.status, 200, "the lost race is not a 500");
+  assert.deepEqual(
+    { created: loser.body.created, updated: loser.body.updated, removed: loser.body.removed, unchanged: loser.body.unchanged },
+    { created: 0, updated: 0, removed: 0, unchanged: 2 },
+    "the re-run counts the winner's rows as unchanged",
+  );
+  const rows = await all(db, "SELECT COUNT(*) AS n FROM exp_transactions WHERE user_id = ? AND source = 'import'", users.a.id);
+  assert.equal(rows[0].n, 2, "exactly the created rows exist");
+});
+
+test("expenses: a stream import whose batch loses the insert race re-runs and reports the winner's rows unchanged", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const body = {
+    feed_name: "testfeed",
+    streams: [{
+      external_id: "str-1", name: "Streaming Service", account_id: account.id, amount_cents: -1599,
+      cadence: "monthly", category: "subscriptions", last_seen_date: "2026-12-01", next_expected_date: "2027-01-01",
+    }],
+  };
+  let winner;
+  const loserDb = racingBatchDb(db, async () => {
+    winner = await importStreamsHandler({ db, user: users.a }, body);
+  });
+  const loser = await importStreamsHandler({ db: loserDb, user: users.a }, body);
+  assert.equal(winner.body.created, 1);
+  assert.equal(loser.status, 200, "the lost race is not a 500");
+  assert.equal(loser.body.created, 0);
+  assert.equal(loser.body.unchanged, 1);
+  const rows = await all(db, "SELECT COUNT(*) AS n FROM exp_recurring_streams WHERE user_id = ?", users.a.id);
+  assert.equal(rows[0].n, 1, "exactly the created row exists");
+});
+
+test("expenses: a maximum-size import — 500 items plus 500 removals — applies in one call", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  // Handler level, not HTTP: MAX_BODY_BYTES (64 KiB) caps any request
+  // body, and 500 schema-valid items cannot fit under it, so the
+  // max-size batch is exercised against the handler both surfaces
+  // share. What is pinned is the import itself at the documented
+  // cap: counts, and the final row state.
+  const ctx = { db, user: users.a };
+  const mk = (prefix, i) => ({
+    external_id: `${prefix}-${i}`, account_id: account.id, date: "2026-12-02",
+    amount_cents: -100 - i, description: `row ${i}`, category: "misc",
+  });
+  const first = Array.from({ length: 500 }, (_, i) => mk("old", i));
+  const seed = await importTransactionsHandler(ctx, { feed_name: "bigfeed", transactions: first });
+  assert.equal(seed.status, 200);
+  assert.equal(seed.body.created, 500);
+  const second = Array.from({ length: 500 }, (_, i) => mk("new", i));
+  const r = await importTransactionsHandler(ctx, {
+    feed_name: "bigfeed", transactions: second, removed_external_ids: first.map((t) => t.external_id),
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(
+    { created: r.body.created, updated: r.body.updated, removed: r.body.removed, unchanged: r.body.unchanged },
+    { created: 500, updated: 0, removed: 500, unchanged: 0 },
+  );
+  const live = await all(db, "SELECT COUNT(*) AS n FROM exp_transactions WHERE user_id = ? AND deleted_at IS NULL", users.a.id);
+  assert.equal(live[0].n, 500, "the new batch is live and the removed batch is gone");
+});
+
 // ---------- balance snapshots ----------
 
 test("expenses: record_balance_snapshot's import form upserts with honest counts", async () => {
@@ -403,6 +566,110 @@ test("expenses: record_balance_snapshot's import form upserts with honest counts
   const balances = await client.req("GET", "/api/v1/expenses/balances", { token: tokens.a });
   assert.equal(balances.json.balances[0].balance_cents, 76000);
   assert.equal(balances.json.balances[0].source, "import");
+});
+
+test("expenses: an import-form snapshot re-sent without captured_at is unchanged and keeps its timestamp", async () => {
+  const { client, tokens } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const body = { account_id: account.id, balance_cents: 75000, feed_name: "testfeed", external_id: "bal-nodate" };
+  const created = await client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.a, body });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.created, 1);
+
+  const again = await client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.a, body });
+  assert.equal(again.status, 200);
+  assert.equal(again.json.unchanged, 1, "an omitted captured_at leaves the stored one in place");
+  assert.equal(again.json.snapshot.id, created.json.snapshot.id);
+  assert.equal(again.json.snapshot.captured_at, created.json.snapshot.captured_at, "captured_at did not move");
+});
+
+test("expenses: two concurrent import-form snapshots with the same key — one row, no 500", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const body = {
+    account_id: account.id, balance_cents: 75000, captured_at: "2026-12-05T08:00:00.000Z",
+    feed_name: "testfeed", external_id: "bal-race",
+  };
+  const [r1, r2] = await Promise.all([
+    client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.a, body }),
+    client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.a, body }),
+  ]);
+  assert.deepEqual([r1.status, r2.status].sort(), [200, 201], "one create and one comparison against the winner's row");
+  assert.equal(r1.json.created + r2.json.created, 1);
+  assert.equal(r1.json.unchanged + r2.json.unchanged, 1);
+  assert.equal(r1.json.snapshot.id, r2.json.snapshot.id, "both responses name the same row");
+  const rows = await all(db, "SELECT COUNT(*) AS n FROM exp_balance_snapshots WHERE user_id = ?", users.a.id);
+  assert.equal(rows[0].n, 1, "exactly one snapshot row exists");
+});
+
+test("expenses: an import-form snapshot whose insert loses the race compares against the winner's row", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const body = {
+    account_id: account.id, balance_cents: 75000, captured_at: "2026-12-05T08:00:00.000Z",
+    feed_name: "testfeed", external_id: "bal-race-det",
+  };
+  let winner;
+  const loserDb = racingInsertDb(db, async () => {
+    winner = await recordSnapshotHandler({ db, user: users.a }, body);
+  });
+  const loser = await recordSnapshotHandler({ db: loserDb, user: users.a }, body);
+  assert.equal(winner.status, 201);
+  assert.equal(loser.status, 200, "the lost race is not a 500");
+  assert.equal(loser.body.unchanged, 1);
+  assert.equal(loser.body.snapshot.id, winner.body.snapshot.id, "the loser reports the winner's row");
+  const rows = await all(db, "SELECT COUNT(*) AS n FROM exp_balance_snapshots WHERE user_id = ?", users.a.id);
+  assert.equal(rows[0].n, 1, "exactly one snapshot row exists");
+});
+
+test("expenses: captured_at must be an ISO 8601 timestamp, not any date-like string", async () => {
+  const { client, tokens } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  for (const bad of ["12/07/2026", "Dec 7 2026", "2026-12-07 08:00:00", "2026-12-07T08:00:00", "2026-02-30T08:00:00Z"]) {
+    const r = await client.req("POST", "/api/v1/expenses/balance-snapshots", {
+      token: tokens.a, body: { account_id: account.id, balance_cents: 100, captured_at: bad },
+    });
+    assert.equal(r.status, 400, `captured_at ${JSON.stringify(bad)} is rejected`);
+    assert.equal(r.json.error.code, "validation_error");
+    assert.match(r.json.error.message, /captured_at/);
+  }
+  const ok = await client.req("POST", "/api/v1/expenses/balance-snapshots", {
+    token: tokens.a, body: { account_id: account.id, balance_cents: 100, captured_at: "2026-12-07T08:00:00+01:00" },
+  });
+  assert.equal(ok.status, 201);
+  assert.equal(ok.json.snapshot.captured_at, "2026-12-07T07:00:00.000Z", "an explicit offset normalizes to UTC");
+});
+
+test("expenses: list_balance_snapshots bounds the capture day in America/Denver, not UTC", async () => {
+  const { client, tokens } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  // 2026-12-07T05:30Z is 10:30 PM on Dec 6 in Denver.
+  const snap = await client.req("POST", "/api/v1/expenses/balance-snapshots", {
+    token: tokens.a, body: { account_id: account.id, balance_cents: 50000, captured_at: "2026-12-07T05:30:00.000Z" },
+  });
+  assert.equal(snap.status, 201);
+  const onDec6 = await client.req("GET", `/api/v1/expenses/accounts/${account.id}/balance-snapshots?from=2026-12-06&to=2026-12-06`, { token: tokens.a });
+  assert.equal(onDec6.json.snapshots.length, 1, "the snapshot belongs to Dec 6, its Denver day");
+  const onDec7 = await client.req("GET", `/api/v1/expenses/accounts/${account.id}/balance-snapshots?from=2026-12-07&to=2026-12-07`, { token: tokens.a });
+  assert.equal(onDec7.json.snapshots.length, 0, "and not to Dec 7, its UTC day");
+});
+
+test("expenses: a manual snapshot replays on its idempotency key even after the account is deleted", async () => {
+  const { client, tokens } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const body = {
+    account_id: account.id, balance_cents: 50000,
+    captured_at: "2026-12-01T09:00:00.000Z", idempotency_key: "snap-key-1",
+  };
+  const first = await client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.a, body });
+  assert.equal(first.status, 201);
+  assert.equal(first.json.idempotent_replay, false);
+  const del = await client.req("DELETE", `/api/v1/expenses/accounts/${account.id}`, { token: tokens.a });
+  assert.equal(del.status, 200);
+  const replay = await client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.a, body });
+  assert.equal(replay.status, 200, "the retry replays instead of 404ing on the deleted account");
+  assert.equal(replay.json.idempotent_replay, true);
+  assert.equal(replay.json.snapshot.id, first.json.snapshot.id);
 });
 
 test("expenses: get_balances shows accounts with no snapshot as nulls", async () => {
@@ -555,6 +822,91 @@ test("expenses: tenant isolation — user B cannot see or touch user A's money d
   const stillThere = await client.req("GET", `/api/v1/expenses/accounts/${account.id}`, { token: tokens.a });
   assert.equal(stillThere.status, 200);
   assert.equal(stillThere.json.account.name, "Everyday Checking");
+});
+
+test("expenses: tenant isolation on the write paths — B cannot write into A's accounts or read through them", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const aAccount = await createAccount(client, tokens.a);
+  const bAccount = await createAccount(client, tokens.b, { name: "B Checking" });
+
+  // B creating a transaction on A's account: 404, nothing written.
+  const create = await client.req("POST", "/api/v1/expenses/transactions", {
+    token: tokens.b,
+    body: { account_id: aAccount.id, date: "2026-12-03", amount_cents: -100, description: "intrusion", category: "misc" },
+  });
+  assert.equal(create.status, 404);
+  assert.equal(create.json.error.code, "account_not_found");
+  const underA = await all(db, "SELECT COUNT(*) AS n FROM exp_transactions WHERE account_id = ?", aAccount.id);
+  assert.equal(underA[0].n, 0, "nothing was written under A's account");
+
+  // B moving its own transaction into A's account via PATCH account_id.
+  const bTxn = await createTransaction(client, tokens.b, bAccount.id);
+  const move = await client.req("PATCH", `/api/v1/expenses/transactions/${bTxn.id}`, {
+    token: tokens.b, body: { account_id: aAccount.id },
+  });
+  assert.equal(move.status, 404);
+  assert.equal(move.json.error.code, "account_not_found");
+  const bTxnAfter = await client.req("GET", `/api/v1/expenses/transactions/${bTxn.id}`, { token: tokens.b });
+  assert.equal(bTxnAfter.json.transaction.account_id, bAccount.id, "the transaction stayed on B's account");
+
+  // B posting balance snapshots naming A's account, in both forms.
+  for (const body of [
+    { account_id: aAccount.id, balance_cents: 1 },
+    { account_id: aAccount.id, balance_cents: 1, feed_name: "testfeed", external_id: "bal-x" },
+  ]) {
+    const r = await client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.b, body });
+    assert.equal(r.status, 404, JSON.stringify(body));
+    assert.equal(r.json.error.code, "account_not_found");
+  }
+
+  // B creating or importing a recurring stream naming A's account.
+  const stream = await client.req("POST", "/api/v1/expenses/recurring-streams", {
+    token: tokens.b,
+    body: { name: "Intrusion", account_id: aAccount.id, amount_cents: -100, cadence: "monthly", category: "misc" },
+  });
+  assert.equal(stream.status, 404);
+  assert.equal(stream.json.error.code, "account_not_found");
+  const streamImport = await client.req("POST", "/api/v1/expenses/recurring-streams/import", {
+    token: tokens.b,
+    body: {
+      feed_name: "testfeed",
+      streams: [{ external_id: "str-x", name: "Intrusion", account_id: aAccount.id, amount_cents: -100, cadence: "monthly", category: "misc" }],
+    },
+  });
+  assert.equal(streamImport.status, 404);
+  assert.equal(streamImport.json.error.code, "account_not_found");
+
+  // B reading list and summary filtered by A's account: 404, not an
+  // empty page.
+  const list = await client.req("GET", `/api/v1/expenses/transactions?account_id=${aAccount.id}`, { token: tokens.b });
+  assert.equal(list.status, 404);
+  assert.equal(list.json.error.code, "account_not_found");
+  const summary = await client.req("GET", `/api/v1/expenses/summary?from=2026-12-01&to=2026-12-31&account_id=${aAccount.id}`, { token: tokens.b });
+  assert.equal(summary.status, 404);
+  assert.equal(summary.json.error.code, "account_not_found");
+
+  // Key collision: the feed key is per-user, so B importing the same
+  // feed_name/external_id A already imported creates B's own row and
+  // leaves A's row unchanged.
+  const aImport = await client.req("POST", "/api/v1/expenses/transactions/import", {
+    token: tokens.a, body: { feed_name: "sharedfeed", transactions: FEED_BATCH(aAccount.id) },
+  });
+  assert.equal(aImport.json.created, 2);
+  const bImport = await client.req("POST", "/api/v1/expenses/transactions/import", {
+    token: tokens.b,
+    body: {
+      feed_name: "sharedfeed",
+      transactions: [{
+        external_id: "txn-001", account_id: bAccount.id, date: "2026-12-02",
+        amount_cents: -111, description: "B's own row", category: "misc",
+      }],
+    },
+  });
+  assert.equal(bImport.status, 200, JSON.stringify(bImport.json));
+  assert.equal(bImport.json.created, 1, "B's colliding key is B's own row, not a conflict or an update of A's");
+  const aRows = await all(db, "SELECT * FROM exp_transactions WHERE user_id = ? AND feed_name = 'sharedfeed' AND external_id = 'txn-001'", users.a.id);
+  assert.equal(aRows.length, 1);
+  assert.equal(aRows[0].amount_cents, -4599, "A's row is unchanged by B's import");
 });
 
 // ---------- gating ----------

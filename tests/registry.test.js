@@ -204,7 +204,10 @@ test("A14 (#86): setEnabled refuses to enable an unimplemented module, allows di
   // No registered module is a stub any more (expenses, the last one,
   // landed in #176), so the refusal is exercised against a synthetic
   // stub in its own registry over the same database.
-  const stub = { key: "stubmod", name: "Stub", implemented: false, userTables: [], mcpTools: [], routes: [] };
+  const stub = {
+    key: "stubmod", name: "Stub", implemented: false, userTables: [], routes: [],
+    mcpTools: [{ def: { name: "stub_tool", description: "Stub tool.", inputSchema: { type: "object", properties: {} } } }],
+  };
   const real = { key: "realmod", name: "Real", implemented: true, userTables: [], mcpTools: [], routes: [] };
   const r = new Registry([stub, real]);
   await assert.rejects(
@@ -221,6 +224,14 @@ test("A14 (#86): setEnabled refuses to enable an unimplemented module, allows di
     r.setEnabled(db, users.c.id, "nope", true),
     (err) => err.code === "module_not_found" && err.status === 404,
   );
+  // A stale enabled=1 row for the stub — the row setEnabled(false)
+  // wrote above, flipped to enabled as rows from before the refusal
+  // existed would look: enabledKeys must still exclude the stub (the
+  // implemented filter), and mcpToolsFor must not surface its tool.
+  const { run } = await import("../src/core/db.js");
+  await run(db, "UPDATE core_user_tools SET enabled = 1 WHERE user_id = ? AND tool_key = 'stubmod'", users.c.id);
+  assert.deepEqual(await r.enabledKeys(db, users.c.id), ["realmod"], "a stale row never enables an unimplemented module");
+  assert.deepEqual(await r.mcpToolsFor(db, users.c.id), [], "and none of its tools are exposed");
 });
 
 test("A14 (#86): enabledKeys never reports expenses on a stale enabled row alone", async () => {

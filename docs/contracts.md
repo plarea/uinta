@@ -1733,7 +1733,9 @@ normalized to UTC). Two forms:
   `ImportResult` counts minus `feed_name`, exactly one of
   `created` / `updated` / `unchanged` being 1 (`201` when created,
   `200` otherwise). A previously removed snapshot revives and counts
-  as updated.
+  as updated. Omitting `captured_at` against an existing key keeps
+  the stored `captured_at` (it does not default to now), so an
+  identical re-send counts `unchanged`.
 
 ### get_balances — `GET /api/v1/expenses/balances` · MCP `get_balances`
 
@@ -1747,7 +1749,8 @@ whole-result read (one row per account), not paginated.
 ### list_balance_snapshots — `GET /api/v1/expenses/accounts/{id}/balance-snapshots?from=&to=&limit=&cursor=` · MCP `list_balance_snapshots`
 
 One account's snapshot history, newest first, paginated. `from` /
-`to` are optional inclusive `YYYY-MM-DD` bounds on the capture date.
+`to` are optional inclusive `YYYY-MM-DD` bounds on the capture date
+in America/Denver (the Denver calendar day of `captured_at`).
 Response `200`: `{ "snapshots": BalanceSnapshot[], "next_cursor": string | null }`.
 
 ### create_recurring_stream — `POST /api/v1/expenses/recurring-streams` · MCP `create_recurring_stream`

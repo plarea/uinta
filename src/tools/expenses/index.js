@@ -28,6 +28,7 @@ import { HttpError, badRequest, notFound } from "../../core/errors.js";
 import { createIdempotency } from "../../core/idempotency.js";
 import { validateArgs } from "../../core/validate.js";
 import { PAGE_SCHEMA_PROPS, pageParams, nextCursor } from "../../core/pagination.js";
+import { denverDayRangeUtc } from "../../core/time.js";
 
 // Argument validation lives in the shared kernel (core/validate.js,
 // #82): MCP calls are checked against the schemas below in app.js,
@@ -56,12 +57,31 @@ function checkLast4(value) {
   return value;
 }
 
-// captured_at is an ISO 8601 timestamp; it is stored normalized to
-// canonical UTC form so ordering and range filters compare cleanly.
+// captured_at is an ISO 8601 timestamp with an explicit zone; it is
+// stored normalized to canonical UTC form so ordering and range
+// filters compare cleanly. The shape is checked strictly — anything
+// `new Date()` happens to parse (locale strings like "Dec 7 2026",
+// a timezone-less string read in the runtime's local zone) is
+// rejected, because a feed timestamp that parses differently
+// depending on where it runs is quietly wrong.
+const CAPTURED_AT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2})$/;
+
 function checkCapturedAt(value) {
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) throw badRequest("captured_at must be an ISO 8601 timestamp");
-  return d.toISOString();
+  const m = typeof value === "string" ? CAPTURED_AT_RE.exec(value) : null;
+  if (!m) throw badRequest("captured_at must be an ISO 8601 timestamp");
+  const [, y, mo, da, h, mi, sec = "0", frac = "", zone] = m;
+  const offsetMs = zone === "Z" ? 0
+    : (zone[0] === "+" ? 1 : -1) * (Number(zone.slice(1, 3)) * 60 + Number(zone.slice(4, 6))) * 60_000;
+  const utcMs = Date.UTC(+y, +mo - 1, +da, +h, +mi, +sec, Number((frac + "000").slice(0, 3))) - offsetMs;
+  // Date.UTC rolls impossible fields over (Feb 30 becomes Mar 2,
+  // hour 25 the next day); read the wall-clock components back in
+  // the string's own zone and refuse anything that moved.
+  const wall = new Date(utcMs + offsetMs);
+  if (wall.getUTCFullYear() !== +y || wall.getUTCMonth() !== +mo - 1 || wall.getUTCDate() !== +da
+    || wall.getUTCHours() !== +h || wall.getUTCMinutes() !== +mi || wall.getUTCSeconds() !== +sec) {
+    throw badRequest("captured_at must be an ISO 8601 timestamp");
+  }
+  return new Date(utcMs).toISOString();
 }
 
 // Imported rows are corrected by re-sync: a hand edit (or delete)
@@ -185,6 +205,53 @@ async function findImportedRow(db, table, userId, feedName, externalId) {
     `SELECT * FROM ${table} WHERE user_id = ? AND feed_name = ? AND external_id = ?`,
     userId, feedName, externalId,
   );
+}
+
+// D1 and node:sqlite word a unique-index collision the same way
+// (the wording core/idempotency.js matches on).
+function isUniqueViolation(err) {
+  return String(err?.message ?? err).includes("UNIQUE constraint failed");
+}
+
+// Bulk-resolve the accounts an import references, in chunked IN
+// queries over json_each — one round trip per chunk instead of one
+// SELECT per distinct account. Any id that does not resolve is the
+// same 404 getAccountRow gives, raised before anything is written.
+async function resolveImportAccounts(db, userId, accountIds) {
+  const ids = [...new Set(accountIds)];
+  const found = new Set();
+  for (let i = 0; i < ids.length; i += MAX_IMPORT_ITEMS) {
+    const rows = await all(
+      db,
+      `SELECT id FROM exp_accounts WHERE user_id = ? AND deleted_at IS NULL
+        AND id IN (SELECT value FROM json_each(?))`,
+      userId, JSON.stringify(ids.slice(i, i + MAX_IMPORT_ITEMS)),
+    );
+    for (const r of rows) found.add(r.id);
+  }
+  for (const id of ids) {
+    if (!found.has(id)) throw notFound("account_not_found", "account not found");
+  }
+}
+
+// Bulk-load the existing imported rows for a set of external ids
+// into a Map keyed by external_id (INCLUDING soft-deleted rows, like
+// findImportedRow). Together with resolveImportAccounts this keeps a
+// maximum-size import at a handful of queries: the per-item SELECTs
+// it replaces made ~1,000 sequential round trips at the 500-item cap.
+async function loadImportedRows(db, table, userId, feedName, externalIds) {
+  const byExternalId = new Map();
+  const ids = [...new Set(externalIds)];
+  for (let i = 0; i < ids.length; i += MAX_IMPORT_ITEMS) {
+    const rows = await all(
+      db,
+      `SELECT * FROM ${table} WHERE user_id = ? AND feed_name = ?
+        AND external_id IN (SELECT value FROM json_each(?))`,
+      userId, feedName, JSON.stringify(ids.slice(i, i + MAX_IMPORT_ITEMS)),
+    );
+    for (const r of rows) byExternalId.set(r.external_id, r);
+  }
+  return byExternalId;
 }
 
 // Batch guards shared by both imports: one external id may appear
@@ -470,52 +537,70 @@ async function importTransactions(ctx, args = {}) {
   // Every referenced account is resolved before anything is written:
   // the import applies atomically or not at all, and a foreign or
   // missing account is the same 404 as everywhere else.
-  for (const accountId of new Set(items.map((t) => t.account_id))) {
-    await getAccountRow(db, user.id, accountId);
-  }
+  await resolveImportAccounts(db, user.id, items.map((t) => t.account_id));
 
-  const now = new Date().toISOString();
-  const counts = { created: 0, updated: 0, removed: 0, unchanged: 0 };
-  const statements = [];
-  for (const item of items) {
-    const fields = importedTransactionFields(item);
-    const existing = await findImportedRow(db, "exp_transactions", user.id, feedName, item.external_id);
-    if (!existing) {
-      statements.push(db.prepare(
-        `INSERT INTO exp_transactions (id, user_id, account_id, date, amount_cents, description, merchant,
-           category, is_transfer, source, feed_name, external_id, notes, created_at, updated_at, deleted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?, ?, NULL)`,
-      ).bind(crypto.randomUUID(), user.id, fields.account_id, fields.date, fields.amount_cents,
-        fields.description, fields.merchant, fields.category, fields.is_transfer,
-        feedName, item.external_id, fields.notes, now, now));
-      counts.created += 1;
-    } else if (existing.deleted_at !== null || transactionFieldsDiffer(existing, fields)) {
-      // Changed rows update in place; a row the feed reports again
-      // after removing it revives (deleted_at cleared) and counts
-      // as updated.
-      statements.push(db.prepare(
-        `UPDATE exp_transactions SET account_id = ?, date = ?, amount_cents = ?, description = ?, merchant = ?,
-           category = ?, is_transfer = ?, notes = ?, deleted_at = NULL, updated_at = ?
-         WHERE id = ? AND user_id = ?`,
-      ).bind(fields.account_id, fields.date, fields.amount_cents, fields.description, fields.merchant,
-        fields.category, fields.is_transfer, fields.notes, now, existing.id, user.id));
-      counts.updated += 1;
-    } else {
-      counts.unchanged += 1;
+  const attempt = async () => {
+    const existing = await loadImportedRows(db, "exp_transactions", user.id, feedName,
+      [...items.map((t) => t.external_id), ...removedIds]);
+    const now = new Date().toISOString();
+    const counts = { created: 0, updated: 0, removed: 0, unchanged: 0 };
+    const statements = [];
+    for (const item of items) {
+      const fields = importedTransactionFields(item);
+      const row = existing.get(item.external_id);
+      if (!row) {
+        statements.push(db.prepare(
+          `INSERT INTO exp_transactions (id, user_id, account_id, date, amount_cents, description, merchant,
+             category, is_transfer, source, feed_name, external_id, notes, created_at, updated_at, deleted_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?, ?, NULL)`,
+        ).bind(crypto.randomUUID(), user.id, fields.account_id, fields.date, fields.amount_cents,
+          fields.description, fields.merchant, fields.category, fields.is_transfer,
+          feedName, item.external_id, fields.notes, now, now));
+        counts.created += 1;
+      } else if (row.deleted_at !== null || transactionFieldsDiffer(row, fields)) {
+        // Changed rows update in place; a row the feed reports again
+        // after removing it revives (deleted_at cleared) and counts
+        // as updated.
+        statements.push(db.prepare(
+          `UPDATE exp_transactions SET account_id = ?, date = ?, amount_cents = ?, description = ?, merchant = ?,
+             category = ?, is_transfer = ?, notes = ?, deleted_at = NULL, updated_at = ?
+           WHERE id = ? AND user_id = ?`,
+        ).bind(fields.account_id, fields.date, fields.amount_cents, fields.description, fields.merchant,
+          fields.category, fields.is_transfer, fields.notes, now, row.id, user.id));
+        counts.updated += 1;
+      } else {
+        counts.unchanged += 1;
+      }
     }
-  }
-  for (const externalId of removedIds) {
-    const existing = await findImportedRow(db, "exp_transactions", user.id, feedName, externalId);
-    if (existing && existing.deleted_at === null) {
-      statements.push(db.prepare(
-        "UPDATE exp_transactions SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-      ).bind(now, now, existing.id, user.id));
-      counts.removed += 1;
+    for (const externalId of removedIds) {
+      const row = existing.get(externalId);
+      if (row && row.deleted_at === null) {
+        statements.push(db.prepare(
+          "UPDATE exp_transactions SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+        ).bind(now, now, row.id, user.id));
+        counts.removed += 1;
+      }
+      // An id the feed never sent, or one already removed, changed
+      // nothing and is counted nowhere.
     }
-    // An id the feed never sent, or one already removed, changed
-    // nothing and is counted nowhere.
+    if (statements.length > 0) await batch(db, statements);
+    return counts;
+  };
+
+  let counts;
+  try {
+    counts = await attempt();
+  } catch (err) {
+    if (!isUniqueViolation(err)) throw err;
+    // A concurrent import of the same feed won the insert race: both
+    // attempts read "no row" and both queued INSERTs, and this batch
+    // died on the feed-key unique index. The batch is atomic, so
+    // nothing here was written; re-run once and the winner's rows
+    // now read as unchanged or updated, which is exactly what the
+    // sequential retry would have reported (the A6/#59 rule: a lost
+    // race is never a 500).
+    counts = await attempt();
   }
-  if (statements.length > 0) await batch(db, statements);
   return { status: 200, body: { feed_name: feedName, ...counts } };
 }
 
@@ -523,26 +608,30 @@ async function importTransactions(ctx, args = {}) {
 
 async function recordBalanceSnapshot(ctx, args = {}) {
   const { db, user } = ctx;
-  const account = await getAccountRow(db, user.id, args.account_id);
-  const capturedAt = args.captured_at === undefined
-    ? new Date().toISOString()
-    : checkCapturedAt(args.captured_at);
   const hasFeed = args.feed_name !== undefined && args.feed_name !== null;
   const hasExternal = args.external_id !== undefined && args.external_id !== null;
   if (hasFeed !== hasExternal) {
     throw badRequest("feed_name and external_id must be given together");
   }
+  const capturedAt = args.captured_at === undefined
+    ? new Date().toISOString()
+    : checkCapturedAt(args.captured_at);
   const now = new Date().toISOString();
 
   if (!hasFeed) {
     // Manual form: a plain create under the shared idempotency
     // convention. The payload hashed is the caller's arguments as
     // given, so a retry with the same key replays even though the
-    // default captured_at is read from the clock here.
+    // default captured_at is read from the clock here. The lookup
+    // runs BEFORE the account is resolved, as in create_transaction:
+    // a replay must not depend on the account still existing, so a
+    // retry after the account was deleted replays the stored
+    // response instead of 404ing.
     const payload = { ...args };
     delete payload.idempotency_key;
     const idem = await idempotency.lookup(db, user.id, "record_balance_snapshot", args.idempotency_key, payload);
     if (idem?.replay) return idem.replay;
+    const account = await getAccountRow(db, user.id, args.account_id);
     const snapshot = {
       id: crypto.randomUUID(),
       account_id: account.id,
@@ -571,7 +660,8 @@ async function recordBalanceSnapshot(ctx, args = {}) {
   // Import form: an upsert keyed on (feed_name, external_id), with
   // the import operations' counts shape — exactly one of created /
   // updated / unchanged is 1.
-  const existing = await findImportedRow(db, "exp_balance_snapshots", user.id, args.feed_name, args.external_id);
+  const account = await getAccountRow(db, user.id, args.account_id);
+  let existing = await findImportedRow(db, "exp_balance_snapshots", user.id, args.feed_name, args.external_id);
   if (!existing) {
     const snapshot = {
       id: crypto.randomUUID(),
@@ -584,30 +674,44 @@ async function recordBalanceSnapshot(ctx, args = {}) {
       created_at: now,
       deleted_at: null,
     };
-    await run(
-      db,
-      `INSERT INTO exp_balance_snapshots (id, user_id, account_id, balance_cents, captured_at,
-         source, feed_name, external_id, created_at, deleted_at)
-       VALUES (?, ?, ?, ?, ?, 'import', ?, ?, ?, NULL)`,
-      snapshot.id, user.id, snapshot.account_id, snapshot.balance_cents, snapshot.captured_at,
-      snapshot.feed_name, snapshot.external_id, snapshot.created_at,
-    );
-    return { status: 201, body: { snapshot, created: 1, updated: 0, removed: 0, unchanged: 0 } };
+    try {
+      await run(
+        db,
+        `INSERT INTO exp_balance_snapshots (id, user_id, account_id, balance_cents, captured_at,
+           source, feed_name, external_id, created_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, 'import', ?, ?, ?, NULL)`,
+        snapshot.id, user.id, snapshot.account_id, snapshot.balance_cents, snapshot.captured_at,
+        snapshot.feed_name, snapshot.external_id, snapshot.created_at,
+      );
+      return { status: 201, body: { snapshot, created: 1, updated: 0, removed: 0, unchanged: 0 } };
+    } catch (err) {
+      if (!isUniqueViolation(err)) throw err;
+      // A concurrent import of the same snapshot won the insert
+      // race; its row is now the existing row, and the comparison
+      // below reports this call against it (never a 500).
+      existing = await findImportedRow(db, "exp_balance_snapshots", user.id, args.feed_name, args.external_id);
+      if (!existing) throw err;
+    }
   }
+  // An omitted captured_at keeps the stored value: the feed is
+  // re-reporting the same snapshot, and stamping "now" would move
+  // captured_at forward on every re-send and report an update that
+  // did not happen.
+  const effectiveCapturedAt = args.captured_at === undefined ? existing.captured_at : capturedAt;
   if (existing.deleted_at === null
     && existing.account_id === account.id
     && existing.balance_cents === args.balance_cents
-    && existing.captured_at === capturedAt) {
+    && existing.captured_at === effectiveCapturedAt) {
     return { status: 200, body: { snapshot: snapshotFromRow(existing), created: 0, updated: 0, removed: 0, unchanged: 1 } };
   }
   await run(
     db,
     `UPDATE exp_balance_snapshots SET account_id = ?, balance_cents = ?, captured_at = ?, deleted_at = NULL
      WHERE id = ? AND user_id = ?`,
-    account.id, args.balance_cents, capturedAt, existing.id, user.id,
+    account.id, args.balance_cents, effectiveCapturedAt, existing.id, user.id,
   );
   const updated = snapshotFromRow({
-    ...existing, account_id: account.id, balance_cents: args.balance_cents, captured_at: capturedAt, deleted_at: null,
+    ...existing, account_id: account.id, balance_cents: args.balance_cents, captured_at: effectiveCapturedAt, deleted_at: null,
   });
   return { status: 200, body: { snapshot: updated, created: 0, updated: 1, removed: 0, unchanged: 0 } };
 }
@@ -652,8 +756,13 @@ async function listBalanceSnapshots(ctx, args = {}) {
   const account = await getAccountRow(db, user.id, args.account_id);
   const clauses = ["user_id = ?", "account_id = ?", "deleted_at IS NULL"];
   const binds = [user.id, account.id];
-  if (args.from !== undefined) { clauses.push("date(captured_at) >= ?"); binds.push(args.from); }
-  if (args.to !== undefined) { clauses.push("date(captured_at) <= ?"); binds.push(args.to); }
+  // from/to bound the capture day in America/Denver, like every other
+  // day boundary in the repo (contracts invariant 12). captured_at is
+  // a UTC timestamp, so the bounds are the Denver days' UTC ranges —
+  // date(captured_at) would compare UTC calendar days and put a
+  // late-evening Denver capture on the wrong day.
+  if (args.from !== undefined) { clauses.push("captured_at >= ?"); binds.push(denverDayRangeUtc(args.from).start); }
+  if (args.to !== undefined) { clauses.push("captured_at < ?"); binds.push(denverDayRangeUtc(args.to).end); }
   const page = pageParams(args);
   const rows = await all(
     db,
@@ -813,48 +922,63 @@ async function importRecurringStreams(ctx, args = {}) {
   const items = args.streams ?? [];
   const removedIds = args.removed_external_ids ?? [];
   checkImportBatch(items, removedIds);
-  for (const accountId of new Set(items.map((s) => s.account_id).filter((id) => id !== undefined && id !== null))) {
-    await getAccountRow(db, user.id, accountId);
-  }
+  await resolveImportAccounts(db, user.id,
+    items.map((s) => s.account_id).filter((id) => id !== undefined && id !== null));
 
-  const now = new Date().toISOString();
-  const counts = { created: 0, updated: 0, removed: 0, unchanged: 0 };
-  const statements = [];
-  for (const item of items) {
-    const fields = importedStreamFields(item);
-    const existing = await findImportedRow(db, "exp_recurring_streams", user.id, feedName, item.external_id);
-    if (!existing) {
-      statements.push(db.prepare(
-        `INSERT INTO exp_recurring_streams (id, user_id, name, account_id, amount_cents, cadence, category,
-           last_seen_date, next_expected_date, active, source, feed_name, external_id,
-           created_at, updated_at, deleted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?, NULL)`,
-      ).bind(crypto.randomUUID(), user.id, fields.name, fields.account_id, fields.amount_cents,
-        fields.cadence, fields.category, fields.last_seen_date, fields.next_expected_date, fields.active,
-        feedName, item.external_id, now, now));
-      counts.created += 1;
-    } else if (existing.deleted_at !== null || streamFieldsDiffer(existing, fields)) {
-      statements.push(db.prepare(
-        `UPDATE exp_recurring_streams SET name = ?, account_id = ?, amount_cents = ?, cadence = ?, category = ?,
-           last_seen_date = ?, next_expected_date = ?, active = ?, deleted_at = NULL, updated_at = ?
-         WHERE id = ? AND user_id = ?`,
-      ).bind(fields.name, fields.account_id, fields.amount_cents, fields.cadence, fields.category,
-        fields.last_seen_date, fields.next_expected_date, fields.active, now, existing.id, user.id));
-      counts.updated += 1;
-    } else {
-      counts.unchanged += 1;
+  const attempt = async () => {
+    const existing = await loadImportedRows(db, "exp_recurring_streams", user.id, feedName,
+      [...items.map((s) => s.external_id), ...removedIds]);
+    const now = new Date().toISOString();
+    const counts = { created: 0, updated: 0, removed: 0, unchanged: 0 };
+    const statements = [];
+    for (const item of items) {
+      const fields = importedStreamFields(item);
+      const row = existing.get(item.external_id);
+      if (!row) {
+        statements.push(db.prepare(
+          `INSERT INTO exp_recurring_streams (id, user_id, name, account_id, amount_cents, cadence, category,
+             last_seen_date, next_expected_date, active, source, feed_name, external_id,
+             created_at, updated_at, deleted_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?, NULL)`,
+        ).bind(crypto.randomUUID(), user.id, fields.name, fields.account_id, fields.amount_cents,
+          fields.cadence, fields.category, fields.last_seen_date, fields.next_expected_date, fields.active,
+          feedName, item.external_id, now, now));
+        counts.created += 1;
+      } else if (row.deleted_at !== null || streamFieldsDiffer(row, fields)) {
+        statements.push(db.prepare(
+          `UPDATE exp_recurring_streams SET name = ?, account_id = ?, amount_cents = ?, cadence = ?, category = ?,
+             last_seen_date = ?, next_expected_date = ?, active = ?, deleted_at = NULL, updated_at = ?
+           WHERE id = ? AND user_id = ?`,
+        ).bind(fields.name, fields.account_id, fields.amount_cents, fields.cadence, fields.category,
+          fields.last_seen_date, fields.next_expected_date, fields.active, now, row.id, user.id));
+        counts.updated += 1;
+      } else {
+        counts.unchanged += 1;
+      }
     }
-  }
-  for (const externalId of removedIds) {
-    const existing = await findImportedRow(db, "exp_recurring_streams", user.id, feedName, externalId);
-    if (existing && existing.deleted_at === null) {
-      statements.push(db.prepare(
-        "UPDATE exp_recurring_streams SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-      ).bind(now, now, existing.id, user.id));
-      counts.removed += 1;
+    for (const externalId of removedIds) {
+      const row = existing.get(externalId);
+      if (row && row.deleted_at === null) {
+        statements.push(db.prepare(
+          "UPDATE exp_recurring_streams SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+        ).bind(now, now, row.id, user.id));
+        counts.removed += 1;
+      }
     }
+    if (statements.length > 0) await batch(db, statements);
+    return counts;
+  };
+
+  let counts;
+  try {
+    counts = await attempt();
+  } catch (err) {
+    if (!isUniqueViolation(err)) throw err;
+    // Lost insert race against a concurrent import of the same feed:
+    // the batch rolled back whole, so re-run once against the
+    // winner's rows (see importTransactions).
+    counts = await attempt();
   }
-  if (statements.length > 0) await batch(db, statements);
   return { status: 200, body: { feed_name: feedName, ...counts } };
 }
 
