@@ -83,9 +83,10 @@ test("evaluation: flag default applies when no targets exist; unknown flag is fa
   assert.equal(await isEnabled(db, "no-such-flag", users.a.id), false);
   const eff = await effectiveFlags(db, users.a.id);
   // module:recipes is seeded by migration 0019 (#166), `feedback`
-  // by migration 0020 (#17) and module:notes by migration 0021
-  // (#18), all default OFF.
-  assert.deepEqual(eff, { feedback: false, "module:notes": false, "module:recipes": false, "off-by-default": false, "on-by-default": true });
+  // by migration 0020 (#17), module:notes by migration 0021
+  // (#18) and module:expenses by migration 0023 (#176), all
+  // default OFF.
+  assert.deepEqual(eff, { feedback: false, "module:expenses": false, "module:notes": false, "module:recipes": false, "off-by-default": false, "on-by-default": true });
 });
 
 test("evaluation: user target overrides group, percent, and default", async () => {
@@ -474,12 +475,13 @@ test("GET /api/v1/flags returns the caller's own effective flags", async () => {
   assert.equal(anon.status, 401);
 
   // Only the migration-seeded flags are defined: module:recipes
-  // (#166, migration 0019), feedback (#17, migration 0020) and
-  // module:notes (#18, migration 0021), all default off: the map
-  // carries exactly those three.
+  // (#166, migration 0019), feedback (#17, migration 0020),
+  // module:notes (#18, migration 0021) and module:expenses (#176,
+  // migration 0023), all default off: the map carries exactly
+  // those four.
   let r = await client.req("GET", "/api/v1/flags", { token: tokens.a });
   assert.equal(r.status, 200);
-  assert.deepEqual(r.json, { flags: { feedback: false, "module:notes": false, "module:recipes": false } });
+  assert.deepEqual(r.json, { flags: { feedback: false, "module:expenses": false, "module:notes": false, "module:recipes": false } });
 
   const admin = await makeAdmin(db);
   await client.req("POST", "/api/v1/admin/flags", {
@@ -493,10 +495,10 @@ test("GET /api/v1/flags returns the caller's own effective flags", async () => {
   });
 
   r = await client.req("GET", "/api/v1/flags", { token: tokens.a });
-  assert.deepEqual(r.json.flags, { feedback: false, "module:notes": false, "module:recipes": false, everyone: true, "just-a": true });
+  assert.deepEqual(r.json.flags, { feedback: false, "module:expenses": false, "module:notes": false, "module:recipes": false, everyone: true, "just-a": true });
   // Another caller sees their own resolution, not A's target.
   r = await client.req("GET", "/api/v1/flags", { token: tokens.b });
-  assert.deepEqual(r.json.flags, { feedback: false, "module:notes": false, "module:recipes": false, everyone: true, "just-a": false });
+  assert.deepEqual(r.json.flags, { feedback: false, "module:expenses": false, "module:notes": false, "module:recipes": false, everyone: true, "just-a": false });
 });
 
 // ---------- module gating ----------

@@ -357,6 +357,17 @@ async function seedEveryUserTable(db, userId, tag) {
     VALUES (?, ?, ?, NULL, '[]', ?, ?)`, uuid(), userId, tag, now, now);
   await run(db, `INSERT INTO notes_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
     VALUES (?, 'create_note', ?, 'h', 200, '{}', ?)`, userId, `k-${tag}`, now);
+  const expAccountId = uuid();
+  await run(db, `INSERT INTO exp_accounts (id, user_id, name, type, created_at, updated_at)
+    VALUES (?, ?, ?, 'checking', ?, ?)`, expAccountId, userId, tag, now, now);
+  await run(db, `INSERT INTO exp_transactions (id, user_id, account_id, date, amount_cents, description, category, source, created_at, updated_at)
+    VALUES (?, ?, ?, '2026-12-01', -100, ?, 'misc', 'manual', ?, ?)`, uuid(), userId, expAccountId, tag, now, now);
+  await run(db, `INSERT INTO exp_balance_snapshots (id, user_id, account_id, balance_cents, captured_at, source, created_at)
+    VALUES (?, ?, ?, 1000, ?, 'manual', ?)`, uuid(), userId, expAccountId, now, now);
+  await run(db, `INSERT INTO exp_recurring_streams (id, user_id, name, account_id, amount_cents, cadence, category, source, created_at, updated_at)
+    VALUES (?, ?, ?, ?, -100, 'monthly', 'misc', 'manual', ?, ?)`, uuid(), userId, tag, expAccountId, now, now);
+  await run(db, `INSERT INTO exp_idempotency (user_id, operation, idem_key, payload_hash, response_status, response_json, created_at)
+    VALUES (?, 'create_account', ?, 'h', 200, '{}', ?)`, userId, `k-${tag}`, now);
   await run(db, `INSERT INTO core_api_tokens (id, user_id, token_hash, label, created_at)
     VALUES (?, ?, ?, 'seed', ?)`, uuid(), userId, `hash-${tag}`, now);
   await run(db, `INSERT INTO core_sessions (id, user_id, token_hash, created_at, expires_at)

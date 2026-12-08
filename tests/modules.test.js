@@ -269,21 +269,22 @@ test("GET /tools serves the enablement page publicly, without a token", async ()
   assert.ok(!script.includes("document.cookie"), "page does not use cookies");
 });
 
-test("PATCH enabling the unimplemented expenses stub is refused (A14, #86)", async () => {
+test("PATCH enabling expenses is refused while its rollout flag is off (#176)", async () => {
   const { client, tokens, sessions } = await setup({ withSessions: true });
   const r = await client.req("PATCH", "/api/v1/modules", {
     session: sessions.a, body: { key: "expenses", enabled: true },
   });
   assert.equal(r.status, 400);
-  assert.equal(r.json.error.code, "module_not_implemented");
-  // Nothing changed: the stub still reads disabled everywhere.
+  assert.equal(r.json.error.code, "module_not_available");
+  // Nothing changed: the module is implemented but still dark for
+  // everyone (migration 0023 seeds module:expenses default OFF).
   const view = byKey((await client.req("GET", "/api/v1/modules", { token: tokens.a })).json.modules);
-  assert.equal(view.expenses.implemented, false);
+  assert.equal(view.expenses.implemented, true);
   assert.equal(view.expenses.enabled, false);
   assert.equal((await client.mcpList(tokens.a)).length, 10, "still only the calories tools");
 });
 
-test("PATCH disabling the unimplemented expenses stub is allowed (A14, #86)", async () => {
+test("PATCH disabling expenses is allowed (A14, #86)", async () => {
   const { client, sessions } = await setup({ withSessions: true });
   const r = await client.req("PATCH", "/api/v1/modules", {
     session: sessions.a, body: { key: "expenses", enabled: false },
@@ -295,8 +296,9 @@ test("PATCH disabling the unimplemented expenses stub is allowed (A14, #86)", as
 
 test("a stale enabled row for expenses never surfaces as enabled (A14, #86)", async () => {
   const { db, client, tokens, sessions, users } = await setup({ withSessions: true });
-  // Simulate a row written before setEnabled learned to refuse the
-  // stub (accounts that once toggled every module on).
+  // A stored enabled row on its own never surfaces the module: in
+  // the stub era the implemented check held it dark; since #176 the
+  // module:expenses flag gate (default OFF) does.
   await run(db, "INSERT INTO core_user_tools (user_id, tool_key, enabled) VALUES (?, 'expenses', 1)", users.a.id);
 
   const view = byKey((await client.req("GET", "/api/v1/modules", { token: tokens.a })).json.modules);

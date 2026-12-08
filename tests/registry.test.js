@@ -28,7 +28,7 @@ test("disabled module REST routes are blocked (404 tool_not_enabled)", async () 
   assert.equal(r.json.error.code, "tool_not_enabled");
 });
 
-test("stub modules expose no tools even when listed in /api/v1/tools", async () => {
+test("the dark expenses module exposes no tools even when listed in /api/v1/tools", async () => {
   const { client, tokens } = await setup();
   const r = await client.req("GET", "/api/v1/tools", { token: tokens.a });
   assert.equal(r.status, 200);
@@ -39,10 +39,11 @@ test("stub modules expose no tools even when listed in /api/v1/tools", async () 
   assert.equal(byKey.tasks.enabled, false);
   assert.equal(byKey.maintenance.implemented, true);
   assert.equal(byKey.maintenance.enabled, false);
-  for (const key of ["expenses"]) {
-    assert.equal(byKey[key].implemented, false);
-    assert.equal(byKey[key].enabled, false);
-  }
+  // Expenses is implemented (#176) but ships dark behind the
+  // module:expenses flag (migration 0023) and is not enabled for
+  // this user: no tools surface.
+  assert.equal(byKey.expenses.implemented, true);
+  assert.equal(byKey.expenses.enabled, false);
   const names = (await client.mcpList(tokens.a)).map((t) => t.name);
   assert.ok(!names.some((n) => /task|expense|maint/.test(n)), "no stub tools in MCP list");
 });
@@ -199,27 +200,47 @@ test("A5 (#58): every registered module declares userTables; an undeclared modul
 
 test("A14 (#86): setEnabled refuses to enable an unimplemented module, allows disabling it", async () => {
   const { db, users } = await setup();
-  const { registry } = await import("../src/index.js");
+  const { Registry } = await import("../src/core/registry.js");
+  // No registered module is a stub any more (expenses, the last one,
+  // landed in #176), so the refusal is exercised against a synthetic
+  // stub in its own registry over the same database.
+  const stub = {
+    key: "stubmod", name: "Stub", implemented: false, userTables: [], routes: [],
+    mcpTools: [{ def: { name: "stub_tool", description: "Stub tool.", inputSchema: { type: "object", properties: {} } } }],
+  };
+  const real = { key: "realmod", name: "Real", implemented: true, userTables: [], mcpTools: [], routes: [] };
+  const r = new Registry([stub, real]);
   await assert.rejects(
-    registry.setEnabled(db, users.c.id, "expenses", true),
+    r.setEnabled(db, users.c.id, "stubmod", true),
     (err) => err.code === "module_not_implemented" && err.status === 400,
   );
   // Disabling is always allowed (stale-row cleanup), and enabling an
   // implemented module still works.
-  await registry.setEnabled(db, users.c.id, "expenses", false);
-  await registry.setEnabled(db, users.c.id, "tasks", true);
-  assert.deepEqual(await registry.enabledKeys(db, users.c.id), ["tasks"]);
+  await r.setEnabled(db, users.c.id, "stubmod", false);
+  await r.setEnabled(db, users.c.id, "realmod", true);
+  assert.deepEqual(await r.enabledKeys(db, users.c.id), ["realmod"]);
   // Unknown keys are refused by the registry itself, not just the REST layer.
   await assert.rejects(
-    registry.setEnabled(db, users.c.id, "nope", true),
+    r.setEnabled(db, users.c.id, "nope", true),
     (err) => err.code === "module_not_found" && err.status === 404,
   );
+  // A stale enabled=1 row for the stub — the row setEnabled(false)
+  // wrote above, flipped to enabled as rows from before the refusal
+  // existed would look: enabledKeys must still exclude the stub (the
+  // implemented filter), and mcpToolsFor must not surface its tool.
+  const { run } = await import("../src/core/db.js");
+  await run(db, "UPDATE core_user_tools SET enabled = 1 WHERE user_id = ? AND tool_key = 'stubmod'", users.c.id);
+  assert.deepEqual(await r.enabledKeys(db, users.c.id), ["realmod"], "a stale row never enables an unimplemented module");
+  assert.deepEqual(await r.mcpToolsFor(db, users.c.id), [], "and none of its tools are exposed");
 });
 
-test("A14 (#86): enabledKeys never reports an unimplemented module, stale row or not", async () => {
+test("A14 (#86): enabledKeys never reports expenses on a stale enabled row alone", async () => {
   const { db, users } = await setup();
   const { registry } = await import("../src/index.js");
   const { run } = await import("../src/core/db.js");
+  // In the stub era the implemented check held the row dark; since
+  // #176 the module:expenses flag gate (migration 0023, default OFF)
+  // does. Either way a stored enabled row alone never surfaces it.
   await run(db, "INSERT INTO core_user_tools (user_id, tool_key, enabled) VALUES (?, 'expenses', 1)", users.a.id);
   assert.deepEqual(await registry.enabledKeys(db, users.a.id), ["calories"]);
   assert.deepEqual(await registry.mcpToolsFor(db, users.a.id).then((t) => t.length), 10);

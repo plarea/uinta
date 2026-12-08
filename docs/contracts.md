@@ -1,4 +1,4 @@
-# API Contracts — Core, Calories, Tasks, Maintenance, Notes
+# API Contracts — Core, Calories, Tasks, Maintenance, Notes, Expenses
 
 Toolbox exposes every operation twice with identical names, arguments,
 and return shapes: as REST endpoints and as MCP tools. This document is
@@ -105,6 +105,9 @@ contracts; the only changes are the Toolbox tenancy rules — see
 - Pagination (#78): list operations are bounded, with three exceptions
   that return their whole result (tracked in #162): `get_mileage`
   (the full reading history), `get_due` and `get_due_maintenance`.
+  The expenses module's `get_balances` (one latest snapshot per
+  account) and `get_spending_summary` (one row per category in the
+  range) are whole-result reads of the same kind.
   The paginated list operations accept `limit` (default 50, maximum
   200) and `cursor` (an opaque string; pass back the previous response's `next_cursor` verbatim,
   never construct one) and return `next_cursor` alongside the list:
@@ -113,7 +116,9 @@ contracts; the only changes are the Toolbox tenancy rules — see
   exhausted. This applies to `list_lists`, `list_tasks`,
   `list_assets`, `get_asset_maintenance` (whose two lists share
   one pagination window), `list_notes` and `search_notes` on both
-  surfaces, and to the core lists
+  surfaces, to the expenses lists (`list_accounts`,
+  `list_transactions`, `list_balance_snapshots`,
+  `list_recurring_streams`), and to the core lists
   (API tokens, account sessions, admin invites, admin flags) with
   the same bounds. A `limit` outside 1–200 is rejected with 400
   `validation_error` (MCP: `-32602`); an undecodable `cursor` is a
@@ -137,7 +142,7 @@ a user who has switched on calories, tasks and maintenance sees):
 { "tools": [
   { "key": "calories", "name": "Calories", "implemented": true, "enabled": true },
   { "key": "tasks", "name": "Tasks", "implemented": true, "enabled": true },
-  { "key": "expenses", "name": "Expenses", "implemented": false, "enabled": false },
+  { "key": "expenses", "name": "Expenses", "implemented": true, "enabled": false },
   { "key": "maintenance", "name": "Maintenance", "implemented": true, "enabled": true },
   { "key": "recipes", "name": "Recipes", "implemented": true, "enabled": false },
   { "key": "notes", "name": "Notes", "implemented": true, "enabled": false }
@@ -159,7 +164,7 @@ false while it is closed even if a stored toggle is on:
 { "modules": [
   { "key": "calories", "name": "Calories", "description": "Log meals, search foods, and track calories and weight against daily targets.", "implemented": true, "available": true, "enabled": true },
   { "key": "tasks", "name": "Tasks", "description": "To-do lists and task tracking.", "implemented": true, "available": true, "enabled": true },
-  { "key": "expenses", "name": "Expenses", "description": "Manual expense logging and spending review.", "implemented": false, "available": true, "enabled": false },
+  { "key": "expenses", "name": "Expenses", "description": "Accounts, transactions, balances, and recurring bills, with manual logging and imports.", "implemented": true, "available": false, "enabled": false },
   { "key": "maintenance", "name": "Maintenance", "description": "Maintenance reminders for your home, vehicles, and equipment.", "implemented": true, "available": true, "enabled": true },
   { "key": "recipes", "name": "Recipes", "description": "Store, find, and reuse recipes with per-serving nutrition.", "implemented": true, "available": false, "enabled": false },
   { "key": "notes", "name": "Notes", "description": "Free-form notes with tags and text search.", "implemented": true, "available": false, "enabled": false }
@@ -1507,6 +1512,316 @@ Soft-deletes the note. Response `200`: `{ "deleted": Note }` with
 }
 ```
 
+## Expenses operations
+
+Module key `expenses`. Accounts, transactions, balance snapshots,
+and recurring streams: the money store. Toolbox holds the data; an
+agent bridges in what it read elsewhere through the import
+operations, under the name of the source it read it from, and manual logging covers the rest. The
+module ships dark behind the `module:expenses` flag (migration
+0023), like recipes and notes.
+
+**Amounts are integer cents, signed from the account holder's
+perspective**: negative is money out (spending, a payment out),
+positive is money in (income, a refund). Balance snapshots store the
+balance as the source reports it: funds in the account, and for a
+credit card or loan the amount owed as a positive number.
+
+**Account numbers are never stored.** An account carries at most a
+masked `last4` label of exactly 4 alphanumeric characters; anything
+else is a `400`.
+
+Every row records its `source`: `manual`, or `import` with the
+`source_name` and the source's own `external_id`. **Imported rows are
+corrected by re-sync, not by hand**: `update_transaction`,
+`delete_transaction`, `update_recurring_stream` and
+`delete_recurring_stream` refuse an imported row with `400`
+`imported_read_only`. Manual rows edit and delete freely.
+
+```ts
+type AccountType = "checking" | "savings" | "credit_card" | "loan"
+  | "investment" | "cash" | "other";
+type Cadence = "weekly" | "biweekly" | "monthly" | "quarterly"
+  | "yearly" | "irregular";
+type Source = "manual" | "import";
+
+interface ExpenseAccount {
+  id: string;
+  name: string;               // 1-200 characters
+  type: AccountType;
+  institution: string | null; // free-text label
+  last4: string | null;       // exactly 4 alphanumeric characters
+  created_at: string;         // RFC 3339 UTC
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+interface ExpenseTransaction {
+  id: string;
+  account_id: string;
+  date: string;               // YYYY-MM-DD
+  amount_cents: number;       // signed integer cents (see above)
+  description: string;        // 1-500 characters
+  merchant: string | null;
+  category: string;           // 1-100 characters, free text
+  is_transfer: boolean;       // between the user's own accounts
+  source: Source;
+  source_name: string | null;   // set iff source is "import"
+  external_id: string | null; // the source's id, set iff imported
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+interface BalanceSnapshot {
+  id: string;
+  account_id: string;
+  balance_cents: number;      // as the source reports it (see above)
+  captured_at: string;        // RFC 3339 UTC the balance is as of
+  source: Source;
+  source_name: string | null;
+  external_id: string | null;
+  created_at: string;
+  deleted_at: string | null;
+}
+
+interface RecurringStream {
+  id: string;
+  name: string;               // 1-200 characters
+  account_id: string | null;  // null when not tied to one account
+  amount_cents: number;       // typical amount, signed as above
+  cadence: Cadence;
+  category: string;
+  last_seen_date: string | null;      // YYYY-MM-DD
+  next_expected_date: string | null;  // YYYY-MM-DD
+  active: boolean;
+  source: Source;
+  source_name: string | null;
+  external_id: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+// The import operations' response: what the batch did, counted
+// honestly. Re-running an identical import reports every row
+// unchanged and creates nothing.
+interface ImportResult {
+  source_name: string;
+  created: number;
+  updated: number;
+  removed: number;
+  unchanged: number;
+}
+```
+
+Unknown ids and ids that belong to another user are the same `404`
+(`account_not_found`, `transaction_not_found`,
+`recurring_stream_not_found`). Deletes are soft. Deleting an account
+soft-deletes its transactions, snapshots, and streams in the same
+atomic write.
+
+### create_account — `POST /api/v1/expenses/accounts` · MCP `create_account`
+
+Request: `name` (required, 1-200), `type` (required, an
+`AccountType`), `institution` (optional, `null` allowed), `last4`
+(optional; exactly 4 alphanumeric characters or `null` — a longer
+value is a `400 validation_error`), `idempotency_key` (optional).
+Response `201`: `{ "account": ExpenseAccount, "idempotent_replay": false }`.
+The idempotency convention is the suite's: same key and payload
+replays at `200` with `"idempotent_replay": true`; same key,
+different payload is `409 idempotency_conflict`.
+
+### list_accounts — `GET /api/v1/expenses/accounts?limit=&cursor=` · MCP `list_accounts`
+
+Paginated (see Conventions), ordered by name. Response `200`:
+`{ "accounts": ExpenseAccount[], "next_cursor": string | null }`.
+
+### get_account — `GET /api/v1/expenses/accounts/{id}` · MCP `get_account { id }`
+
+Response `200`: `{ "account": ExpenseAccount }`. Unknown, foreign
+or deleted account: `404 account_not_found`.
+
+### update_account — `PATCH /api/v1/expenses/accounts/{id}` · MCP `update_account`
+
+Partial update: any of `name`, `type`, `institution` (`null`
+clears), `last4` (`null` clears; otherwise exactly 4 alphanumeric
+characters). Response `200`: `{ "account": ExpenseAccount }`.
+
+### delete_account — `DELETE /api/v1/expenses/accounts/{id}` · MCP `delete_account { id }`
+
+Soft-deletes the account and, in the same write, its transactions,
+balance snapshots, and recurring streams. Response `200`:
+`{ "deleted": ExpenseAccount }` with `deleted_at` set.
+
+### create_transaction — `POST /api/v1/expenses/transactions` · MCP `create_transaction`
+
+Logs a **manual** transaction; the source is set by the server and
+cannot be supplied (imported data arrives via `import_transactions`).
+Request: `account_id` (required; the caller's live account, else
+`404 account_not_found`), `date` (required, `YYYY-MM-DD`),
+`amount_cents` (required, signed integer cents), `description`
+(required, 1-500), `category` (required, 1-100), `merchant`
+(optional), `is_transfer` (optional, default `false`), `notes`
+(optional), `idempotency_key` (optional). Response `201`:
+`{ "transaction": ExpenseTransaction, "idempotent_replay": false }`.
+
+### list_transactions — `GET /api/v1/expenses/transactions?account_id=&category=&source=&from=&to=&is_transfer=&limit=&cursor=` · MCP `list_transactions`
+
+Paginated, ordered by `date` descending (then creation, newest
+first). Every filter is optional: `account_id` (a foreign or missing
+account is `404 account_not_found`, not an empty page), `category`
+(exact match), `source` (`manual` or `import`), `from`/`to`
+(inclusive `YYYY-MM-DD` bounds on the transaction date),
+`is_transfer`. Response `200`:
+`{ "transactions": ExpenseTransaction[], "next_cursor": string | null }`.
+
+### get_transaction — `GET /api/v1/expenses/transactions/{id}` · MCP `get_transaction { id }`
+
+Response `200`: `{ "transaction": ExpenseTransaction }`. Unknown,
+foreign or deleted transaction: `404 transaction_not_found`.
+
+### update_transaction — `PATCH /api/v1/expenses/transactions/{id}` · MCP `update_transaction`
+
+Partial update of a **manual** transaction: any of `account_id`
+(moves it to another of the caller's accounts), `date`,
+`amount_cents`, `description`, `merchant` (`null` clears),
+`category`, `is_transfer`, `notes` (`null` clears). Response `200`:
+`{ "transaction": ExpenseTransaction }`. An imported transaction is
+`400 imported_read_only` — it is corrected by re-sync.
+
+### delete_transaction — `DELETE /api/v1/expenses/transactions/{id}` · MCP `delete_transaction { id }`
+
+Soft-deletes a manual transaction. Response `200`:
+`{ "deleted": ExpenseTransaction }`. An imported transaction is
+`400 imported_read_only`.
+
+### import_transactions — `POST /api/v1/expenses/transactions/import` · MCP `import_transactions`
+
+Syncs one source's transactions. Request: `source_name` (required),
+`transactions` (optional, up to 500 items, each
+`{ external_id, account_id, date, amount_cents, description, merchant?, category, is_transfer?, notes? }`),
+`removed_external_ids` (optional, up to 500 of the source's ids).
+Request bodies are capped at 64 KiB platform-wide, so a sync that
+would exceed it must be split into batches that fit; each batch
+applies atomically and re-runs are no-ops, so splitting loses
+nothing. Upsert key: `(source_name, external_id)`, enforced by a database
+unique index. A new key creates a row; a known key whose fields
+changed updates in place (a key the source reports again after a
+removal revives, and counts as updated); an identical key is
+untouched. `removed_external_ids` soft-deletes live rows the source
+no longer reports; ids never seen, or already removed, count
+nowhere. An `external_id` repeated in the batch, or present in both
+lists, is a `400`; an item naming a foreign or missing account is
+`404 account_not_found` and nothing is written — the import applies
+atomically or not at all. Response `200`: `ImportResult`. Re-running
+an identical import returns `created: 0, updated: 0, removed: 0`
+with every row counted `unchanged`.
+
+### record_balance_snapshot — `POST /api/v1/expenses/balance-snapshots` · MCP `record_balance_snapshot`
+
+Records an account's balance. Request: `account_id` (required),
+`balance_cents` (required; the balance as the source reports it —
+for a credit card or loan, the amount owed as a positive number),
+`captured_at` (optional ISO 8601 timestamp, default now; stored
+normalized to UTC). Two forms:
+
+- **Manual** (no source fields): a plain create under the idempotency
+  convention. `idempotency_key` optional. Response `201`:
+  `{ "snapshot": BalanceSnapshot, "idempotent_replay": false }`.
+- **Import** (`source_name` and `external_id` both given; exactly one
+  is a `400`): an upsert on that key, like the batch imports.
+  Response: `{ "snapshot": BalanceSnapshot, ... }` plus the
+  `ImportResult` counts minus `source_name`, exactly one of
+  `created` / `updated` / `unchanged` being 1 (`201` when created,
+  `200` otherwise). A previously removed snapshot revives and counts
+  as updated. Omitting `captured_at` against an existing key keeps
+  the stored `captured_at` (it does not default to now), so an
+  identical re-send counts `unchanged`.
+
+### get_balances — `GET /api/v1/expenses/balances` · MCP `get_balances`
+
+The latest live snapshot per live account, ordered by account name.
+Response `200`: `{ "balances": [{ "account_id", "balance_cents",
+"captured_at", "source" }] }`; an account with no snapshot yet
+appears with `balance_cents`, `captured_at` and `source` all `null`,
+so a caller can see which accounts a source has never reported. A
+whole-result read (one row per account), not paginated.
+
+### list_balance_snapshots — `GET /api/v1/expenses/accounts/{id}/balance-snapshots?from=&to=&limit=&cursor=` · MCP `list_balance_snapshots`
+
+One account's snapshot history, newest first, paginated. `from` /
+`to` are optional inclusive `YYYY-MM-DD` bounds on the capture date
+in America/Denver (the Denver calendar day of `captured_at`).
+Response `200`: `{ "snapshots": BalanceSnapshot[], "next_cursor": string | null }`.
+
+### create_recurring_stream — `POST /api/v1/expenses/recurring-streams` · MCP `create_recurring_stream`
+
+Request: `name` (required, 1-200), `amount_cents` (required, the
+typical amount, signed as above), `cadence` (required), `category`
+(required), `account_id` (optional, `null` allowed; a named account
+must be the caller's, else `404`), `last_seen_date` and
+`next_expected_date` (optional, `null` allowed), `active` (optional,
+default `true`), `idempotency_key` (optional). Response `201`:
+`{ "stream": RecurringStream, "idempotent_replay": false }`.
+
+### list_recurring_streams — `GET /api/v1/expenses/recurring-streams?account_id=&category=&active=&limit=&cursor=` · MCP `list_recurring_streams`
+
+Paginated, ordered by name. Optional filters: `account_id`,
+`category` (exact match), `active`. Response `200`:
+`{ "streams": RecurringStream[], "next_cursor": string | null }`.
+
+### update_recurring_stream — `PATCH /api/v1/expenses/recurring-streams/{id}` · MCP `update_recurring_stream`
+
+Partial update of a **manual** stream: any of `name`, `account_id`
+(`null` unties it), `amount_cents`, `cadence`, `category`,
+`last_seen_date` (`null` clears), `next_expected_date` (`null`
+clears), `active`. Response `200`: `{ "stream": RecurringStream }`.
+An imported stream is `400 imported_read_only`. Unknown, foreign or
+deleted stream: `404 recurring_stream_not_found`.
+
+### delete_recurring_stream — `DELETE /api/v1/expenses/recurring-streams/{id}` · MCP `delete_recurring_stream { id }`
+
+Soft-deletes a manual stream. Response `200`:
+`{ "deleted": RecurringStream }`. An imported stream is `400
+imported_read_only`.
+
+### import_recurring_streams — `POST /api/v1/expenses/recurring-streams/import` · MCP `import_recurring_streams`
+
+Syncs one source's recurring streams with the same keying, batch
+guards, atomicity, and counts as `import_transactions`, including
+the 64 KiB request-body cap: split a large sync into batches that
+fit. Items are
+`{ external_id, name, account_id?, amount_cents, cadence, category, last_seen_date?, next_expected_date?, active? }`.
+Response `200`: `ImportResult`.
+
+### get_spending_summary — `GET /api/v1/expenses/summary?from=&to=&account_id=&include_transfers=` · MCP `get_spending_summary`
+
+Totals over an inclusive date range. Request: `from` and `to`
+(required, `YYYY-MM-DD`), `account_id` (optional; omit for all
+accounts), `include_transfers` (optional, default `false` —
+transfers between the user's own accounts are excluded from the
+totals unless set). Response `200`:
+
+```json
+{
+  "from": "2026-12-01",
+  "to": "2026-12-31",
+  "account_id": null,
+  "include_transfers": false,
+  "categories": [
+    { "category": "groceries", "spending_cents": 1250, "income_cents": 0, "net_cents": -1250, "transaction_count": 1 }
+  ],
+  "totals": { "spending_cents": 1250, "income_cents": 0, "net_cents": -1250, "transaction_count": 1 }
+}
+```
+
+`spending_cents` is money out as a positive number, `income_cents`
+money in, `net_cents` is income minus spending. Categories are
+ordered by name; only categories with transactions in range appear.
+Deleted transactions never count.
+
 ## Invariants
 
 1. DayTotals always equals the sum of that date's non-deleted entries.
@@ -1541,3 +1856,24 @@ Soft-deletes the note. Response `200`: `{ "deleted": Note }` with
     necessarily increase with `recorded_on`.
 12. Day boundaries (`get_due`, `get_due_maintenance`, defaults for
     `recorded_on`) use America/Denver.
+
+### Expenses
+
+13. Every expenses query is scoped to the authenticated user;
+    another user's account, transaction, snapshot or stream is the
+    same `404` as a missing one.
+14. Amounts are integer cents, signed from the account holder's
+    perspective (negative out, positive in); summaries are computed
+    from the live transaction rows, never from stored totals.
+15. Import idempotency is enforced by the database: a partial unique
+    index on `(user_id, source_name, external_id)` covers every
+    imported transaction, snapshot and stream. Re-running an
+    identical import creates nothing and reports every row
+    unchanged; a source-side edit updates the row in place and a
+    source-side removal soft-deletes it.
+16. Imported rows are never edited or deleted by hand
+    (`imported_read_only`); manual rows are never touched by an
+    import (their source fields are null, outside the unique index).
+17. No account number is ever stored: `last4` is exactly 4
+    alphanumeric characters or null, enforced in the API and by a
+    database CHECK.

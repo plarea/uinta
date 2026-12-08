@@ -262,14 +262,14 @@ test("connect: Muse line carries a Copy button with the exact payload (#156)", a
   assert.ok(script.includes("navigator.clipboard.writeText"), "the script copies via the clipboard API");
 });
 
-test("connect: the unimplemented module's toggle is disabled (#86)", async () => {
+test("connect: the flag-gated expenses module's toggle is disabled (#176)", async () => {
   const db = await harness();
   const user = await createUser(db, { name: "Tyler", email: "toggles@example.com" });
   await registry.setEnabled(db, user.id, "calories", true);
   const res = await handleConnectPage(db, await sessionRequest(db, user.id, "/connect"), registry);
   assert.equal(res.status, 200);
   const body = await res.text();
-  assert.ok(body.includes(`data-module="expenses" disabled>`), "stub toggle is inert");
+  assert.ok(body.includes(`data-module="expenses" disabled>`), "gated toggle is inert");
   assert.ok(body.includes(`data-module="calories" checked>`), "implemented toggle stays live");
 });
 
