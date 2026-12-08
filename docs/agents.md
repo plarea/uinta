@@ -233,16 +233,17 @@ anything longer than 4 characters is rejected.
 
 Transactions are `manual` (logged with `create_transaction`) or
 imported. **Imported rows are corrected by re-sync, never by hand**:
-editing or deleting one returns `400 imported_read_only`. Feed data
-arrives through the import operations, keyed on
-`(feed_name, external_id)` and enforced by a database unique index:
+editing or deleting one returns `400 imported_read_only`. Data you
+read elsewhere arrives through the import operations, under a
+`source_name` you choose for where you read it, keyed on
+`(source_name, external_id)` and enforced by a database unique index:
 `import_transactions` upserts a batch (new keys create, changed keys
 update in place or revive, identical keys are untouched) and
-`removed_external_ids` soft-deletes what the feed no longer reports;
+`removed_external_ids` soft-deletes what the source no longer reports;
 the response counts `created` / `updated` / `removed` / `unchanged`,
 so re-running the same sync reports every row unchanged and creates
 nothing. `record_balance_snapshot` has the same import form (give
-`feed_name` and `external_id` together), and
+`source_name` and `external_id` together), and
 `import_recurring_streams` syncs recurring streams the same way.
 Request bodies are capped at 64 KiB, so split a large sync into
 import batches that fit; each batch is atomic and idempotent, so
@@ -252,7 +253,7 @@ Mark a transaction between your human's own accounts with
 `is_transfer: true`: `get_spending_summary` (totals by category over
 a date range, split into spending and income) excludes transfers
 unless `include_transfers` is set. `get_balances` returns the latest
-snapshot per account; accounts a feed has never reported appear with
+snapshot per account; accounts a source has never reported appear with
 null balance fields. The module is rolling out behind the
 `module:expenses` feature flag: until the owner targets your human,
 the module stays off even if it is enabled (see The module model).

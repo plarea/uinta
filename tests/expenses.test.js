@@ -1,5 +1,5 @@
 // Expenses module: accounts, transactions, balance snapshots,
-// recurring streams, the idempotent feed imports, the manual-vs-
+// recurring streams, the idempotent imports, the manual-vs-
 // imported edit rule, tenant isolation, and the module:expenses flag
 // gate the module ships behind (migration 0023 seeds the flag
 // definition default OFF; a user target turns it on per user).
@@ -19,7 +19,7 @@ const recordSnapshotHandler = expensesModule.mcpTools.find((t) => t.def.name ===
 // Wrap a db so that just before the first batch() lands, a "winner"
 // runs to completion — the deterministic form of two imports racing:
 // both sides read "no row", the winner commits, and the loser's
-// batch then hits the feed-key unique index.
+// batch then hits the source-key unique index.
 function racingBatchDb(db, winner) {
   let raced = false;
   return {
@@ -245,7 +245,7 @@ test("expenses: manual transaction create, update, delete; the source is the ser
   const account = await createAccount(client, tokens.a);
   const txn = await createTransaction(client, tokens.a, account.id, { merchant: "Market Basket" });
   assert.equal(txn.source, "manual");
-  assert.equal(txn.feed_name, null);
+  assert.equal(txn.source_name, null);
   assert.equal(txn.external_id, null);
   assert.equal(txn.is_transfer, false);
   assert.equal(txn.amount_cents, -1250);
@@ -311,7 +311,7 @@ test("expenses: the acceptance flow — import twice, the second import changes 
   await createTransaction(client, tokens.a, account.id); // the manual grocery expense
 
   const first = await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "testfeed", transactions: FEED_BATCH(account.id) },
+    token: tokens.a, body: { source_name: "testsource", transactions: FEED_BATCH(account.id) },
   });
   assert.equal(first.status, 200, JSON.stringify(first.json));
   assert.deepEqual(
@@ -320,7 +320,7 @@ test("expenses: the acceptance flow — import twice, the second import changes 
   );
 
   const second = await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "testfeed", transactions: FEED_BATCH(account.id) },
+    token: tokens.a, body: { source_name: "testsource", transactions: FEED_BATCH(account.id) },
   });
   assert.deepEqual(
     { created: second.json.created, updated: second.json.updated, removed: second.json.removed, unchanged: second.json.unchanged },
@@ -358,17 +358,17 @@ test("expenses: the acceptance flow — import twice, the second import changes 
   assert.equal(withTransfers.totals.spending_cents, 1250 + 4599 + 20000, "include_transfers brings the transfer back");
 });
 
-test("expenses: a re-sync reflects a feed-side edit and a removal, and revives a re-reported row", async () => {
+test("expenses: a re-sync reflects a source-side edit and a removal, and revives a re-reported row", async () => {
   const { client, tokens } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
   await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "testfeed", transactions: FEED_BATCH(account.id) },
+    token: tokens.a, body: { source_name: "testsource", transactions: FEED_BATCH(account.id) },
   });
 
   const edited = FEED_BATCH(account.id);
   edited[0] = { ...edited[0], amount_cents: -5000 };
   const resync = await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "testfeed", transactions: edited },
+    token: tokens.a, body: { source_name: "testsource", transactions: edited },
   });
   assert.deepEqual(
     { created: resync.json.created, updated: resync.json.updated, removed: resync.json.removed, unchanged: resync.json.unchanged },
@@ -380,14 +380,14 @@ test("expenses: a re-sync reflects a feed-side edit and a removal, and revives a
   const idsBefore = list.json.transactions.map((t) => t.id).sort();
 
   const removal = await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "testfeed", removed_external_ids: ["txn-001"] },
+    token: tokens.a, body: { source_name: "testsource", removed_external_ids: ["txn-001"] },
   });
   assert.equal(removal.json.removed, 1);
   const afterRemoval = await client.req("GET", "/api/v1/expenses/transactions", { token: tokens.a });
   assert.deepEqual(afterRemoval.json.transactions.map((t) => t.external_id), ["txn-002"]);
 
   const revived = await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "testfeed", transactions: [FEED_BATCH(account.id)[0]] },
+    token: tokens.a, body: { source_name: "testsource", transactions: [FEED_BATCH(account.id)[0]] },
   });
   assert.equal(revived.json.updated, 1, "a re-reported row revives and counts as updated");
   const final = await client.req("GET", "/api/v1/expenses/transactions?source=import", { token: tokens.a });
@@ -399,7 +399,7 @@ test("expenses: imported rows refuse manual edit and delete; manual rows accept 
   const { client, tokens } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
   await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "testfeed", transactions: FEED_BATCH(account.id) },
+    token: tokens.a, body: { source_name: "testsource", transactions: FEED_BATCH(account.id) },
   });
   const list = await client.req("GET", "/api/v1/expenses/transactions?source=import", { token: tokens.a });
   const imported = list.json.transactions[0];
@@ -433,13 +433,13 @@ test("expenses: import batch guards — duplicates and foreign accounts fail bef
 
   const dup = await client.req("POST", "/api/v1/expenses/transactions/import", {
     token: tokens.a,
-    body: { feed_name: "testfeed", transactions: [FEED_BATCH(mine.id)[0], FEED_BATCH(mine.id)[0]] },
+    body: { source_name: "testsource", transactions: [FEED_BATCH(mine.id)[0], FEED_BATCH(mine.id)[0]] },
   });
   assert.equal(dup.status, 400);
   assert.match(dup.json.error.message, /duplicate external_id/);
 
   const foreign = await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "testfeed", transactions: FEED_BATCH(theirs.id) },
+    token: tokens.a, body: { source_name: "testsource", transactions: FEED_BATCH(theirs.id) },
   });
   assert.equal(foreign.status, 404);
   assert.equal(foreign.json.error.code, "account_not_found");
@@ -450,7 +450,7 @@ test("expenses: import batch guards — duplicates and foreign accounts fail bef
 test("expenses: two concurrent identical imports — neither 500s, the rows are created exactly once", async () => {
   const { client, tokens, db, users } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
-  const body = { feed_name: "testfeed", transactions: FEED_BATCH(account.id) };
+  const body = { source_name: "testsource", transactions: FEED_BATCH(account.id) };
   const [r1, r2] = await Promise.all([
     client.req("POST", "/api/v1/expenses/transactions/import", { token: tokens.a, body }),
     client.req("POST", "/api/v1/expenses/transactions/import", { token: tokens.a, body }),
@@ -467,7 +467,7 @@ test("expenses: two concurrent identical stream imports — neither 500s, the ro
   const { client, tokens, db, users } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
   const body = {
-    feed_name: "testfeed",
+    source_name: "testsource",
     streams: [{
       external_id: "str-1", name: "Streaming Service", account_id: account.id, amount_cents: -1599,
       cadence: "monthly", category: "subscriptions", last_seen_date: "2026-12-01", next_expected_date: "2027-01-01",
@@ -488,7 +488,7 @@ test("expenses: two concurrent identical stream imports — neither 500s, the ro
 test("expenses: an import whose batch loses the insert race re-runs and reports the winner's rows unchanged", async () => {
   const { client, tokens, db, users } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
-  const body = { feed_name: "testfeed", transactions: FEED_BATCH(account.id) };
+  const body = { source_name: "testsource", transactions: FEED_BATCH(account.id) };
   let winner;
   const loserDb = racingBatchDb(db, async () => {
     winner = await importTransactionsHandler({ db, user: users.a }, body);
@@ -509,7 +509,7 @@ test("expenses: a stream import whose batch loses the insert race re-runs and re
   const { client, tokens, db, users } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
   const body = {
-    feed_name: "testfeed",
+    source_name: "testsource",
     streams: [{
       external_id: "str-1", name: "Streaming Service", account_id: account.id, amount_cents: -1599,
       cadence: "monthly", category: "subscriptions", last_seen_date: "2026-12-01", next_expected_date: "2027-01-01",
@@ -542,12 +542,12 @@ test("expenses: a maximum-size import — 500 items plus 500 removals — applie
     amount_cents: -100 - i, description: `row ${i}`, category: "misc",
   });
   const first = Array.from({ length: 500 }, (_, i) => mk("old", i));
-  const seed = await importTransactionsHandler(ctx, { feed_name: "bigfeed", transactions: first });
+  const seed = await importTransactionsHandler(ctx, { source_name: "bigsource", transactions: first });
   assert.equal(seed.status, 200);
   assert.equal(seed.body.created, 500);
   const second = Array.from({ length: 500 }, (_, i) => mk("new", i));
   const r = await importTransactionsHandler(ctx, {
-    feed_name: "bigfeed", transactions: second, removed_external_ids: first.map((t) => t.external_id),
+    source_name: "bigsource", transactions: second, removed_external_ids: first.map((t) => t.external_id),
   });
   assert.equal(r.status, 200);
   assert.deepEqual(
@@ -567,7 +567,7 @@ test("expenses: a large transaction import writes as one atomic batch() call", a
     external_id: `bulk-${i}`, account_id: account.id, date: "2026-12-02",
     amount_cents: -100 - i, description: `row ${i}`, category: "misc",
   }));
-  const r = await importTransactionsHandler({ db: countingDb, user: users.a }, { feed_name: "bulkfeed", transactions: items });
+  const r = await importTransactionsHandler({ db: countingDb, user: users.a }, { source_name: "bulksource", transactions: items });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.created, 250);
   assert.deepEqual(sizes, [250], "250 statements land as a single batch() call — the import applies atomically or not at all");
@@ -582,7 +582,7 @@ test("expenses: a large stream import writes as one atomic batch() call", async 
     external_id: `bulk-str-${i}`, name: `Service ${i}`, account_id: account.id, amount_cents: -999,
     cadence: "monthly", category: "subscriptions",
   }));
-  const r = await importStreamsHandler({ db: countingDb, user: users.a }, { feed_name: "bulkfeed", streams });
+  const r = await importStreamsHandler({ db: countingDb, user: users.a }, { source_name: "bulksource", streams });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.created, 150);
   assert.deepEqual(sizes, [150], "150 statements land as a single batch() call — the import applies atomically or not at all");
@@ -599,7 +599,7 @@ test("expenses: a failed import batch writes nothing — the error propagates an
     amount_cents: -100 - i, description: `row ${i}`, category: "misc",
   }));
   await assert.rejects(
-    importTransactionsHandler({ db: failingDb, user: users.a }, { feed_name: "failfeed", transactions: items }),
+    importTransactionsHandler({ db: failingDb, user: users.a }, { source_name: "failfeed", transactions: items }),
     (err) => err === boom,
     "a non-unique batch failure is not swallowed or retried into a partial import",
   );
@@ -620,7 +620,7 @@ test("expenses: an import over the 64 KiB body cap is a 413 over HTTP, and one t
     amount_cents: -100 - i, description: "Weekly grocery run at the neighborhood market", category: "groceries",
   }));
   const ok = await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "httpfeed", transactions: fits },
+    token: tokens.a, body: { source_name: "httpsource", transactions: fits },
   });
   assert.equal(ok.status, 200, JSON.stringify(ok.json));
   assert.equal(ok.json.created, 150);
@@ -630,7 +630,7 @@ test("expenses: an import over the 64 KiB body cap is a 413 over HTTP, and one t
     amount_cents: -100 - i, description: "x".repeat(450), category: "groceries",
   }));
   const over = await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "httpfeed", transactions: tooBig },
+    token: tokens.a, body: { source_name: "httpsource", transactions: tooBig },
   });
   assert.equal(over.status, 413);
   assert.equal(over.json.error.code, "payload_too_large");
@@ -641,7 +641,7 @@ test("expenses: an import over the 64 KiB body cap is a 413 over HTTP, and one t
 test("expenses: record_balance_snapshot's import form upserts with honest counts", async () => {
   const { client, tokens } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
-  const snap = { account_id: account.id, balance_cents: 75000, captured_at: "2026-12-05T08:00:00.000Z", feed_name: "testfeed", external_id: "bal-1" };
+  const snap = { account_id: account.id, balance_cents: 75000, captured_at: "2026-12-05T08:00:00.000Z", source_name: "testsource", external_id: "bal-1" };
 
   const created = await client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.a, body: snap });
   assert.equal(created.status, 201);
@@ -664,27 +664,27 @@ test("expenses: record_balance_snapshot's import form upserts with honest counts
   assert.equal(changed.json.snapshot.id, created.json.snapshot.id, "updated in place");
 
   const half = await client.req("POST", "/api/v1/expenses/balance-snapshots", {
-    token: tokens.a, body: { account_id: account.id, balance_cents: 1, feed_name: "testfeed" },
+    token: tokens.a, body: { account_id: account.id, balance_cents: 1, source_name: "testsource" },
   });
-  assert.equal(half.status, 400, "feed_name without external_id is a 400");
+  assert.equal(half.status, 400, "source_name without external_id is a 400");
 
   const balances = await client.req("GET", "/api/v1/expenses/balances", { token: tokens.a });
   assert.equal(balances.json.balances[0].balance_cents, 76000);
   assert.equal(balances.json.balances[0].source, "import");
 });
 
-test("expenses: record_balance_snapshot rejects empty feed_name / external_id instead of keying on them", async () => {
+test("expenses: record_balance_snapshot rejects empty source_name / external_id instead of keying on them", async () => {
   const { client, tokens } = await setupExpenses();
   const a = await createAccount(client, tokens.a);
   const b = await createAccount(client, tokens.a, { name: "Second" });
   // "" is neither undefined nor null, so without minLength the call
   // took the import form with the key ("", ""): a snapshot posted
   // for one account then matched and moved the other's row. Empty
-  // (or whitespace-only) feed keys are a 400 on both surfaces.
+  // (or whitespace-only) source keys are a 400 on both surfaces.
   for (const bad of [
-    { feed_name: "", external_id: "" },
-    { feed_name: " ", external_id: " " },
-    { feed_name: "", external_id: "bal-1" },
+    { source_name: "", external_id: "" },
+    { source_name: " ", external_id: " " },
+    { source_name: "", external_id: "bal-1" },
   ]) {
     const r = await client.req("POST", "/api/v1/expenses/balance-snapshots", {
       token: tokens.a, body: { account_id: a.id, balance_cents: 100, ...bad },
@@ -694,7 +694,7 @@ test("expenses: record_balance_snapshot rejects empty feed_name / external_id in
       name: "record_balance_snapshot", arguments: { account_id: b.id, balance_cents: 200, ...bad },
     });
     assert.equal(m.json.error.code, -32602, JSON.stringify(bad));
-    assert.match(m.json.error.message, /feed_name|external_id/);
+    assert.match(m.json.error.message, /source_name|external_id/);
   }
   const balances = await client.req("GET", "/api/v1/expenses/balances", { token: tokens.a });
   assert.ok(balances.json.balances.every((x) => x.balance_cents === null), "no snapshot row was written by the rejected calls");
@@ -723,7 +723,7 @@ test("expenses: cents fields are bounded so values stay exact and sums cannot ov
   assert.equal(snap.status, 400);
 
   const imp = await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "boundsfeed", transactions: [
+    token: tokens.a, body: { source_name: "boundssource", transactions: [
       { external_id: "b-1", account_id: account.id, date: "2026-12-02", amount_cents: -999999999999, description: "huge but in range", category: "misc" },
     ] },
   });
@@ -735,7 +735,7 @@ test("expenses: cents fields are bounded so values stay exact and sums cannot ov
 test("expenses: an import-form snapshot re-sent without captured_at is unchanged and keeps its timestamp", async () => {
   const { client, tokens } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
-  const body = { account_id: account.id, balance_cents: 75000, feed_name: "testfeed", external_id: "bal-nodate" };
+  const body = { account_id: account.id, balance_cents: 75000, source_name: "testsource", external_id: "bal-nodate" };
   const created = await client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.a, body });
   assert.equal(created.status, 201);
   assert.equal(created.json.created, 1);
@@ -752,7 +752,7 @@ test("expenses: two concurrent import-form snapshots with the same key — one r
   const account = await createAccount(client, tokens.a);
   const body = {
     account_id: account.id, balance_cents: 75000, captured_at: "2026-12-05T08:00:00.000Z",
-    feed_name: "testfeed", external_id: "bal-race",
+    source_name: "testsource", external_id: "bal-race",
   };
   const [r1, r2] = await Promise.all([
     client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.a, body }),
@@ -771,7 +771,7 @@ test("expenses: an import-form snapshot whose insert loses the race compares aga
   const account = await createAccount(client, tokens.a);
   const body = {
     account_id: account.id, balance_cents: 75000, captured_at: "2026-12-05T08:00:00.000Z",
-    feed_name: "testfeed", external_id: "bal-race-det",
+    source_name: "testsource", external_id: "bal-race-det",
   };
   let winner;
   const loserDb = racingInsertDb(db, async () => {
@@ -882,14 +882,14 @@ test("expenses: recurring streams — manual CRUD, filters, and the import upser
     cadence: "monthly", category: "subscriptions", last_seen_date: "2026-12-01", next_expected_date: "2027-01-01",
   }];
   const imp = await client.req("POST", "/api/v1/expenses/recurring-streams/import", {
-    token: tokens.a, body: { feed_name: "testfeed", streams: feedStreams },
+    token: tokens.a, body: { source_name: "testsource", streams: feedStreams },
   });
   assert.deepEqual(
     { created: imp.json.created, updated: imp.json.updated, removed: imp.json.removed, unchanged: imp.json.unchanged },
     { created: 1, updated: 0, removed: 0, unchanged: 0 },
   );
   const impAgain = await client.req("POST", "/api/v1/expenses/recurring-streams/import", {
-    token: tokens.a, body: { feed_name: "testfeed", streams: feedStreams },
+    token: tokens.a, body: { source_name: "testsource", streams: feedStreams },
   });
   assert.equal(impAgain.json.unchanged, 1, "re-running the stream import changes nothing");
 
@@ -1048,7 +1048,7 @@ test("expenses: tenant isolation on the write paths — B cannot write into A's 
   // B posting balance snapshots naming A's account, in both forms.
   for (const body of [
     { account_id: aAccount.id, balance_cents: 1 },
-    { account_id: aAccount.id, balance_cents: 1, feed_name: "testfeed", external_id: "bal-x" },
+    { account_id: aAccount.id, balance_cents: 1, source_name: "testsource", external_id: "bal-x" },
   ]) {
     const r = await client.req("POST", "/api/v1/expenses/balance-snapshots", { token: tokens.b, body });
     assert.equal(r.status, 404, JSON.stringify(body));
@@ -1065,7 +1065,7 @@ test("expenses: tenant isolation on the write paths — B cannot write into A's 
   const streamImport = await client.req("POST", "/api/v1/expenses/recurring-streams/import", {
     token: tokens.b,
     body: {
-      feed_name: "testfeed",
+      source_name: "testsource",
       streams: [{ external_id: "str-x", name: "Intrusion", account_id: aAccount.id, amount_cents: -100, cadence: "monthly", category: "misc" }],
     },
   });
@@ -1081,17 +1081,17 @@ test("expenses: tenant isolation on the write paths — B cannot write into A's 
   assert.equal(summary.status, 404);
   assert.equal(summary.json.error.code, "account_not_found");
 
-  // Key collision: the feed key is per-user, so B importing the same
-  // feed_name/external_id A already imported creates B's own row and
+  // Key collision: the source key is per-user, so B importing the same
+  // source_name/external_id A already imported creates B's own row and
   // leaves A's row unchanged.
   const aImport = await client.req("POST", "/api/v1/expenses/transactions/import", {
-    token: tokens.a, body: { feed_name: "sharedfeed", transactions: FEED_BATCH(aAccount.id) },
+    token: tokens.a, body: { source_name: "sharedfeed", transactions: FEED_BATCH(aAccount.id) },
   });
   assert.equal(aImport.json.created, 2);
   const bImport = await client.req("POST", "/api/v1/expenses/transactions/import", {
     token: tokens.b,
     body: {
-      feed_name: "sharedfeed",
+      source_name: "sharedfeed",
       transactions: [{
         external_id: "txn-001", account_id: bAccount.id, date: "2026-12-02",
         amount_cents: -111, description: "B's own row", category: "misc",
@@ -1100,7 +1100,7 @@ test("expenses: tenant isolation on the write paths — B cannot write into A's 
   });
   assert.equal(bImport.status, 200, JSON.stringify(bImport.json));
   assert.equal(bImport.json.created, 1, "B's colliding key is B's own row, not a conflict or an update of A's");
-  const aRows = await all(db, "SELECT * FROM exp_transactions WHERE user_id = ? AND feed_name = 'sharedfeed' AND external_id = 'txn-001'", users.a.id);
+  const aRows = await all(db, "SELECT * FROM exp_transactions WHERE user_id = ? AND source_name = 'sharedfeed' AND external_id = 'txn-001'", users.a.id);
   assert.equal(aRows.length, 1);
   assert.equal(aRows[0].amount_cents, -4599, "A's row is unchanged by B's import");
 });

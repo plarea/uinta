@@ -14,11 +14,11 @@
 -- the CHECK below), never a full number.
 --
 -- Import idempotency is enforced at the database level: a partial
--- unique index on (user_id, feed_name, external_id) WHERE
+-- unique index on (user_id, source_name, external_id) WHERE
 -- external_id IS NOT NULL covers every imported row (transactions,
--- balance snapshots, recurring streams). Manual rows carry no feed
--- fields and sit outside the index. The source/feed CHECK keeps the
--- pairing honest: a row is either manual with both feed fields NULL
+-- balance snapshots, recurring streams). Manual rows carry no source
+-- fields and sit outside the index. The source CHECK keeps the
+-- pairing honest: a row is either manual with both source fields NULL
 -- or imported with both set. A soft-deleted imported row still holds
 -- its key, so a re-sync revives it in place instead of duplicating.
 --
@@ -58,17 +58,17 @@ CREATE TABLE IF NOT EXISTS exp_transactions (
   category     TEXT NOT NULL,
   is_transfer  INTEGER NOT NULL DEFAULT 0 CHECK (is_transfer IN (0, 1)),
   source       TEXT NOT NULL CHECK (source IN ('manual', 'import')),
-  feed_name    TEXT,                       -- set iff source = 'import'
-  external_id  TEXT,                       -- the feed's own transaction id
+  source_name    TEXT,                       -- set iff source = 'import'
+  external_id  TEXT,                       -- the source's own transaction id
   notes        TEXT,
   created_at   TEXT NOT NULL,
   updated_at   TEXT NOT NULL,
   deleted_at   TEXT,                       -- soft delete only
-  CHECK ((source = 'manual' AND feed_name IS NULL AND external_id IS NULL)
-      OR (source = 'import' AND feed_name IS NOT NULL AND external_id IS NOT NULL))
+  CHECK ((source = 'manual' AND source_name IS NULL AND external_id IS NULL)
+      OR (source = 'import' AND source_name IS NOT NULL AND external_id IS NOT NULL))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_exp_transactions_feed_key
-  ON exp_transactions(user_id, feed_name, external_id)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exp_transactions_source_key
+  ON exp_transactions(user_id, source_name, external_id)
   WHERE external_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_exp_transactions_user_date
   ON exp_transactions(user_id, deleted_at, date);
@@ -82,15 +82,15 @@ CREATE TABLE IF NOT EXISTS exp_balance_snapshots (
   balance_cents INTEGER NOT NULL,          -- as the source reports it (see header)
   captured_at   TEXT NOT NULL,             -- ISO 8601 timestamp the balance is as of
   source        TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'import')),
-  feed_name     TEXT,                      -- set iff source = 'import'
-  external_id   TEXT,                      -- the feed's own snapshot id
+  source_name     TEXT,                      -- set iff source = 'import'
+  external_id   TEXT,                      -- the source's own snapshot id
   created_at    TEXT NOT NULL,
   deleted_at    TEXT,                      -- soft delete only
-  CHECK ((source = 'manual' AND feed_name IS NULL AND external_id IS NULL)
-      OR (source = 'import' AND feed_name IS NOT NULL AND external_id IS NOT NULL))
+  CHECK ((source = 'manual' AND source_name IS NULL AND external_id IS NULL)
+      OR (source = 'import' AND source_name IS NOT NULL AND external_id IS NOT NULL))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_exp_balance_snapshots_feed_key
-  ON exp_balance_snapshots(user_id, feed_name, external_id)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exp_balance_snapshots_source_key
+  ON exp_balance_snapshots(user_id, source_name, external_id)
   WHERE external_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_exp_balance_snapshots_user_account
   ON exp_balance_snapshots(user_id, account_id, deleted_at, captured_at);
@@ -108,16 +108,16 @@ CREATE TABLE IF NOT EXISTS exp_recurring_streams (
   next_expected_date TEXT,                 -- YYYY-MM-DD, null when not projected
   active             INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
   source             TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'import')),
-  feed_name          TEXT,                 -- set iff source = 'import'
-  external_id        TEXT,                 -- the feed's own stream id
+  source_name          TEXT,                 -- set iff source = 'import'
+  external_id        TEXT,                 -- the source's own stream id
   created_at         TEXT NOT NULL,
   updated_at         TEXT NOT NULL,
   deleted_at         TEXT,                 -- soft delete only
-  CHECK ((source = 'manual' AND feed_name IS NULL AND external_id IS NULL)
-      OR (source = 'import' AND feed_name IS NOT NULL AND external_id IS NOT NULL))
+  CHECK ((source = 'manual' AND source_name IS NULL AND external_id IS NULL)
+      OR (source = 'import' AND source_name IS NOT NULL AND external_id IS NOT NULL))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_exp_recurring_streams_feed_key
-  ON exp_recurring_streams(user_id, feed_name, external_id)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exp_recurring_streams_source_key
+  ON exp_recurring_streams(user_id, source_name, external_id)
   WHERE external_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_exp_recurring_streams_user
   ON exp_recurring_streams(user_id, deleted_at);

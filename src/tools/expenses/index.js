@@ -2,8 +2,8 @@
 // Expenses module: accounts, transactions, balance snapshots, and
 // recurring streams (uinta issue #176).
 //
-// Toolbox is the store; an external feed (read elsewhere and bridged
-// in by an agent) is just a feed. Manual entries are logged by hand;
+// Toolbox is the store; data read elsewhere is bridged in by an
+// agent under the name of the source it was read from. Manual entries are logged by hand;
 // imported entries arrive through the import operations and are
 // corrected by re-sync, never by hand edits the next sync would
 // fight.
@@ -62,7 +62,7 @@ function checkLast4(value) {
 // filters compare cleanly. The shape is checked strictly — anything
 // `new Date()` happens to parse (locale strings like "Dec 7 2026",
 // a timezone-less string read in the runtime's local zone) is
-// rejected, because a feed timestamp that parses differently
+// rejected, because a source timestamp that parses differently
 // depending on where it runs is quietly wrong.
 const CAPTURED_AT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2})$/;
 
@@ -99,11 +99,11 @@ function checkCapturedAt(value) {
 
 // Imported rows are corrected by re-sync: a hand edit (or delete)
 // would fight the next sync, so both refuse with a clear error.
-function importedReadOnly(kind, feedName) {
+function importedReadOnly(kind, sourceName) {
   return new HttpError(
     400,
     "imported_read_only",
-    `this ${kind} was imported from feed '${feedName}' and cannot be changed directly; it is corrected by re-sync`,
+    `this ${kind} was imported from source '${sourceName}' and cannot be changed directly; it is corrected by re-sync`,
   );
 }
 
@@ -133,7 +133,7 @@ function transactionFromRow(r) {
     category: r.category,
     is_transfer: r.is_transfer === 1,
     source: r.source,
-    feed_name: r.feed_name,
+    source_name: r.source_name,
     external_id: r.external_id,
     notes: r.notes,
     created_at: r.created_at,
@@ -149,7 +149,7 @@ function snapshotFromRow(r) {
     balance_cents: r.balance_cents,
     captured_at: r.captured_at,
     source: r.source,
-    feed_name: r.feed_name,
+    source_name: r.source_name,
     external_id: r.external_id,
     created_at: r.created_at,
     deleted_at: r.deleted_at,
@@ -168,7 +168,7 @@ function streamFromRow(r) {
     next_expected_date: r.next_expected_date,
     active: r.active === 1,
     source: r.source,
-    feed_name: r.feed_name,
+    source_name: r.source_name,
     external_id: r.external_id,
     created_at: r.created_at,
     updated_at: r.updated_at,
@@ -209,14 +209,14 @@ async function getStreamRow(db, userId, streamId) {
   return row;
 }
 
-// The import lookup: by feed key, INCLUDING soft-deleted rows — a
+// The import lookup: by source key, INCLUDING soft-deleted rows — a
 // re-imported row that was removed revives in place rather than
 // duplicating (its key still occupies the unique index).
-async function findImportedRow(db, table, userId, feedName, externalId) {
+async function findImportedRow(db, table, userId, sourceName, externalId) {
   return first(
     db,
-    `SELECT * FROM ${table} WHERE user_id = ? AND feed_name = ? AND external_id = ?`,
-    userId, feedName, externalId,
+    `SELECT * FROM ${table} WHERE user_id = ? AND source_name = ? AND external_id = ?`,
+    userId, sourceName, externalId,
   );
 }
 
@@ -252,15 +252,15 @@ async function resolveImportAccounts(db, userId, accountIds) {
 // findImportedRow). Together with resolveImportAccounts this keeps a
 // maximum-size import at a handful of queries: the per-item SELECTs
 // it replaces made ~1,000 sequential round trips at the 500-item cap.
-async function loadImportedRows(db, table, userId, feedName, externalIds) {
+async function loadImportedRows(db, table, userId, sourceName, externalIds) {
   const byExternalId = new Map();
   const ids = [...new Set(externalIds)];
   for (let i = 0; i < ids.length; i += MAX_IMPORT_ITEMS) {
     const rows = await all(
       db,
-      `SELECT * FROM ${table} WHERE user_id = ? AND feed_name = ?
+      `SELECT * FROM ${table} WHERE user_id = ? AND source_name = ?
         AND external_id IN (SELECT value FROM json_each(?))`,
-      userId, feedName, JSON.stringify(ids.slice(i, i + MAX_IMPORT_ITEMS)),
+      userId, sourceName, JSON.stringify(ids.slice(i, i + MAX_IMPORT_ITEMS)),
     );
     for (const r of rows) byExternalId.set(r.external_id, r);
   }
@@ -398,7 +398,7 @@ async function createTransaction(ctx, args = {}) {
   if (idem?.replay) return idem.replay;
 
   // Manual only: the source is set here, never by the caller (the
-  // schema does not admit source/feed fields at all).
+  // schema does not admit source/source fields at all).
   const account = await getAccountRow(db, user.id, args.account_id);
   const now = new Date().toISOString();
   const transaction = {
@@ -411,7 +411,7 @@ async function createTransaction(ctx, args = {}) {
     category: args.category,
     is_transfer: args.is_transfer ?? false,
     source: "manual",
-    feed_name: null,
+    source_name: null,
     external_id: null,
     notes: args.notes ?? null,
     created_at: now,
@@ -422,7 +422,7 @@ async function createTransaction(ctx, args = {}) {
   const replay = await idempotency.commit(db, [
     db.prepare(
       `INSERT INTO exp_transactions (id, user_id, account_id, date, amount_cents, description, merchant,
-         category, is_transfer, source, feed_name, external_id, notes, created_at, updated_at, deleted_at)
+         category, is_transfer, source, source_name, external_id, notes, created_at, updated_at, deleted_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', NULL, NULL, ?, ?, ?, NULL)`,
     ).bind(transaction.id, user.id, transaction.account_id, transaction.date, transaction.amount_cents,
       transaction.description, transaction.merchant, transaction.category, transaction.is_transfer ? 1 : 0,
@@ -467,7 +467,7 @@ async function getTransaction(ctx, args = {}) {
 async function updateTransaction(ctx, args = {}) {
   const { db, user } = ctx;
   const row = await getTransactionRow(db, user.id, args.id);
-  if (row.source === "import") throw importedReadOnly("transaction", row.feed_name);
+  if (row.source === "import") throw importedReadOnly("transaction", row.source_name);
   const next = {
     account_id: row.account_id,
     date: row.date,
@@ -505,14 +505,14 @@ async function updateTransaction(ctx, args = {}) {
 async function deleteTransaction(ctx, args = {}) {
   const { db, user } = ctx;
   const row = await getTransactionRow(db, user.id, args.id);
-  if (row.source === "import") throw importedReadOnly("transaction", row.feed_name);
+  if (row.source === "import") throw importedReadOnly("transaction", row.source_name);
   const now = new Date().toISOString();
   await run(db, "UPDATE exp_transactions SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
     now, now, row.id, user.id);
   return { status: 200, body: { deleted: transactionFromRow({ ...row, deleted_at: now, updated_at: now }) } };
 }
 
-// ---------- transaction import (feed sync) ----------
+// ---------- transaction import (source sync) ----------
 
 // The mutable columns an import upserts, normalized from an import
 // item the way they are stored, so "unchanged" compares like with
@@ -543,7 +543,7 @@ function transactionFieldsDiffer(row, f) {
 
 async function importTransactions(ctx, args = {}) {
   const { db, user } = ctx;
-  const feedName = args.feed_name;
+  const sourceName = args.source_name;
   const items = args.transactions ?? [];
   const removedIds = args.removed_external_ids ?? [];
   checkImportBatch(items, removedIds);
@@ -553,7 +553,7 @@ async function importTransactions(ctx, args = {}) {
   await resolveImportAccounts(db, user.id, items.map((t) => t.account_id));
 
   const attempt = async () => {
-    const existing = await loadImportedRows(db, "exp_transactions", user.id, feedName,
+    const existing = await loadImportedRows(db, "exp_transactions", user.id, sourceName,
       [...items.map((t) => t.external_id), ...removedIds]);
     const now = new Date().toISOString();
     const counts = { created: 0, updated: 0, removed: 0, unchanged: 0 };
@@ -564,14 +564,14 @@ async function importTransactions(ctx, args = {}) {
       if (!row) {
         statements.push(db.prepare(
           `INSERT INTO exp_transactions (id, user_id, account_id, date, amount_cents, description, merchant,
-             category, is_transfer, source, feed_name, external_id, notes, created_at, updated_at, deleted_at)
+             category, is_transfer, source, source_name, external_id, notes, created_at, updated_at, deleted_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?, ?, NULL)`,
         ).bind(crypto.randomUUID(), user.id, fields.account_id, fields.date, fields.amount_cents,
           fields.description, fields.merchant, fields.category, fields.is_transfer,
-          feedName, item.external_id, fields.notes, now, now));
+          sourceName, item.external_id, fields.notes, now, now));
         counts.created += 1;
       } else if (row.deleted_at !== null || transactionFieldsDiffer(row, fields)) {
-        // Changed rows update in place; a row the feed reports again
+        // Changed rows update in place; a row the source reports again
         // after removing it revives (deleted_at cleared) and counts
         // as updated.
         statements.push(db.prepare(
@@ -593,7 +593,7 @@ async function importTransactions(ctx, args = {}) {
         ).bind(now, now, row.id, user.id));
         counts.removed += 1;
       }
-      // An id the feed never sent, or one already removed, changed
+      // An id the source never sent, or one already removed, changed
       // nothing and is counted nowhere.
     }
     if (statements.length > 0) await batch(db, statements);
@@ -605,33 +605,33 @@ async function importTransactions(ctx, args = {}) {
     counts = await attempt();
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
-    // A concurrent import of the same feed won the insert race: both
+    // A concurrent import of the same source won the insert race: both
     // attempts read "no row" and both queued INSERTs, and this batch
-    // died on the feed-key unique index. The batch is atomic, so
+    // died on the source-key unique index. The batch is atomic, so
     // nothing here was written; re-run once and the winner's rows
     // now read as unchanged or updated, which is exactly what the
     // sequential retry would have reported (the A6/#59 rule: a lost
     // race is never a 500).
     counts = await attempt();
   }
-  return { status: 200, body: { feed_name: feedName, ...counts } };
+  return { status: 200, body: { source_name: sourceName, ...counts } };
 }
 
 // ---------- balance snapshots ----------
 
 async function recordBalanceSnapshot(ctx, args = {}) {
   const { db, user } = ctx;
-  const hasFeed = args.feed_name !== undefined && args.feed_name !== null;
+  const hasSource = args.source_name !== undefined && args.source_name !== null;
   const hasExternal = args.external_id !== undefined && args.external_id !== null;
-  if (hasFeed !== hasExternal) {
-    throw badRequest("feed_name and external_id must be given together");
+  if (hasSource !== hasExternal) {
+    throw badRequest("source_name and external_id must be given together");
   }
   const capturedAt = args.captured_at === undefined
     ? new Date().toISOString()
     : checkCapturedAt(args.captured_at);
   const now = new Date().toISOString();
 
-  if (!hasFeed) {
+  if (!hasSource) {
     // Manual form: a plain create under the shared idempotency
     // convention. The payload hashed is the caller's arguments as
     // given, so a retry with the same key replays even though the
@@ -651,7 +651,7 @@ async function recordBalanceSnapshot(ctx, args = {}) {
       balance_cents: args.balance_cents,
       captured_at: capturedAt,
       source: "manual",
-      feed_name: null,
+      source_name: null,
       external_id: null,
       created_at: now,
       deleted_at: null,
@@ -660,7 +660,7 @@ async function recordBalanceSnapshot(ctx, args = {}) {
     const replay = await idempotency.commit(db, [
       db.prepare(
         `INSERT INTO exp_balance_snapshots (id, user_id, account_id, balance_cents, captured_at,
-           source, feed_name, external_id, created_at, deleted_at)
+           source, source_name, external_id, created_at, deleted_at)
          VALUES (?, ?, ?, ?, ?, 'manual', NULL, NULL, ?, NULL)`,
       ).bind(snapshot.id, user.id, snapshot.account_id, snapshot.balance_cents, snapshot.captured_at,
         snapshot.created_at),
@@ -670,11 +670,11 @@ async function recordBalanceSnapshot(ctx, args = {}) {
     return { status: 201, body };
   }
 
-  // Import form: an upsert keyed on (feed_name, external_id), with
+  // Import form: an upsert keyed on (source_name, external_id), with
   // the import operations' counts shape — exactly one of created /
   // updated / unchanged is 1.
   const account = await getAccountRow(db, user.id, args.account_id);
-  let existing = await findImportedRow(db, "exp_balance_snapshots", user.id, args.feed_name, args.external_id);
+  let existing = await findImportedRow(db, "exp_balance_snapshots", user.id, args.source_name, args.external_id);
   if (!existing) {
     const snapshot = {
       id: crypto.randomUUID(),
@@ -682,7 +682,7 @@ async function recordBalanceSnapshot(ctx, args = {}) {
       balance_cents: args.balance_cents,
       captured_at: capturedAt,
       source: "import",
-      feed_name: args.feed_name,
+      source_name: args.source_name,
       external_id: args.external_id,
       created_at: now,
       deleted_at: null,
@@ -691,10 +691,10 @@ async function recordBalanceSnapshot(ctx, args = {}) {
       await run(
         db,
         `INSERT INTO exp_balance_snapshots (id, user_id, account_id, balance_cents, captured_at,
-           source, feed_name, external_id, created_at, deleted_at)
+           source, source_name, external_id, created_at, deleted_at)
          VALUES (?, ?, ?, ?, ?, 'import', ?, ?, ?, NULL)`,
         snapshot.id, user.id, snapshot.account_id, snapshot.balance_cents, snapshot.captured_at,
-        snapshot.feed_name, snapshot.external_id, snapshot.created_at,
+        snapshot.source_name, snapshot.external_id, snapshot.created_at,
       );
       return { status: 201, body: { snapshot, created: 1, updated: 0, removed: 0, unchanged: 0 } };
     } catch (err) {
@@ -702,11 +702,11 @@ async function recordBalanceSnapshot(ctx, args = {}) {
       // A concurrent import of the same snapshot won the insert
       // race; its row is now the existing row, and the comparison
       // below reports this call against it (never a 500).
-      existing = await findImportedRow(db, "exp_balance_snapshots", user.id, args.feed_name, args.external_id);
+      existing = await findImportedRow(db, "exp_balance_snapshots", user.id, args.source_name, args.external_id);
       if (!existing) throw err;
     }
   }
-  // An omitted captured_at keeps the stored value: the feed is
+  // An omitted captured_at keeps the stored value: the source is
   // re-reporting the same snapshot, and stamping "now" would move
   // captured_at forward on every re-send and report an update that
   // did not happen.
@@ -733,7 +733,7 @@ async function getBalances(ctx, args = {}) {
   const { db, user } = ctx;
   // The latest live snapshot per live account. Accounts with no
   // snapshot yet appear with null balance fields, so a caller can
-  // see which accounts a feed has never reported. One row per
+  // see which accounts a source has never reported. One row per
   // account (personal-scale), so this is a whole-result read like
   // get_due, not a paginated list.
   const rows = await all(
@@ -811,7 +811,7 @@ async function createRecurringStream(ctx, args = {}) {
     next_expected_date: args.next_expected_date ?? null,
     active: args.active ?? true,
     source: "manual",
-    feed_name: null,
+    source_name: null,
     external_id: null,
     created_at: now,
     updated_at: now,
@@ -821,7 +821,7 @@ async function createRecurringStream(ctx, args = {}) {
   const replay = await idempotency.commit(db, [
     db.prepare(
       `INSERT INTO exp_recurring_streams (id, user_id, name, account_id, amount_cents, cadence, category,
-         last_seen_date, next_expected_date, active, source, feed_name, external_id,
+         last_seen_date, next_expected_date, active, source, source_name, external_id,
          created_at, updated_at, deleted_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', NULL, NULL, ?, ?, NULL)`,
     ).bind(stream.id, user.id, stream.name, stream.account_id, stream.amount_cents, stream.cadence,
@@ -857,7 +857,7 @@ async function listRecurringStreams(ctx, args = {}) {
 async function updateRecurringStream(ctx, args = {}) {
   const { db, user } = ctx;
   const row = await getStreamRow(db, user.id, args.id);
-  if (row.source === "import") throw importedReadOnly("recurring stream", row.feed_name);
+  if (row.source === "import") throw importedReadOnly("recurring stream", row.source_name);
   const next = {
     name: row.name,
     account_id: row.account_id,
@@ -896,14 +896,14 @@ async function updateRecurringStream(ctx, args = {}) {
 async function deleteRecurringStream(ctx, args = {}) {
   const { db, user } = ctx;
   const row = await getStreamRow(db, user.id, args.id);
-  if (row.source === "import") throw importedReadOnly("recurring stream", row.feed_name);
+  if (row.source === "import") throw importedReadOnly("recurring stream", row.source_name);
   const now = new Date().toISOString();
   await run(db, "UPDATE exp_recurring_streams SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
     now, now, row.id, user.id);
   return { status: 200, body: { deleted: streamFromRow({ ...row, deleted_at: now, updated_at: now }) } };
 }
 
-// ---------- recurring stream import (feed sync) ----------
+// ---------- recurring stream import (source sync) ----------
 
 function importedStreamFields(item) {
   return {
@@ -931,7 +931,7 @@ function streamFieldsDiffer(row, f) {
 
 async function importRecurringStreams(ctx, args = {}) {
   const { db, user } = ctx;
-  const feedName = args.feed_name;
+  const sourceName = args.source_name;
   const items = args.streams ?? [];
   const removedIds = args.removed_external_ids ?? [];
   checkImportBatch(items, removedIds);
@@ -939,7 +939,7 @@ async function importRecurringStreams(ctx, args = {}) {
     items.map((s) => s.account_id).filter((id) => id !== undefined && id !== null));
 
   const attempt = async () => {
-    const existing = await loadImportedRows(db, "exp_recurring_streams", user.id, feedName,
+    const existing = await loadImportedRows(db, "exp_recurring_streams", user.id, sourceName,
       [...items.map((s) => s.external_id), ...removedIds]);
     const now = new Date().toISOString();
     const counts = { created: 0, updated: 0, removed: 0, unchanged: 0 };
@@ -950,12 +950,12 @@ async function importRecurringStreams(ctx, args = {}) {
       if (!row) {
         statements.push(db.prepare(
           `INSERT INTO exp_recurring_streams (id, user_id, name, account_id, amount_cents, cadence, category,
-             last_seen_date, next_expected_date, active, source, feed_name, external_id,
+             last_seen_date, next_expected_date, active, source, source_name, external_id,
              created_at, updated_at, deleted_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?, NULL)`,
         ).bind(crypto.randomUUID(), user.id, fields.name, fields.account_id, fields.amount_cents,
           fields.cadence, fields.category, fields.last_seen_date, fields.next_expected_date, fields.active,
-          feedName, item.external_id, now, now));
+          sourceName, item.external_id, now, now));
         counts.created += 1;
       } else if (row.deleted_at !== null || streamFieldsDiffer(row, fields)) {
         statements.push(db.prepare(
@@ -987,12 +987,12 @@ async function importRecurringStreams(ctx, args = {}) {
     counts = await attempt();
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
-    // Lost insert race against a concurrent import of the same feed:
+    // Lost insert race against a concurrent import of the same source:
     // the batch rolled back whole, so re-run once against the
     // winner's rows (see importTransactions).
     counts = await attempt();
   }
-  return { status: 200, body: { feed_name: feedName, ...counts } };
+  return { status: 200, body: { source_name: sourceName, ...counts } };
 }
 
 // ---------- spending summary ----------
@@ -1140,7 +1140,7 @@ const TOOLS = [
   {
     def: {
       name: "create_transaction",
-      description: `Log a manual transaction on an account. amount_cents is ${AMOUNT_DESC}. Manual entries only; feed data arrives via import_transactions.`,
+      description: `Log a manual transaction on an account. amount_cents is ${AMOUNT_DESC}. Manual entries only; imported data arrives via import_transactions.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -1211,15 +1211,15 @@ const TOOLS = [
   {
     def: {
       name: "import_transactions",
-      description: "Sync a batch of feed transactions, upserted on (feed_name, external_id): new rows are created, changed rows updated in place (revived if removed), identical rows untouched; removed_external_ids soft-deletes rows the feed no longer reports. Re-running the same import changes nothing. Returns created/updated/removed/unchanged counts. Request bodies are capped at 64 KiB, so split a large sync into batches that fit; each batch is atomic and idempotent, so splitting loses nothing.",
+      description: "Sync a batch of transactions from one source, upserted on (source_name, external_id): new rows are created, changed rows updated in place (revived if removed), identical rows untouched; removed_external_ids soft-deletes rows the source no longer reports. Re-running the same import changes nothing. Returns created/updated/removed/unchanged counts. Request bodies are capped at 64 KiB, so split a large sync into batches that fit; each batch is atomic and idempotent, so splitting loses nothing.",
       inputSchema: {
         type: "object",
         properties: {
-          feed_name: { type: "string", minLength: 1, maxLength: 100 },
+          source_name: { type: "string", minLength: 1, maxLength: 100 },
           transactions: { type: "array", maxItems: MAX_IMPORT_ITEMS, items: IMPORT_TXN_ITEM },
           removed_external_ids: REMOVED_IDS_PROP,
         },
-        required: ["feed_name"],
+        required: ["source_name"],
       },
     },
     handler: importTransactions,
@@ -1227,7 +1227,7 @@ const TOOLS = [
   {
     def: {
       name: "record_balance_snapshot",
-      description: "Record an account's balance as of captured_at (default: now). balance_cents is the balance as the source reports it: funds in the account; for a credit card or loan, the amount owed as a positive number. With feed_name and external_id this is the import form: an upsert on that key, returning created/updated/unchanged counts.",
+      description: "Record an account's balance as of captured_at (default: now). balance_cents is the balance as the source reports it: funds in the account; for a credit card or loan, the amount owed as a positive number. With source_name and external_id this is the import form: an upsert on that key, returning created/updated/unchanged counts.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1235,7 +1235,7 @@ const TOOLS = [
           account_id: ID_PROP,
           balance_cents: { type: "integer", minimum: -1e12, maximum: 1e12 },
           captured_at: { type: "string", maxLength: 64 },
-          feed_name: { type: ["string", "null"], minLength: 1, maxLength: 100 },
+          source_name: { type: ["string", "null"], minLength: 1, maxLength: 100 },
           external_id: { type: ["string", "null"], minLength: 1, maxLength: 200 },
         },
         required: ["account_id", "balance_cents"],
@@ -1331,15 +1331,15 @@ const TOOLS = [
   {
     def: {
       name: "import_recurring_streams",
-      description: "Sync a batch of feed recurring streams, upserted on (feed_name, external_id) exactly like import_transactions; removed_external_ids soft-deletes streams the feed no longer reports. Returns created/updated/removed/unchanged counts. Request bodies are capped at 64 KiB, so split a large sync into batches that fit; each batch is atomic and idempotent, so splitting loses nothing.",
+      description: "Sync a batch of recurring streams from one source, upserted on (source_name, external_id) exactly like import_transactions; removed_external_ids soft-deletes streams the source no longer reports. Returns created/updated/removed/unchanged counts. Request bodies are capped at 64 KiB, so split a large sync into batches that fit; each batch is atomic and idempotent, so splitting loses nothing.",
       inputSchema: {
         type: "object",
         properties: {
-          feed_name: { type: "string", minLength: 1, maxLength: 100 },
+          source_name: { type: "string", minLength: 1, maxLength: 100 },
           streams: { type: "array", maxItems: MAX_IMPORT_ITEMS, items: IMPORT_STREAM_ITEM },
           removed_external_ids: REMOVED_IDS_PROP,
         },
-        required: ["feed_name"],
+        required: ["source_name"],
       },
     },
     handler: importRecurringStreams,
@@ -1417,7 +1417,7 @@ const ROUTES = [
 export const expensesModule = {
   key: "expenses",
   name: "Expenses",
-  description: "Accounts, transactions, balances, and recurring bills, with manual logging and feed imports.",
+  description: "Accounts, transactions, balances, and recurring bills, with manual logging and imports.",
   implemented: true,
   // User-data tables this module owns (A5, #58), CHILD-FIRST:
   // transactions, snapshots, and streams reference accounts;

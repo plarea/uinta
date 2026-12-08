@@ -164,7 +164,7 @@ false while it is closed even if a stored toggle is on:
 { "modules": [
   { "key": "calories", "name": "Calories", "description": "Log meals, search foods, and track calories and weight against daily targets.", "implemented": true, "available": true, "enabled": true },
   { "key": "tasks", "name": "Tasks", "description": "To-do lists and task tracking.", "implemented": true, "available": true, "enabled": true },
-  { "key": "expenses", "name": "Expenses", "description": "Accounts, transactions, balances, and recurring bills, with manual logging and feed imports.", "implemented": true, "available": false, "enabled": false },
+  { "key": "expenses", "name": "Expenses", "description": "Accounts, transactions, balances, and recurring bills, with manual logging and imports.", "implemented": true, "available": false, "enabled": false },
   { "key": "maintenance", "name": "Maintenance", "description": "Maintenance reminders for your home, vehicles, and equipment.", "implemented": true, "available": true, "enabled": true },
   { "key": "recipes", "name": "Recipes", "description": "Store, find, and reuse recipes with per-serving nutrition.", "implemented": true, "available": false, "enabled": false },
   { "key": "notes", "name": "Notes", "description": "Free-form notes with tags and text search.", "implemented": true, "available": false, "enabled": false }
@@ -1516,8 +1516,8 @@ Soft-deletes the note. Response `200`: `{ "deleted": Note }` with
 
 Module key `expenses`. Accounts, transactions, balance snapshots,
 and recurring streams: the money store. Toolbox holds the data; an
-external feed is only a feed — an agent bridges feed data in through
-the import operations, and manual logging covers the rest. The
+agent bridges in what it read elsewhere through the import
+operations, under the name of the source it read it from, and manual logging covers the rest. The
 module ships dark behind the `module:expenses` flag (migration
 0023), like recipes and notes.
 
@@ -1532,7 +1532,7 @@ masked `last4` label of exactly 4 alphanumeric characters; anything
 else is a `400`.
 
 Every row records its `source`: `manual`, or `import` with the
-`feed_name` and the feed's own `external_id`. **Imported rows are
+`source_name` and the source's own `external_id`. **Imported rows are
 corrected by re-sync, not by hand**: `update_transaction`,
 `delete_transaction`, `update_recurring_stream` and
 `delete_recurring_stream` refuse an imported row with `400`
@@ -1566,8 +1566,8 @@ interface ExpenseTransaction {
   category: string;           // 1-100 characters, free text
   is_transfer: boolean;       // between the user's own accounts
   source: Source;
-  feed_name: string | null;   // set iff source is "import"
-  external_id: string | null; // the feed's id, set iff imported
+  source_name: string | null;   // set iff source is "import"
+  external_id: string | null; // the source's id, set iff imported
   notes: string | null;
   created_at: string;
   updated_at: string;
@@ -1580,7 +1580,7 @@ interface BalanceSnapshot {
   balance_cents: number;      // as the source reports it (see above)
   captured_at: string;        // RFC 3339 UTC the balance is as of
   source: Source;
-  feed_name: string | null;
+  source_name: string | null;
   external_id: string | null;
   created_at: string;
   deleted_at: string | null;
@@ -1597,7 +1597,7 @@ interface RecurringStream {
   next_expected_date: string | null;  // YYYY-MM-DD
   active: boolean;
   source: Source;
-  feed_name: string | null;
+  source_name: string | null;
   external_id: string | null;
   created_at: string;
   updated_at: string;
@@ -1608,7 +1608,7 @@ interface RecurringStream {
 // honestly. Re-running an identical import reports every row
 // unchanged and creates nothing.
 interface ImportResult {
-  feed_name: string;
+  source_name: string;
   created: number;
   updated: number;
   removed: number;
@@ -1658,7 +1658,7 @@ balance snapshots, and recurring streams. Response `200`:
 ### create_transaction — `POST /api/v1/expenses/transactions` · MCP `create_transaction`
 
 Logs a **manual** transaction; the source is set by the server and
-cannot be supplied (feed data arrives via `import_transactions`).
+cannot be supplied (imported data arrives via `import_transactions`).
 Request: `account_id` (required; the caller's live account, else
 `404 account_not_found`), `date` (required, `YYYY-MM-DD`),
 `amount_cents` (required, signed integer cents), `description`
@@ -1699,18 +1699,18 @@ Soft-deletes a manual transaction. Response `200`:
 
 ### import_transactions — `POST /api/v1/expenses/transactions/import` · MCP `import_transactions`
 
-Syncs one feed's transactions. Request: `feed_name` (required),
+Syncs one source's transactions. Request: `source_name` (required),
 `transactions` (optional, up to 500 items, each
 `{ external_id, account_id, date, amount_cents, description, merchant?, category, is_transfer?, notes? }`),
-`removed_external_ids` (optional, up to 500 of the feed's ids).
+`removed_external_ids` (optional, up to 500 of the source's ids).
 Request bodies are capped at 64 KiB platform-wide, so a sync that
 would exceed it must be split into batches that fit; each batch
 applies atomically and re-runs are no-ops, so splitting loses
-nothing. Upsert key: `(feed_name, external_id)`, enforced by a database
+nothing. Upsert key: `(source_name, external_id)`, enforced by a database
 unique index. A new key creates a row; a known key whose fields
-changed updates in place (a key the feed reports again after a
+changed updates in place (a key the source reports again after a
 removal revives, and counts as updated); an identical key is
-untouched. `removed_external_ids` soft-deletes live rows the feed
+untouched. `removed_external_ids` soft-deletes live rows the source
 no longer reports; ids never seen, or already removed, count
 nowhere. An `external_id` repeated in the batch, or present in both
 lists, is a `400`; an item naming a foreign or missing account is
@@ -1727,13 +1727,13 @@ for a credit card or loan, the amount owed as a positive number),
 `captured_at` (optional ISO 8601 timestamp, default now; stored
 normalized to UTC). Two forms:
 
-- **Manual** (no feed fields): a plain create under the idempotency
+- **Manual** (no source fields): a plain create under the idempotency
   convention. `idempotency_key` optional. Response `201`:
   `{ "snapshot": BalanceSnapshot, "idempotent_replay": false }`.
-- **Import** (`feed_name` and `external_id` both given; exactly one
+- **Import** (`source_name` and `external_id` both given; exactly one
   is a `400`): an upsert on that key, like the batch imports.
   Response: `{ "snapshot": BalanceSnapshot, ... }` plus the
-  `ImportResult` counts minus `feed_name`, exactly one of
+  `ImportResult` counts minus `source_name`, exactly one of
   `created` / `updated` / `unchanged` being 1 (`201` when created,
   `200` otherwise). A previously removed snapshot revives and counts
   as updated. Omitting `captured_at` against an existing key keeps
@@ -1746,7 +1746,7 @@ The latest live snapshot per live account, ordered by account name.
 Response `200`: `{ "balances": [{ "account_id", "balance_cents",
 "captured_at", "source" }] }`; an account with no snapshot yet
 appears with `balance_cents`, `captured_at` and `source` all `null`,
-so a caller can see which accounts a feed has never reported. A
+so a caller can see which accounts a source has never reported. A
 whole-result read (one row per account), not paginated.
 
 ### list_balance_snapshots — `GET /api/v1/expenses/accounts/{id}/balance-snapshots?from=&to=&limit=&cursor=` · MCP `list_balance_snapshots`
@@ -1789,7 +1789,7 @@ imported_read_only`.
 
 ### import_recurring_streams — `POST /api/v1/expenses/recurring-streams/import` · MCP `import_recurring_streams`
 
-Syncs one feed's recurring streams with the same keying, batch
+Syncs one source's recurring streams with the same keying, batch
 guards, atomicity, and counts as `import_transactions`, including
 the 64 KiB request-body cap: split a large sync into batches that
 fit. Items are
@@ -1866,14 +1866,14 @@ Deleted transactions never count.
     perspective (negative out, positive in); summaries are computed
     from the live transaction rows, never from stored totals.
 15. Import idempotency is enforced by the database: a partial unique
-    index on `(user_id, feed_name, external_id)` covers every
+    index on `(user_id, source_name, external_id)` covers every
     imported transaction, snapshot and stream. Re-running an
     identical import creates nothing and reports every row
-    unchanged; a feed-side edit updates the row in place and a
-    feed-side removal soft-deletes it.
+    unchanged; a source-side edit updates the row in place and a
+    source-side removal soft-deletes it.
 16. Imported rows are never edited or deleted by hand
     (`imported_read_only`); manual rows are never touched by an
-    import (their feed fields are null, outside the unique index).
+    import (their source fields are null, outside the unique index).
 17. No account number is ever stored: `last4` is exactly 4
     alphanumeric characters or null, enforced in the API and by a
     database CHECK.
