@@ -514,26 +514,6 @@ async function deleteTransaction(ctx, args = {}) {
 
 // ---------- transaction import (feed sync) ----------
 
-const IMPORT_BATCH_CHUNK = 100;
-
-// Import write statements run in bounded chunks instead of one
-// batch() call: a max-size import builds up to ~1,000 statements,
-// and a single D1 batch that large can hit per-invocation query
-// limits in production (the node:sqlite test adapter has no such
-// limit, so tests alone would never show it). Chunking sits inside
-// the attempt, below the callers' unique-conflict retry: if a chunk
-// dies on the feed-key unique index, the whole attempt re-runs once
-// and its fresh read sees any already-committed chunks as existing
-// rows, so the created/updated/unchanged counts stay honest. A
-// mid-import failure is likewise safe to retry: imports are
-// idempotent, so re-syncing the same feed converges to the same
-// final rows.
-async function batchImportStatements(db, statements) {
-  for (let i = 0; i < statements.length; i += IMPORT_BATCH_CHUNK) {
-    await batch(db, statements.slice(i, i + IMPORT_BATCH_CHUNK));
-  }
-}
-
 // The mutable columns an import upserts, normalized from an import
 // item the way they are stored, so "unchanged" compares like with
 // like.
@@ -616,7 +596,7 @@ async function importTransactions(ctx, args = {}) {
       // An id the feed never sent, or one already removed, changed
       // nothing and is counted nowhere.
     }
-    await batchImportStatements(db, statements);
+    if (statements.length > 0) await batch(db, statements);
     return counts;
   };
 
@@ -626,12 +606,12 @@ async function importTransactions(ctx, args = {}) {
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
     // A concurrent import of the same feed won the insert race: both
-    // attempts read "no row" and both queued INSERTs, and this
-    // attempt died on the feed-key unique index. Re-run once and the
-    // fresh read counts the winner's rows (and any chunk of this
-    // attempt that already landed) as unchanged or updated, which is
-    // exactly what the sequential retry would have reported (the
-    // A6/#59 rule: a lost race is never a 500).
+    // attempts read "no row" and both queued INSERTs, and this batch
+    // died on the feed-key unique index. The batch is atomic, so
+    // nothing here was written; re-run once and the winner's rows
+    // now read as unchanged or updated, which is exactly what the
+    // sequential retry would have reported (the A6/#59 rule: a lost
+    // race is never a 500).
     counts = await attempt();
   }
   return { status: 200, body: { feed_name: feedName, ...counts } };
@@ -998,7 +978,7 @@ async function importRecurringStreams(ctx, args = {}) {
         counts.removed += 1;
       }
     }
-    await batchImportStatements(db, statements);
+    if (statements.length > 0) await batch(db, statements);
     return counts;
   };
 
@@ -1008,8 +988,8 @@ async function importRecurringStreams(ctx, args = {}) {
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
     // Lost insert race against a concurrent import of the same feed:
-    // re-run once against a fresh read, where the winner's rows
-    // count as unchanged or updated (see importTransactions).
+    // the batch rolled back whole, so re-run once against the
+    // winner's rows (see importTransactions).
     counts = await attempt();
   }
   return { status: 200, body: { feed_name: feedName, ...counts } };

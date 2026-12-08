@@ -64,14 +64,28 @@ function racingInsertDb(db, winner) {
 }
 
 // Wrap a db to record the size of every batch() call, the same
-// spread-wrap shape as racingBatchDb: this is how a test can see
-// the import write chunking that production D1 limits require.
+// spread-wrap shape as racingBatchDb: this is how a test can pin
+// that an import's writes go out as one batch() call, however many
+// statements it built.
 function countingBatchDb(db, sizes) {
   return {
     ...db,
     batch: async (statements) => {
       sizes.push(statements.length);
       return db.batch(statements);
+    },
+  };
+}
+
+// Wrap a db whose batch() always throws the given error, counting
+// the calls: the failure-injection form, for pinning that a failed
+// import batch writes nothing at all.
+function failingBatchDb(db, err, calls) {
+  return {
+    ...db,
+    batch: async () => {
+      calls.count += 1;
+      throw err;
     },
   };
 }
@@ -544,34 +558,54 @@ test("expenses: a maximum-size import — 500 items plus 500 removals — applie
   assert.equal(live[0].n, 500, "the new batch is live and the removed batch is gone");
 });
 
-test("expenses: a large transaction import writes in bounded batch chunks, not one batch call", async () => {
+test("expenses: a large transaction import writes as one atomic batch() call", async () => {
   const { client, tokens, db, users } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
   const sizes = [];
   const countingDb = countingBatchDb(db, sizes);
   const items = Array.from({ length: 250 }, (_, i) => ({
-    external_id: `chunk-${i}`, account_id: account.id, date: "2026-12-02",
+    external_id: `bulk-${i}`, account_id: account.id, date: "2026-12-02",
     amount_cents: -100 - i, description: `row ${i}`, category: "misc",
   }));
-  const r = await importTransactionsHandler({ db: countingDb, user: users.a }, { feed_name: "chunkfeed", transactions: items });
+  const r = await importTransactionsHandler({ db: countingDb, user: users.a }, { feed_name: "bulkfeed", transactions: items });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.created, 250);
-  assert.deepEqual(sizes, [100, 100, 50], "250 statements land as batch() calls of at most 100");
+  assert.deepEqual(sizes, [250], "250 statements land as a single batch() call — the import applies atomically or not at all");
 });
 
-test("expenses: a large stream import writes in bounded batch chunks, not one batch call", async () => {
+test("expenses: a large stream import writes as one atomic batch() call", async () => {
   const { client, tokens, db, users } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
   const sizes = [];
   const countingDb = countingBatchDb(db, sizes);
   const streams = Array.from({ length: 150 }, (_, i) => ({
-    external_id: `chunk-str-${i}`, name: `Service ${i}`, account_id: account.id, amount_cents: -999,
+    external_id: `bulk-str-${i}`, name: `Service ${i}`, account_id: account.id, amount_cents: -999,
     cadence: "monthly", category: "subscriptions",
   }));
-  const r = await importStreamsHandler({ db: countingDb, user: users.a }, { feed_name: "chunkfeed", streams });
+  const r = await importStreamsHandler({ db: countingDb, user: users.a }, { feed_name: "bulkfeed", streams });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.created, 150);
-  assert.deepEqual(sizes, [100, 50], "150 statements land as batch() calls of at most 100");
+  assert.deepEqual(sizes, [150], "150 statements land as a single batch() call — the import applies atomically or not at all");
+});
+
+test("expenses: a failed import batch writes nothing — the error propagates and no rows land", async () => {
+  const { client, tokens, db, users } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  const boom = new Error("D1_ERROR: a transient failure, not a unique violation");
+  const calls = { count: 0 };
+  const failingDb = failingBatchDb(db, boom, calls);
+  const items = Array.from({ length: 250 }, (_, i) => ({
+    external_id: `fail-${i}`, account_id: account.id, date: "2026-12-02",
+    amount_cents: -100 - i, description: `row ${i}`, category: "misc",
+  }));
+  await assert.rejects(
+    importTransactionsHandler({ db: failingDb, user: users.a }, { feed_name: "failfeed", transactions: items }),
+    (err) => err === boom,
+    "a non-unique batch failure is not swallowed or retried into a partial import",
+  );
+  assert.equal(calls.count, 1, "the import made exactly one batch() call");
+  const rows = await all(db, "SELECT COUNT(*) AS n FROM exp_transactions WHERE user_id = ?", users.a.id);
+  assert.equal(rows[0].n, 0, "the failed import wrote zero rows — atomic means all or nothing");
 });
 
 // ---------- balance snapshots ----------
