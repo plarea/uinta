@@ -9,7 +9,7 @@ right and the guide is a bug.
 ## What Toolbox is
 
 Toolbox is an agent-first suite of small personal-admin modules —
-calories, tasks, maintenance tracking, recipes, and notes — behind one MCP endpoint and
+calories, tasks, maintenance tracking, recipes, notes, and expenses — behind one MCP endpoint and
 one REST API. The account belongs to the human; you connect to it. The
 data lives in Toolbox, not in any one assistant, so when your human
 switches assistants, the new one reconnects to the same endpoint and
@@ -125,7 +125,9 @@ MCP run the same handlers, so names, arguments, and return shapes
 match across both surfaces.
 
 List tools (`list_lists`, `list_tasks`, `list_assets`,
-`get_asset_maintenance`, `list_recipes`, `list_notes`, `search_notes`) are paginated: they accept `limit`
+`get_asset_maintenance`, `list_recipes`, `list_notes`, `search_notes`,
+`list_accounts`, `list_transactions`, `list_balance_snapshots`,
+`list_recurring_streams`) are paginated: they accept `limit`
 (default 50, max 200) and `cursor`, and return `next_cursor`. When
 `next_cursor` is non-null there may be more results: call again
 with `cursor` set to it to fetch the next page. Do not assume one
@@ -216,8 +218,71 @@ the module stays off even if it is enabled (see The module model).
 
 #### expenses — Expenses
 
-Registered in the catalogue with `implemented: false`. It exposes no
-tools and no routes yet; enabling it changes nothing today.
+Accounts, transactions, balances, and recurring bills: the money
+store. **Amounts are integer cents, signed from the account holder's
+perspective**: negative is money out (spending, a payment out),
+positive is money in (income, a refund). Balance snapshots store the
+balance as the source reports it: funds in the account; for a credit
+card or loan, the amount owed as a positive number.
+
+An account has a name, a type (`checking`, `savings`, `credit_card`,
+`loan`, `investment`, `cash`, `other`), an optional institution
+label, and an optional `last4` — a masked label of exactly 4
+alphanumeric characters. **Account numbers are never stored**;
+anything longer than 4 characters is rejected.
+
+Transactions are `manual` (logged with `create_transaction`) or
+imported. **Imported rows are corrected by re-sync, never by hand**:
+editing or deleting one returns `400 imported_read_only`. Feed data
+arrives through the import operations, keyed on
+`(feed_name, external_id)` and enforced by a database unique index:
+`import_transactions` upserts a batch (new keys create, changed keys
+update in place or revive, identical keys are untouched) and
+`removed_external_ids` soft-deletes what the feed no longer reports;
+the response counts `created` / `updated` / `removed` / `unchanged`,
+so re-running the same sync reports every row unchanged and creates
+nothing. `record_balance_snapshot` has the same import form (give
+`feed_name` and `external_id` together), and
+`import_recurring_streams` syncs recurring streams the same way.
+
+Mark a transaction between your human's own accounts with
+`is_transfer: true`: `get_spending_summary` (totals by category over
+a date range, split into spending and income) excludes transfers
+unless `include_transfers` is set. `get_balances` returns the latest
+snapshot per account; accounts a feed has never reported appear with
+null balance fields. The module is rolling out behind the
+`module:expenses` feature flag: until the owner targets your human,
+the module stays off even if it is enabled (see The module model).
+
+- MCP tools: `create_account`, `list_accounts`, `get_account`,
+  `update_account`, `delete_account`, `create_transaction`,
+  `list_transactions`, `get_transaction`, `update_transaction`,
+  `delete_transaction`, `import_transactions`,
+  `record_balance_snapshot`, `get_balances`,
+  `list_balance_snapshots`, `create_recurring_stream`,
+  `list_recurring_streams`, `update_recurring_stream`,
+  `delete_recurring_stream`, `import_recurring_streams`,
+  `get_spending_summary`
+- REST: `POST /api/v1/expenses/accounts`,
+  `GET /api/v1/expenses/accounts`,
+  `GET /api/v1/expenses/accounts/<id>`,
+  `PATCH /api/v1/expenses/accounts/<id>`,
+  `DELETE /api/v1/expenses/accounts/<id>`,
+  `GET /api/v1/expenses/accounts/<id>/balance-snapshots`,
+  `POST /api/v1/expenses/transactions`,
+  `GET /api/v1/expenses/transactions`,
+  `POST /api/v1/expenses/transactions/import`,
+  `GET /api/v1/expenses/transactions/<id>`,
+  `PATCH /api/v1/expenses/transactions/<id>`,
+  `DELETE /api/v1/expenses/transactions/<id>`,
+  `POST /api/v1/expenses/balance-snapshots`,
+  `GET /api/v1/expenses/balances`,
+  `POST /api/v1/expenses/recurring-streams`,
+  `GET /api/v1/expenses/recurring-streams`,
+  `POST /api/v1/expenses/recurring-streams/import`,
+  `PATCH /api/v1/expenses/recurring-streams/<id>`,
+  `DELETE /api/v1/expenses/recurring-streams/<id>`,
+  `GET /api/v1/expenses/summary?from=<date>&to=<date>`
 
 ## Conventions you must know
 
@@ -231,7 +296,7 @@ tools and no routes yet; enabling it changes nothing today.
   key with a *different* payload is a `409` (`idempotency_conflict`).
   Use a fresh key per logical operation and retry safely with the same
   one.
-- **Deletes are soft.** Deleted entries, tasks, assets, recipes, and notes are marked
+- **Deletes are soft.** Deleted entries, tasks, assets, recipes, notes, accounts, transactions, and recurring streams are marked
   deleted and stop appearing in reads; they are not instantly erased.
 - **Tenancy is strict.** Every id belongs to one user. Another user's
   id returns `404`, exactly like an id that does not exist. Treat a
