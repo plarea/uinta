@@ -700,6 +700,38 @@ test("expenses: record_balance_snapshot rejects empty feed_name / external_id in
   assert.ok(balances.json.balances.every((x) => x.balance_cents === null), "no snapshot row was written by the rejected calls");
 });
 
+test("expenses: cents fields are bounded so values stay exact and sums cannot overflow", async () => {
+  const { client, tokens } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  // Past Number.MAX_SAFE_INTEGER a JSON number no longer round-trips
+  // exactly, and a few rows near the int64 limit make SQLite SUM()
+  // overflow, 500ing get_spending_summary for the whole range —
+  // permanently, when the row is imported and cannot be deleted by
+  // hand. Every *_cents schema in the module is bounded to ±1e12.
+  const tooBig = 2e12;
+  const rest = await client.req("POST", "/api/v1/expenses/transactions", {
+    token: tokens.a, body: { account_id: account.id, date: "2026-12-02", amount_cents: tooBig, description: "too big", category: "misc" },
+  });
+  assert.equal(rest.status, 400);
+  const mcp = await client.mcp(tokens.a, "tools/call", {
+    name: "create_transaction", arguments: { account_id: account.id, date: "2026-12-02", amount_cents: -tooBig, description: "too big", category: "misc" },
+  });
+  assert.equal(mcp.json.error.code, -32602);
+  const snap = await client.req("POST", "/api/v1/expenses/balance-snapshots", {
+    token: tokens.a, body: { account_id: account.id, balance_cents: tooBig },
+  });
+  assert.equal(snap.status, 400);
+
+  const imp = await client.req("POST", "/api/v1/expenses/transactions/import", {
+    token: tokens.a, body: { feed_name: "boundsfeed", transactions: [
+      { external_id: "b-1", account_id: account.id, date: "2026-12-02", amount_cents: -999999999999, description: "huge but in range", category: "misc" },
+    ] },
+  });
+  assert.equal(imp.status, 200, JSON.stringify(imp.json));
+  const summary = await client.req("GET", "/api/v1/expenses/summary?from=2026-12-01&to=2026-12-31", { token: tokens.a });
+  assert.equal(summary.status, 200);
+});
+
 test("expenses: an import-form snapshot re-sent without captured_at is unchanged and keeps its timestamp", async () => {
   const { client, tokens } = await setupExpenses();
   const account = await createAccount(client, tokens.a);
