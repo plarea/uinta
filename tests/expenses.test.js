@@ -909,6 +909,32 @@ test("expenses: recurring streams — manual CRUD, filters, and the import upser
 
 // ---------- summary ----------
 
+test("expenses: list_recurring_streams rejects account_id: null instead of silently ignoring the filter", async () => {
+  const { client, tokens } = await setupExpenses();
+  const account = await createAccount(client, tokens.a);
+  // Streams are the one entity whose account_id can really be NULL,
+  // so a nullable filter type invited the reading "streams with no
+  // account" while the handler treated null as no filter at all and
+  // returned everything. The schema now matches list_transactions
+  // (a plain id): null is a validation error on MCP, and REST never
+  // could send it. Filtering by a real account still narrows.
+  const mk = async (name, accountId) => {
+    const r = await client.req("POST", "/api/v1/expenses/recurring-streams", {
+      token: tokens.a, body: { name, account_id: accountId, amount_cents: -500, cadence: "monthly", category: "subscriptions" },
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.json));
+  };
+  await mk("Tied", account.id);
+  await mk("Untied", null);
+
+  const mcp = await client.mcp(tokens.a, "tools/call", { name: "list_recurring_streams", arguments: { account_id: null } });
+  assert.equal(mcp.json.error.code, -32602);
+
+  const filtered = await client.req("GET", `/api/v1/expenses/recurring-streams?account_id=${account.id}`, { token: tokens.a });
+  assert.equal(filtered.status, 200);
+  assert.deepEqual(filtered.json.streams.map((s) => s.name), ["Tied"]);
+});
+
 test("expenses: the summary splits spending and income per category and per account", async () => {
   const { client, tokens } = await setupExpenses();
   const a = await createAccount(client, tokens.a);

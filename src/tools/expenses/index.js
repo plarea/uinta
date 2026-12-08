@@ -1293,7 +1293,7 @@ const TOOLS = [
       inputSchema: {
         type: "object",
         properties: {
-          account_id: { type: ["string", "null"], maxLength: 128 },
+          account_id: ID_PROP,
           category: { type: "string", maxLength: 100 },
           active: { type: "boolean" },
           ...PAGE_SCHEMA_PROPS,
