@@ -165,6 +165,34 @@ Core infrastructure in `src/core/`, always on, no module registration:
   `DELETE /api/v1/account/connections/<id>`, all session-class (see
   `docs/tenancy-and-auth.md`).
 
+## Telemetry: two layers
+
+Telemetry is deliberately split in two (ADR 0001,
+`docs/decisions/0001-cloudflare-native-observability.md`):
+
+- **Operational telemetry — Cloudflare platform.** Workers Logs and
+  Workers automatic tracing (both enabled in the wrangler
+  `[observability]` blocks) cover *every* invocation, including the
+  surfaces the app cannot log itself: `/oauth/authorize`,
+  `/oauth/token`, and the sign-in pages. This is the debugging layer:
+  when a connect flow fails, the trace is reconstructed here. Auth
+  steps additionally emit structured `console.log` lines carrying a
+  per-attempt **flow id** (`src/core/auth-flow-log.js`), so the five
+  requests of one connect attempt can be pulled as one story. Read in
+  the Cloudflare dashboard (Workers Logs / Traces) or via Cloudflare's
+  SQL API with a scoped read-only token. Retention is 7 days;
+  `head_sampling_rate` in the wrangler config is the cost dial.
+- **Domain telemetry — the D1 request log.** `core_request_log`
+  (metadata only) plus its daily rollups power the product-facing
+  numbers: the admin overview and error views, per-user daily caps,
+  and usage history, retained 90 days. It is written only from the
+  authenticated API surface by design — it is business telemetry, not
+  a debug log, and new surfaces do not need to feed it to be
+  debuggable.
+
+Both layers are metadata-only: no request bodies, tokens, codes, or
+secrets are ever logged.
+
 ## Tenancy and tokens
 
 Every user-data table carries `user_id` and every query is scoped by
