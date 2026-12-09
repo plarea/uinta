@@ -38,6 +38,7 @@ import { first, run, all } from "./db.js";
 import { findOrCreateUserByEmail, findUserByEmail, mintToken, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
+import { flowIdFromNext, logAuthFlowStep } from "./auth-flow-log.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { DEFAULT_AUTH_SENDER_EMAIL, readAppBaseUrl, readAuthSenderEmail, readClientIp, readEmailConfigured, readMayLogSignInLinks } from "./config.js";
 import { badRequest, jsonResponse } from "./errors.js";
@@ -92,9 +93,12 @@ export function emailDeliveryConfigured(env) {
 // Send the sign-in email via the EMAIL send_email binding when present;
 // otherwise log the link for copy-paste in local dev only (see
 // mayLogSignInLinks), or a loud error without it anywhere else.
-// Never throws for a missing binding. When TEST_OUTBOX=1
-// (staging only, issue #23) a copy is also stored in core_test_outbox
-// so the smoke suite can complete this real flow deterministically.
+// Never throws for a missing binding. Returns whether the email was
+// actually handed to the binding (false = not delivered), so the
+// caller can log the delivery outcome honestly (#178). When
+// TEST_OUTBOX=1 (staging only, issue #23) a copy is also stored in
+// core_test_outbox so the smoke suite can complete this real flow
+// deterministically.
 export async function sendMagicLinkEmail(env, email, link, db = null) {
   const text = [
     "Sign in to Toolbox",
@@ -132,13 +136,14 @@ If you did not request it, you can ignore this email.</p>
       text,
       html,
     });
-  } else {
-    if (mayLogSignInLinks(env)) {
-      console.log(`[magic-link] EMAIL binding not configured; sign-in link for ${email}: ${link}`);
-    } else {
-      console.error("[magic-link] EMAIL binding not configured: sign-in email NOT sent. Configure the send_email binding EMAIL.");
-    }
+    return true;
   }
+  if (mayLogSignInLinks(env)) {
+    console.log(`[magic-link] EMAIL binding not configured; sign-in link for ${email}: ${link}`);
+  } else {
+    console.error("[magic-link] EMAIL binding not configured: sign-in email NOT sent. Configure the send_email binding EMAIL.");
+  }
+  return false;
 }
 
 // Columns countSince may filter on. The column name is interpolated
@@ -176,6 +181,10 @@ export async function handleMagicLinkRequest(db, env, request) {
   // Validated against the same-origin allowlist; anything else is
   // silently dropped — it must never change the generic response.
   const next = validateNextPath(typeof body?.next === "string" ? body.next : null);
+  // Flow correlation (#178): when this link continues an OAuth
+  // authorize flow, the flow id rides inside `next`. The email itself
+  // is never logged (core/auth-flow-log.js).
+  const flowId = flowIdFromNext(next);
 
   const ip = readClientIp(request, env);
   const now = new Date();
@@ -185,6 +194,7 @@ export async function handleMagicLinkRequest(db, env, request) {
   const perIp = await countSince(db, "request_ip", ip, hourAgo);
   if (perEmail >= MAGIC_LINK_PER_EMAIL_PER_HOUR || perIp >= MAGIC_LINK_PER_IP_PER_HOUR) {
     // Over the limit: same generic response, but create and send nothing.
+    if (flowId) logAuthFlowStep("magic_link_requested", { flow_id: flowId, outcome: "rate_limited" });
     return jsonResponse(200, { ok: true });
   }
 
@@ -198,13 +208,22 @@ export async function handleMagicLinkRequest(db, env, request) {
   );
 
   const link = `${baseUrl(env)}/auth/verify?token=${token}`;
+  let sendOutcome = "sent";
   try {
-    await sendMagicLinkEmail(env, email, link, db);
+    // A missing binding does not throw (see sendMagicLinkEmail): it
+    // returns false, which is its own outcome — the link exists but
+    // no email ever left.
+    if (!(await sendMagicLinkEmail(env, email, link, db))) sendOutcome = "not_sent";
   } catch (err) {
     // Delivery failure must not change the response (it would leak
     // account/system state); the user can simply request another link.
+    // It MUST change the flow log line, though: a failed delivery
+    // followed by silence is the silent-drop case the trace exists to
+    // distinguish from "user abandoned the flow" (#178).
+    sendOutcome = "send_failed";
     console.error(`[magic-link] failed to send sign-in email: ${err?.message ?? err}`);
   }
+  if (flowId) logAuthFlowStep("magic_link_requested", { flow_id: flowId, outcome: sendOutcome });
   return jsonResponse(200, { ok: true });
 }
 
@@ -363,9 +382,30 @@ export async function handleMagicLinkVerify(db, request, registry, env = {}) {
 
 async function redeemMagicLink(db, request, registry, env) {
   const wantsJson = wantsJsonResponse(request);
-  const row = await pendingLinkForToken(db, await tokenFromBody(request));
-  if (!row) return verifyErrorPage(wantsJson);
+  const token = await tokenFromBody(request);
+  const row = await pendingLinkForToken(db, token);
+  if (!row) {
+    // pendingLinkForToken filters out expired and already-used links,
+    // which are the two most common verify failures. Recover the dead
+    // row by hash so the attempt still closes the flow's trace (#178);
+    // without a line it reads as an abandoned flow. The response is
+    // the same generic error either way.
+    if (token) {
+      const dead = await first(db, "SELECT used_at, next FROM core_magic_links WHERE token_hash = ?", await sha256Hex(token));
+      const deadFlowId = flowIdFromNext(dead?.next);
+      if (deadFlowId) {
+        logAuthFlowStep("magic_link_verified", { flow_id: deadFlowId, outcome: dead.used_at ? "already_used" : "expired" });
+      }
+    }
+    return verifyErrorPage(wantsJson);
+  }
   const nowIso = new Date().toISOString();
+  // Flow correlation (#178): from here the flow id is known (it rides
+  // in the link's `next`), so every exit — success or refusal — gets
+  // its line. A refusal with no line would read as abandonment. The
+  // one gap is a throw past this point, which still surfaces as a
+  // platform-level exception under the same request trace.
+  const flowId = flowIdFromNext(row.next);
 
   // Single use: claim the link atomically; if someone else claimed it
   // first, the update touches no rows and the link is dead.
@@ -374,7 +414,10 @@ async function redeemMagicLink(db, request, registry, env) {
     "UPDATE core_magic_links SET used_at = ? WHERE id = ? AND used_at IS NULL",
     nowIso, row.id,
   );
-  if ((claimed.meta?.changes ?? 0) !== 1) return verifyErrorPage(wantsJson);
+  if ((claimed.meta?.changes ?? 0) !== 1) {
+    if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "already_claimed" });
+    return verifyErrorPage(wantsJson);
+  }
 
   let user = await findUserByEmail(db, row.email);
   if (!user) {
@@ -397,7 +440,10 @@ async function redeemMagicLink(db, request, registry, env) {
           LIMIT 1`,
         row.email, nowIso,
       );
-      if (!invite) return signupsDisabledPage(wantsJson);
+      if (!invite) {
+        if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "signups_disabled" });
+        return signupsDisabledPage(wantsJson);
+      }
     }
     // Race-safe (#48): a concurrent verify or invite accept for the
     // same email may create the account first; then this resolves to
@@ -437,6 +483,9 @@ async function redeemMagicLink(db, request, registry, env) {
     const { token: apiToken, expiresAt } = await mintDisplayedToken(db, user.id);
     const res = jsonResponse(200, { ok: true, email: row.email, token: apiToken, expires_at: expiresAt });
     res.headers.set("set-cookie", cookie);
+    // Flow correlation (#178): the JSON exit is a completed sign-in
+    // too — without its line the trace reads as an abandoned flow.
+    if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "signed_in_json" });
     return res;
   }
   // Continuation: if this link was requested with a `next`, send the
@@ -446,12 +495,18 @@ async function redeemMagicLink(db, request, registry, env) {
   // page can mint one on demand.
   const next = validateNextPath(row.next);
   if (next) {
+    // Flow correlation (#178): the round trip is complete — the
+    // browser is heading back to the authorize URL inside `next`.
+    if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "redirected_to_next" });
     return new Response(null, {
       status: 302,
       headers: { location: next, "set-cookie": cookie },
     });
   }
   const { token: apiToken, expiresAt } = await mintDisplayedToken(db, user.id);
+  // Flow correlation (#178): the plain sign-in page is the last exit;
+  // it gets its line like the redirect and JSON exits above.
+  if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "signed_in" });
   const page = htmlResponse(200, pageShell({
     title: "Toolbox sign-in",
     content: `

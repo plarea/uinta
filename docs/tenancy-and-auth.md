@@ -719,7 +719,11 @@ this file, this section is the correction.
 Two single-purpose credentials travel in a URL because an email link
 has to: the magic-link token (`/auth/verify?token=ml_...`) and the
 invite token (`/invite/inv_...`). Workers Logs records request URLs,
-so a token can sit in Cloudflare's log store. Decision:
+so a token can sit in Cloudflare's log store. Since the observability
+revamp (issue #178, ADR 0001 in `docs/decisions/`), Workers automatic
+tracing records request URLs too, so the same tokens can also sit in
+Cloudflare's trace store; the decision below covers both stores.
+Decision:
 
 - **The app never stores or logs them in production.** Only authenticated and
   API-auth-failure requests are written to `core_request_log`, and

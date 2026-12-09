@@ -165,6 +165,46 @@ Core infrastructure in `src/core/`, always on, no module registration:
   `DELETE /api/v1/account/connections/<id>`, all session-class (see
   `docs/tenancy-and-auth.md`).
 
+## Telemetry: two layers
+
+Telemetry is deliberately split in two (ADR 0001,
+`docs/decisions/0001-cloudflare-native-observability.md`):
+
+- **Operational telemetry — Cloudflare platform.** Workers Logs and
+  Workers automatic tracing (both enabled in the wrangler
+  `[observability]` blocks) cover *every* invocation, including the
+  surfaces the app cannot log itself: `/oauth/authorize`,
+  `/oauth/token`, and the sign-in pages. This is the debugging layer:
+  when a connect flow fails, the trace is reconstructed here. Auth
+  steps additionally emit structured `console.log` lines carrying a
+  per-attempt **flow id** (`src/core/auth-flow-log.js`), so the five
+  requests of one connect attempt can be pulled as one story. Read in
+  the Cloudflare dashboard (Workers Logs / Traces) or via Cloudflare's
+  SQL API with a scoped read-only token. Retention is 7 days;
+  `head_sampling_rate` in the wrangler config is the cost dial. One
+  sequencing caveat: the deploy pipeline's wrangler (3.114.17) does
+  not yet understand `observability.traces`, so the Logs half —
+  including the flow-id lines — is live from this change, while
+  tracing takes effect with the wrangler 4.x bump (issue #180); the
+  bundle check fails on any other unrecognized config field.
+- **Domain telemetry — the D1 request log.** `core_request_log`
+  (metadata only) plus its daily rollups power the product-facing
+  numbers: the admin overview and error views, per-user daily caps,
+  and usage history, retained 90 days. It is written only from the
+  authenticated API surface by design — it is business telemetry, not
+  a debug log, and new surfaces do not need to feed it to be
+  debuggable.
+
+The app's own lines in both layers (the `auth_flow` lines,
+`core_request_log`) are metadata-only: no request bodies, tokens,
+codes, or secrets. The platform layer additionally records each
+request's URL, and two single-purpose credentials travel in URLs —
+the magic-link and invite tokens — so those can sit in Cloudflare's
+log store, and now in its trace store too. That is the standing #66
+decision (`docs/tenancy-and-auth.md`); it also means read access to
+the platform layer can see live emailed-link tokens, and the scoped
+read-only token must be granted with that in mind.
+
 ## Tenancy and tokens
 
 Every user-data table carries `user_id` and every query is scoped by

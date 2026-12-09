@@ -41,6 +41,8 @@
 // session from magic-link verify (core/sessions.js). No session → the
 // authorize request is carried through /connect and the magic-link
 // `next` continuation, landing back here after the email round trip.
+// Each connect attempt carries a flow id for log correlation (#178,
+// core/auth-flow-log.js, ADR 0001).
 
 import { isCrossOrigin } from "./core/origin.js";
 import { allowFormRedirectTo } from "./core/security-headers.js";
@@ -50,6 +52,7 @@ import { DATA_SCOPE, RESOURCE, SCOPES_SUPPORTED, resourceFromEnv, scopeList } fr
 import { first } from "./core/db.js";
 import { ensureUserUid, sha256Hex, userForGrantProps, userRowForGrantProps } from "./core/auth.js";
 import { escapeHtml } from "./core/magic-links.js";
+import { flowIdForParams, flowIdFromParams, logAuthFlowStep, redirectHostOf, validFlowId } from "./core/auth-flow-log.js";
 import { resolveSession } from "./core/sessions.js";
 import { pageShell } from "./core/page-style.js";
 import { parseConfig } from "./core/config.js";
@@ -216,19 +219,40 @@ async function handleAuthorize(request, env) {
 }
 
 async function handleAuthorizeShow(request, env, helpers) {
-  const authRequest = await helpers.parseAuthRequest(request);
+  const url = new URL(request.url);
+  // Flow correlation (#178): the flow id rides on the authorize URL
+  // itself, so it can be read before the request is parsed — a parse
+  // failure (unknown client, unfetchable CIMD metadata) on a hit that
+  // carries an id still gets its line, instead of the trace ending at
+  // the previous step. No id is minted for a failed parse: there is no
+  // flow yet to correlate.
+  const carriedFlowId = flowIdFromParams(url.searchParams);
+  let authRequest;
+  try {
+    authRequest = await helpers.parseAuthRequest(request);
+  } catch (err) {
+    if (carriedFlowId) logAuthFlowStep("authorize_show", { flow_id: carriedFlowId, outcome: "invalid_request" });
+    throw err;
+  }
+  // Mint a flow id at the first authorize hit and stamp it onto the
+  // authorize URL, so it survives the sign-in round trip inside `next`
+  // and ties the whole connect attempt together in Workers Logs
+  // (core/auth-flow-log.js).
+  const flowId = flowIdForParams(url.searchParams);
+  url.searchParams.set("flow", flowId);
   const resolved = await resolveSession(env.DB, request);
   if (!resolved) {
     // Not signed in: carry the full authorize URL through the sign-in
     // flow as its continuation. /connect's email form passes it to the
     // magic link's `next`, and verify redirects back here with the
     // session cookie set.
-    const url = new URL(request.url);
+    logAuthFlowStep("authorize_show", { flow_id: flowId, client_id: authRequest.clientId, outcome: "redirected_to_connect" });
     const next = url.pathname + url.search;
     const to = new URL("/connect", url.origin);
     to.searchParams.set("next", next);
     return Response.redirect(to.toString(), 302);
   }
+  logAuthFlowStep("authorize_show", { flow_id: flowId, client_id: authRequest.clientId, outcome: "signed_in" });
   const details = await helpers.describeConsent(authRequest);
   // First seen (#88): a dynamically registered client records when it
   // registered. A CIMD client has no registration (its identity is the
@@ -240,8 +264,9 @@ async function handleAuthorizeShow(request, env, helpers) {
   const enabledNames = (await registry.enabledKeys(env.DB, resolved.user.id))
     .map((key) => registry.get(key)?.name ?? key);
   const tx = await helpers.beginConsent(authRequest);
+  logAuthFlowStep("consent_shown", { flow_id: flowId, client_id: authRequest.clientId, scopes: details.scope });
   tx.headers.set("content-type", "text/html; charset=utf-8");
-  const page = new Response(consentPageHtml(details, tx.handle, resolved.user, enabledNames), {
+  const page = new Response(consentPageHtml(details, tx.handle, resolved.user, enabledNames, flowId), {
     status: 200,
     headers: tx.headers,
   });
@@ -258,34 +283,71 @@ async function handleAuthorizeDecision(request, env, helpers) {
   if (isCrossOrigin(request, env)) {
     return authorizeErrorPage(403, "This request did not come from the Toolbox consent page. Start the connection again from your assistant.");
   }
-  const resolved = await resolveSession(env.DB, request);
-  if (!resolved) {
+  // The form is parsed before the session check so the flow id it
+  // carries is available for every decision-step line below, the
+  // expired-session refusal included (#178). Parsed defensively: a
+  // body that is not a form at all (scanner traffic, a JSON POST)
+  // used to be refused by the session check before formData() ever
+  // ran; keep that 400 instead of throwing.
+  const form = await request.formData().catch(() => null);
+  if (!form) {
     return authorizeErrorPage(400, "Your sign-in session has expired. Start the connection again from your assistant.");
   }
-  const form = await request.formData();
   const handle = String(form.get("handle") ?? "");
+  // The consent form carries the flow id as a hidden field (#178): the
+  // decision POST goes to the bare authorize URL, so this is the only
+  // way the id survives into the decision steps.
+  const flowId = validFlowId(String(form.get("flow") ?? ""));
+  const resolved = await resolveSession(env.DB, request);
+  if (!resolved) {
+    if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "session_expired" });
+    return authorizeErrorPage(400, "Your sign-in session has expired. Start the connection again from your assistant.");
+  }
   if (form.get("decision") !== "approve") {
-    const denied = await helpers.denyConsent(request, handle);
-    return new Response(null, { status: 302, headers: denied.headers });
+    // Logged after denyConsent succeeds: a line written before the
+    // call would claim a denial that a throw then un-happens.
+    try {
+      const denied = await helpers.denyConsent(request, handle);
+      if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "denied" });
+      return new Response(null, { status: 302, headers: denied.headers });
+    } catch (err) {
+      if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "failed" });
+      throw err;
+    }
   }
   const scope = form.getAll("scope").map(String);
   // The grant is bound to the user's immutable uid (#41), not just the
   // id, which can be reused after an account is deleted.
   const uid = await ensureUserUid(env.DB, resolved.user.id);
   if (!uid) {
+    if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "failed" });
     return authorizeErrorPage(400, "Your sign-in session has expired. Start the connection again from your assistant.");
   }
-  const approved = await helpers.approveConsent(request, handle, { scope });
-  const { redirectTo } = await helpers.completeAuthorization({
-    request: approved.request,
-    userId: String(resolved.user.id),
-    // Metadata is what listUserGrants returns (props are encrypted):
-    // the uid lets the account page tell this account's connections
-    // from a reused id's leftovers (#76, core/connections.js).
-    metadata: { email: resolved.user.email, uid },
-    scope: approved.request.scope,
-    props: { userId: String(resolved.user.id), uid, email: resolved.user.email },
-  });
+  // A throw from the consent transaction (stale handle, provider
+  // error) must still close the flow's trace (#178): without the
+  // "failed" line it reads as the user simply closing the tab.
+  let approved, redirectTo;
+  try {
+    approved = await helpers.approveConsent(request, handle, { scope });
+    ({ redirectTo } = await helpers.completeAuthorization({
+      request: approved.request,
+      userId: String(resolved.user.id),
+      // Metadata is what listUserGrants returns (props are encrypted):
+      // the uid lets the account page tell this account's connections
+      // from a reused id's leftovers (#76, core/connections.js).
+      metadata: { email: resolved.user.email, uid },
+      scope: approved.request.scope,
+      props: { userId: String(resolved.user.id), uid, email: resolved.user.email },
+    }));
+  } catch (err) {
+    if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "failed" });
+    throw err;
+  }
+  if (flowId) {
+    logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "approved", scopes: approved.request.scope });
+    // Only the redirect HOST is logged: the full URI carries the code.
+    logAuthFlowStep("code_redirect_issued", { flow_id: flowId, redirect_host: redirectHostOf(redirectTo) ?? undefined });
+  }
   const headers = new Headers(approved.headers);
   headers.set("location", redirectTo);
   return new Response(null, { status: 302, headers });
@@ -305,7 +367,7 @@ export function registrationNotice(registeredAtMs, now = Date.now()) {
     recent ? " <strong>That was less than a day ago.</strong> Only continue if you just set it up yourself." : ""}</p>`;
 }
 
-function consentPageHtml(details, handle, user, enabledNames) {
+function consentPageHtml(details, handle, user, enabledNames, flowId) {
   // Every client-derived string is escaped: client names and scopes
   // come from DCR/CIMD metadata, which anyone can register.
   const requested = details.scope.length > 0 ? details.scope : [DATA_SCOPE];
@@ -340,6 +402,7 @@ If you approve, the app can act as you inside Toolbox, only through the modules 
 ${enabledNames.length > 0 ? escapeHtml(enabledNames.join(", ")) : "(none enabled — enable some at /connect)"}.</p>
 <form method="post" action="/oauth/authorize">
 <input type="hidden" name="handle" value="${escapeHtml(handle)}">
+<input type="hidden" name="flow" value="${escapeHtml(flowId ?? "")}">
 ${scopes}
 <p><button class="primary" type="submit" name="decision" value="approve">Approve</button>
 <button type="submit" name="decision" value="deny">Deny</button></p>

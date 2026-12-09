@@ -66,11 +66,21 @@ migrations_dir = "migrations"
 binding = "OAUTH_KV"
 id = "${KV_NAMESPACE_ID}"
 
-# Workers Logs: Cloudflare-side request/execution logs as a second
-# observability sink alongside core_request_log (issue #20). Worker
-# config only — Terraform does not manage this.
+# Workers Logs + automatic tracing: the operational telemetry layer
+# (ADR 0001, issue #178; logs first enabled in #20). Traces are the
+# runtime's own OpenTelemetry spans over every invocation — including
+# /oauth/authorize and /oauth/token, which the app-level request log
+# (core_request_log, domain telemetry) structurally cannot see.
+# Worker config only — Terraform does not manage this.
+# head_sampling_rate is the cost dial: 1 (keep everything) at current
+# volume; lower it if log/trace ingestion ever becomes a line item.
 [observability]
 enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
 
 # Daily Cron Trigger: the scheduled handler (src/worker.js) rolls the
 # previous Denver day into core_usage_daily and prunes

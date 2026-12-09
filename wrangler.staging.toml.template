@@ -52,9 +52,16 @@ migrations_dir = "migrations"
 binding = "OAUTH_KV"
 id = "${STAGING_KV_NAMESPACE_ID}"
 
-# Workers Logs on staging too, same as production.
+# Workers Logs + automatic tracing on staging too, same as
+# production (ADR 0001, issue #178): the smoke lane exercises the
+# same telemetry shape as production.
 [observability]
 enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
 
 # No Cron Triggers on staging: the daily observability maintenance
 # job is a production concern, and staging request-log rows are

@@ -46,8 +46,31 @@ node scripts/render-wrangler.mjs wrangler.staging.toml.template "$STAGING_CFG" \
   "STAGING_D1_DATABASE_ID=$PLACEHOLDER_UUID" \
   "STAGING_KV_NAMESPACE_ID=$PLACEHOLDER_UUID"
 
+# A config key the pinned wrangler does not understand is a warning,
+# not an error: the deploy succeeds with the setting silently off.
+# Fail on any "Unexpected fields" warning so that cannot pass
+# unnoticed. Sole exception: the `observability.traces` key, which
+# needs the wrangler 4.x bump in issue #180 — remove the exception
+# when that lands.
+run_dry_run() {
+  local cfg="$1" outdir="$2"
+  local output rc=0
+  output="$("${WRANGLER_CMD[@]}" deploy --dry-run --config "$cfg" --outdir "$outdir" 2>&1)" || rc=$?
+  printf '%s\n' "$output"
+  [ "$rc" -eq 0 ] || return "$rc"
+  # Wrangler groups every unknown key of a table onto one warning
+  # line, so the exception is per key, not per line: any quoted key
+  # other than "traces" fails the check.
+  local others
+  others="$(printf '%s\n' "$output" | grep "Unexpected fields" | grep -o '"[^"]*"' | grep -v '^"traces"$' || true)"
+  if [ -n "$others" ]; then
+    echo "bundle check: wrangler ${WRANGLER_VERSION} does not understand config fields: $others" >&2
+    return 1
+  fi
+}
+
 echo "== bundle check: production template =="
-"${WRANGLER_CMD[@]}" deploy --dry-run --config "$PROD_CFG" --outdir "$OUT_DIR/production"
+run_dry_run "$PROD_CFG" "$OUT_DIR/production"
 echo "== bundle check: staging template =="
-"${WRANGLER_CMD[@]}" deploy --dry-run --config "$STAGING_CFG" --outdir "$OUT_DIR/staging"
+run_dry_run "$STAGING_CFG" "$OUT_DIR/staging"
 echo "bundle check: both templates bundle cleanly"
