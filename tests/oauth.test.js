@@ -104,6 +104,25 @@ function cookieHeaderFrom(res) {
   return res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
 }
 
+// Capture the structured auth-flow log lines (#178) emitted via
+// console.log while `fn` runs: parsed lines plus the raw text, so a
+// test can assert both the trace shape and that no secret material
+// appears anywhere in it.
+function captureAuthFlow() {
+  const lines = [];
+  const raw = [];
+  const original = console.log;
+  console.log = (...args) => {
+    const text = args.map(String).join(" ");
+    raw.push(text);
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed?.source === "auth_flow") lines.push(parsed);
+    } catch { /* not an auth-flow line */ }
+  };
+  return { lines, raw, restore() { console.log = original; } };
+}
+
 // GET the consent page; returns { res, html, handle, consentCookie }.
 async function getConsent(h, clientId, challenge, sessionCookie, origin = BASE) {
   const res = await h.call(new Request(authorizeUrl(clientId, challenge, { origin }), {
@@ -365,6 +384,159 @@ test("magic-link round trip lands back on /oauth/authorize (full continuation)",
   assert.ok(html.includes("Test Client"));
   assert.ok(html.includes("fresh@example.com"), "the new account is on the consent page");
   assert.ok(html.includes("Calories"), "new accounts have calories enabled");
+});
+
+test("auth flow logging: the signed-out flow emits one correlated trace (#178)", async () => {
+  const h = await harness();
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const cap = captureAuthFlow();
+  let flowId, mlToken, sessionToken, code;
+  try {
+    // 1. Signed-out authorize hit -> /connect, continuation carries
+    //    the freshly minted flow id.
+    const start = await h.call(new Request(authorizeUrl(client.client_id, challenge)));
+    assert.equal(start.status, 302);
+    const connectUrl = new URL(start.headers.get("location"), BASE);
+    assert.equal(connectUrl.pathname, "/connect");
+    const next = connectUrl.searchParams.get("next");
+    flowId = new URL(next, BASE).searchParams.get("flow");
+    assert.ok(flowId, "the continuation carries a flow id");
+
+    // 2. The /connect form's magic-link request, with that next.
+    const post = await h.call(new Request(`${BASE}/auth/magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "fresh@example.com", next }),
+    }));
+    assert.equal(post.status, 200);
+    const mail = h.sent[h.sent.length - 1];
+    mlToken = /token=(ml_[0-9a-f]+)/.exec(mail.text ?? mail.html)[1];
+
+    // 3. Verify -> back on the authorize URL, session cookie set.
+    const verify = await h.call(new Request(`${BASE}/auth/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: mlToken }).toString(),
+    }));
+    assert.equal(verify.status, 302);
+    assert.equal(verify.headers.get("location"), next, "verify returns to the authorize URL, flow id intact");
+    const sessionCookie = cookieHeaderFrom(verify);
+    sessionToken = /__Host-tb_session=([^;]+)/.exec(sessionCookie)[1];
+
+    // 4. Consent page: the form carries the same flow id, hidden.
+    const consent = await h.call(new Request(`${BASE}${next}`, { headers: { cookie: sessionCookie } }));
+    assert.equal(consent.status, 200);
+    const html = await consent.text();
+    const handle = /name="handle" value="([^"]+)"/.exec(html)?.[1];
+    const flowField = /name="flow" value="([^"]+)"/.exec(html)?.[1];
+    assert.ok(handle, "consent page carries the transaction handle");
+    assert.equal(flowField, flowId, "consent form carries the flow id");
+    const consentCookie = cookieHeaderFrom(consent);
+
+    // 5. Approve -> the code redirect to the client.
+    const form = new URLSearchParams();
+    form.set("handle", handle);
+    form.set("flow", flowField);
+    form.set("decision", "approve");
+    form.append("scope", "toolbox");
+    form.append("scope", "offline_access");
+    const decision = await h.call(new Request(`${BASE}/oauth/authorize`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: `${consentCookie}; ${sessionCookie}`,
+      },
+      body: form.toString(),
+    }));
+    assert.equal(decision.status, 302);
+    code = new URL(decision.headers.get("location")).searchParams.get("code");
+    assert.ok(code, "an authorization code came back");
+  } finally {
+    cap.restore();
+  }
+
+  // The whole attempt reconstructs from the log: every step, in
+  // order, under the one flow id.
+  assert.deepEqual(cap.lines.map((l) => `${l.step}:${l.outcome ?? ""}`), [
+    "authorize_show:redirected_to_connect",
+    "magic_link_requested:sent",
+    "magic_link_verified:redirected_to_next",
+    "authorize_show:signed_in",
+    "consent_shown:",
+    "consent_decision:approved",
+    "code_redirect_issued:",
+  ]);
+  assert.ok(cap.lines.every((l) => l.flow_id === flowId), "one flow id across every step");
+  const issued = cap.lines.find((l) => l.step === "code_redirect_issued");
+  assert.equal(issued.redirect_host, "client.example.com", "only the redirect host is logged");
+
+  // No secret material anywhere in the emitted lines: not the email,
+  // not the magic-link token, not the session token, not the code.
+  const everything = cap.raw.join("\n");
+  for (const secret of ["fresh@example.com", mlToken, sessionToken, code]) {
+    assert.ok(secret && !everything.includes(secret), "no secret material in the flow log");
+  }
+});
+
+test("auth flow logging: an abandoned flow shows only the steps it reached (#178)", async () => {
+  const h = await harness();
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const cap = captureAuthFlow();
+  try {
+    const start = await h.call(new Request(authorizeUrl(client.client_id, challenge)));
+    assert.equal(start.status, 302);
+    const next = new URL(start.headers.get("location"), BASE).searchParams.get("next");
+    const post = await h.call(new Request(`${BASE}/auth/magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "fresh@example.com", next }),
+    }));
+    assert.equal(post.status, 200);
+    // The user never clicks the link: the flow stops here.
+  } finally {
+    cap.restore();
+  }
+  assert.deepEqual(cap.lines.map((l) => l.step), ["authorize_show", "magic_link_requested"]);
+});
+
+test("auth flow logging: a denied consent is the last step of its flow (#178)", async () => {
+  const h = await harness();
+  const { cookie } = await makeUser(h);
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const cap = captureAuthFlow();
+  try {
+    const consent = await h.call(new Request(authorizeUrl(client.client_id, challenge), {
+      headers: { cookie },
+    }));
+    assert.equal(consent.status, 200);
+    const html = await consent.text();
+    const handle = /name="handle" value="([^"]+)"/.exec(html)?.[1];
+    const flowField = /name="flow" value="([^"]+)"/.exec(html)?.[1];
+    assert.ok(handle && flowField, "consent page carries handle and flow id");
+    const form = new URLSearchParams();
+    form.set("handle", handle);
+    form.set("flow", flowField);
+    form.set("decision", "deny");
+    const decision = await h.call(new Request(`${BASE}/oauth/authorize`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: `${cookieHeaderFrom(consent)}; ${cookie}`,
+      },
+      body: form.toString(),
+    }));
+    assert.equal(decision.status, 302);
+  } finally {
+    cap.restore();
+  }
+  assert.deepEqual(cap.lines.map((l) => `${l.step}:${l.outcome ?? ""}`), [
+    "authorize_show:signed_in",
+    "consent_shown:",
+    "consent_decision:denied",
+  ]);
 });
 
 test("tb_ bearer regression through the provider: /mcp and REST", async () => {

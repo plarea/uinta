@@ -38,6 +38,7 @@ import { first, run, all } from "./db.js";
 import { findOrCreateUserByEmail, findUserByEmail, mintToken, sha256Hex } from "./auth.js";
 import { createSession, sessionCookieHeader, validateNextPath } from "./sessions.js";
 import { getSettings, promoteAdminIfMatches } from "./observability.js";
+import { flowIdFromNext, logAuthFlowStep } from "./auth-flow-log.js";
 import { recordOutboxMessage, testOutboxEnabled } from "./test-outbox.js";
 import { DEFAULT_AUTH_SENDER_EMAIL, readAppBaseUrl, readAuthSenderEmail, readClientIp, readEmailConfigured, readMayLogSignInLinks } from "./config.js";
 import { badRequest, jsonResponse } from "./errors.js";
@@ -176,6 +177,10 @@ export async function handleMagicLinkRequest(db, env, request) {
   // Validated against the same-origin allowlist; anything else is
   // silently dropped — it must never change the generic response.
   const next = validateNextPath(typeof body?.next === "string" ? body.next : null);
+  // Flow correlation (#178): when this link continues an OAuth
+  // authorize flow, the flow id rides inside `next`. The email itself
+  // is never logged (core/auth-flow-log.js).
+  const flowId = flowIdFromNext(next);
 
   const ip = readClientIp(request, env);
   const now = new Date();
@@ -185,6 +190,7 @@ export async function handleMagicLinkRequest(db, env, request) {
   const perIp = await countSince(db, "request_ip", ip, hourAgo);
   if (perEmail >= MAGIC_LINK_PER_EMAIL_PER_HOUR || perIp >= MAGIC_LINK_PER_IP_PER_HOUR) {
     // Over the limit: same generic response, but create and send nothing.
+    if (flowId) logAuthFlowStep("magic_link_requested", { flow_id: flowId, outcome: "rate_limited" });
     return jsonResponse(200, { ok: true });
   }
 
@@ -205,6 +211,7 @@ export async function handleMagicLinkRequest(db, env, request) {
     // account/system state); the user can simply request another link.
     console.error(`[magic-link] failed to send sign-in email: ${err?.message ?? err}`);
   }
+  if (flowId) logAuthFlowStep("magic_link_requested", { flow_id: flowId, outcome: "sent" });
   return jsonResponse(200, { ok: true });
 }
 
@@ -446,6 +453,10 @@ async function redeemMagicLink(db, request, registry, env) {
   // page can mint one on demand.
   const next = validateNextPath(row.next);
   if (next) {
+    // Flow correlation (#178): the round trip is complete — the
+    // browser is heading back to the authorize URL inside `next`.
+    const flowId = flowIdFromNext(next);
+    if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "redirected_to_next" });
     return new Response(null, {
       status: 302,
       headers: { location: next, "set-cookie": cookie },
