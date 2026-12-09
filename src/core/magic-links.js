@@ -93,9 +93,12 @@ export function emailDeliveryConfigured(env) {
 // Send the sign-in email via the EMAIL send_email binding when present;
 // otherwise log the link for copy-paste in local dev only (see
 // mayLogSignInLinks), or a loud error without it anywhere else.
-// Never throws for a missing binding. When TEST_OUTBOX=1
-// (staging only, issue #23) a copy is also stored in core_test_outbox
-// so the smoke suite can complete this real flow deterministically.
+// Never throws for a missing binding. Returns whether the email was
+// actually handed to the binding (false = not delivered), so the
+// caller can log the delivery outcome honestly (#178). When
+// TEST_OUTBOX=1 (staging only, issue #23) a copy is also stored in
+// core_test_outbox so the smoke suite can complete this real flow
+// deterministically.
 export async function sendMagicLinkEmail(env, email, link, db = null) {
   const text = [
     "Sign in to Toolbox",
@@ -133,13 +136,14 @@ If you did not request it, you can ignore this email.</p>
       text,
       html,
     });
-  } else {
-    if (mayLogSignInLinks(env)) {
-      console.log(`[magic-link] EMAIL binding not configured; sign-in link for ${email}: ${link}`);
-    } else {
-      console.error("[magic-link] EMAIL binding not configured: sign-in email NOT sent. Configure the send_email binding EMAIL.");
-    }
+    return true;
   }
+  if (mayLogSignInLinks(env)) {
+    console.log(`[magic-link] EMAIL binding not configured; sign-in link for ${email}: ${link}`);
+  } else {
+    console.error("[magic-link] EMAIL binding not configured: sign-in email NOT sent. Configure the send_email binding EMAIL.");
+  }
+  return false;
 }
 
 // Columns countSince may filter on. The column name is interpolated
@@ -206,7 +210,10 @@ export async function handleMagicLinkRequest(db, env, request) {
   const link = `${baseUrl(env)}/auth/verify?token=${token}`;
   let sendOutcome = "sent";
   try {
-    await sendMagicLinkEmail(env, email, link, db);
+    // A missing binding does not throw (see sendMagicLinkEmail): it
+    // returns false, which is its own outcome — the link exists but
+    // no email ever left.
+    if (!(await sendMagicLinkEmail(env, email, link, db))) sendOutcome = "not_sent";
   } catch (err) {
     // Delivery failure must not change the response (it would leak
     // account/system state); the user can simply request another link.
@@ -378,6 +385,10 @@ async function redeemMagicLink(db, request, registry, env) {
   const row = await pendingLinkForToken(db, await tokenFromBody(request));
   if (!row) return verifyErrorPage(wantsJson);
   const nowIso = new Date().toISOString();
+  // Flow correlation (#178): from here the flow id is known (it rides
+  // in the link's `next`), so every exit — success or refusal — gets
+  // its line. A refusal with no line would read as abandonment.
+  const flowId = flowIdFromNext(row.next);
 
   // Single use: claim the link atomically; if someone else claimed it
   // first, the update touches no rows and the link is dead.
@@ -386,7 +397,10 @@ async function redeemMagicLink(db, request, registry, env) {
     "UPDATE core_magic_links SET used_at = ? WHERE id = ? AND used_at IS NULL",
     nowIso, row.id,
   );
-  if ((claimed.meta?.changes ?? 0) !== 1) return verifyErrorPage(wantsJson);
+  if ((claimed.meta?.changes ?? 0) !== 1) {
+    if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "already_claimed" });
+    return verifyErrorPage(wantsJson);
+  }
 
   let user = await findUserByEmail(db, row.email);
   if (!user) {
@@ -409,7 +423,10 @@ async function redeemMagicLink(db, request, registry, env) {
           LIMIT 1`,
         row.email, nowIso,
       );
-      if (!invite) return signupsDisabledPage(wantsJson);
+      if (!invite) {
+        if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "signups_disabled" });
+        return signupsDisabledPage(wantsJson);
+      }
     }
     // Race-safe (#48): a concurrent verify or invite accept for the
     // same email may create the account first; then this resolves to
@@ -460,7 +477,6 @@ async function redeemMagicLink(db, request, registry, env) {
   if (next) {
     // Flow correlation (#178): the round trip is complete — the
     // browser is heading back to the authorize URL inside `next`.
-    const flowId = flowIdFromNext(next);
     if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "redirected_to_next" });
     return new Response(null, {
       status: 302,

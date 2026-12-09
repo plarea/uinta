@@ -270,39 +270,60 @@ async function handleAuthorizeDecision(request, env, helpers) {
   if (isCrossOrigin(request, env)) {
     return authorizeErrorPage(403, "This request did not come from the Toolbox consent page. Start the connection again from your assistant.");
   }
-  const resolved = await resolveSession(env.DB, request);
-  if (!resolved) {
-    return authorizeErrorPage(400, "Your sign-in session has expired. Start the connection again from your assistant.");
-  }
+  // The form is parsed before the session check so the flow id it
+  // carries is available for every decision-step line below, the
+  // expired-session refusal included (#178).
   const form = await request.formData();
   const handle = String(form.get("handle") ?? "");
   // The consent form carries the flow id as a hidden field (#178): the
   // decision POST goes to the bare authorize URL, so this is the only
   // way the id survives into the decision steps.
   const flowId = validFlowId(String(form.get("flow") ?? ""));
+  const resolved = await resolveSession(env.DB, request);
+  if (!resolved) {
+    if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "session_expired" });
+    return authorizeErrorPage(400, "Your sign-in session has expired. Start the connection again from your assistant.");
+  }
   if (form.get("decision") !== "approve") {
-    if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "denied" });
-    const denied = await helpers.denyConsent(request, handle);
-    return new Response(null, { status: 302, headers: denied.headers });
+    // Logged after denyConsent succeeds: a line written before the
+    // call would claim a denial that a throw then un-happens.
+    try {
+      const denied = await helpers.denyConsent(request, handle);
+      if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "denied" });
+      return new Response(null, { status: 302, headers: denied.headers });
+    } catch (err) {
+      if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "failed" });
+      throw err;
+    }
   }
   const scope = form.getAll("scope").map(String);
   // The grant is bound to the user's immutable uid (#41), not just the
   // id, which can be reused after an account is deleted.
   const uid = await ensureUserUid(env.DB, resolved.user.id);
   if (!uid) {
+    if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "failed" });
     return authorizeErrorPage(400, "Your sign-in session has expired. Start the connection again from your assistant.");
   }
-  const approved = await helpers.approveConsent(request, handle, { scope });
-  const { redirectTo } = await helpers.completeAuthorization({
-    request: approved.request,
-    userId: String(resolved.user.id),
-    // Metadata is what listUserGrants returns (props are encrypted):
-    // the uid lets the account page tell this account's connections
-    // from a reused id's leftovers (#76, core/connections.js).
-    metadata: { email: resolved.user.email, uid },
-    scope: approved.request.scope,
-    props: { userId: String(resolved.user.id), uid, email: resolved.user.email },
-  });
+  // A throw from the consent transaction (stale handle, provider
+  // error) must still close the flow's trace (#178): without the
+  // "failed" line it reads as the user simply closing the tab.
+  let approved, redirectTo;
+  try {
+    approved = await helpers.approveConsent(request, handle, { scope });
+    ({ redirectTo } = await helpers.completeAuthorization({
+      request: approved.request,
+      userId: String(resolved.user.id),
+      // Metadata is what listUserGrants returns (props are encrypted):
+      // the uid lets the account page tell this account's connections
+      // from a reused id's leftovers (#76, core/connections.js).
+      metadata: { email: resolved.user.email, uid },
+      scope: approved.request.scope,
+      props: { userId: String(resolved.user.id), uid, email: resolved.user.email },
+    }));
+  } catch (err) {
+    if (flowId) logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "failed" });
+    throw err;
+  }
   if (flowId) {
     logAuthFlowStep("consent_decision", { flow_id: flowId, outcome: "approved", scopes: approved.request.scope });
     // Only the redirect HOST is logged: the full URI carries the code.

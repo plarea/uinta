@@ -560,6 +560,136 @@ test("auth flow logging: a rate-limited link request is logged as rate_limited (
   ]);
 });
 
+test("auth flow logging: a missing EMAIL binding is logged as not_sent (#178)", async () => {
+  const h = await harness({ EMAIL: undefined });
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const cap = captureAuthFlow();
+  try {
+    const start = await h.call(new Request(authorizeUrl(client.client_id, challenge)));
+    assert.equal(start.status, 302);
+    const next = new URL(start.headers.get("location"), BASE).searchParams.get("next");
+    const post = await h.call(new Request(`${BASE}/auth/magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "fresh@example.com", next }),
+    }));
+    assert.equal(post.status, 200);
+  } finally {
+    cap.restore();
+  }
+  // sendMagicLinkEmail does not throw for a missing binding — it
+  // returns false, and the flow line must say so.
+  assert.deepEqual(cap.lines.map((l) => `${l.step}:${l.outcome ?? ""}`), [
+    "authorize_show:redirected_to_connect",
+    "magic_link_requested:not_sent",
+  ]);
+});
+
+test("auth flow logging: verify refused by closed signups still closes the trace (#178)", async () => {
+  const h = await harness();
+  await setSetting(h.db, "signups_enabled", "false");
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const cap = captureAuthFlow();
+  try {
+    const start = await h.call(new Request(authorizeUrl(client.client_id, challenge)));
+    const next = new URL(start.headers.get("location"), BASE).searchParams.get("next");
+    await h.call(new Request(`${BASE}/auth/magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "fresh@example.com", next }),
+    }));
+    const mail = h.sent[h.sent.length - 1];
+    const mlToken = /token=(ml_[0-9a-f]+)/.exec(mail.text ?? mail.html)[1];
+    const verify = await h.call(new Request(`${BASE}/auth/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: mlToken }).toString(),
+    }));
+    assert.equal(verify.status, 403, "signups closed refuses the new account");
+  } finally {
+    cap.restore();
+  }
+  assert.deepEqual(cap.lines.map((l) => `${l.step}:${l.outcome ?? ""}`), [
+    "authorize_show:redirected_to_connect",
+    "magic_link_requested:sent",
+    "magic_link_verified:signups_disabled",
+  ]);
+});
+
+test("auth flow logging: a decision POST without a session logs session_expired (#178)", async () => {
+  const h = await harness();
+  const { cookie } = await makeUser(h);
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const { html, handle, consentCookie } = await getConsent(h, client.client_id, challenge, cookie);
+  const flowField = /name="flow" value="([^"]+)"/.exec(html)?.[1];
+  assert.ok(flowField, "consent form carries the flow id");
+  const cap = captureAuthFlow();
+  try {
+    // Same consent transaction and form, but the session cookie is
+    // gone (browser restarted, session expired): the decision
+    // refuses — and the flow line still lands, because the form is
+    // parsed before the session check.
+    const form = new URLSearchParams();
+    form.set("handle", handle);
+    form.set("flow", flowField);
+    form.set("decision", "approve");
+    form.append("scope", "toolbox");
+    const decision = await h.call(new Request(`${BASE}/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: consentCookie },
+      body: form.toString(),
+    }));
+    assert.equal(decision.status, 400);
+  } finally {
+    cap.restore();
+  }
+  assert.deepEqual(cap.lines.map((l) => `${l.step}:${l.outcome ?? ""}`), [
+    "consent_decision:session_expired",
+  ]);
+});
+
+test("auth flow logging: a decision with a stale handle logs failed (#178)", async () => {
+  const h = await harness();
+  const { cookie } = await makeUser(h);
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const cap = captureAuthFlow();
+  try {
+    const consent = await h.call(new Request(authorizeUrl(client.client_id, challenge), {
+      headers: { cookie },
+    }));
+    assert.equal(consent.status, 200);
+    const html = await consent.text();
+    const flowField = /name="flow" value="([^"]+)"/.exec(html)?.[1];
+    assert.ok(flowField);
+    const form = new URLSearchParams();
+    form.set("handle", "stale-handle");
+    form.set("flow", flowField);
+    form.set("decision", "approve");
+    form.append("scope", "toolbox");
+    const decision = await h.call(new Request(`${BASE}/oauth/authorize`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: `${cookieHeaderFrom(consent)}; ${cookie}`,
+      },
+      body: form.toString(),
+    }));
+    assert.equal(decision.status, 400, "the stale transaction is refused");
+  } finally {
+    cap.restore();
+  }
+  const last = cap.lines[cap.lines.length - 1];
+  assert.deepEqual(
+    { step: last.step, outcome: last.outcome },
+    { step: "consent_decision", outcome: "failed" },
+    "the flow closes with a failed decision, not silence",
+  );
+});
+
 test("auth flow logging: a denied consent is the last step of its flow (#178)", async () => {
   const h = await harness();
   const { cookie } = await makeUser(h);
