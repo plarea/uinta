@@ -190,8 +190,15 @@ Telemetry is deliberately split in two (ADR 0001,
   a debug log, and new surfaces do not need to feed it to be
   debuggable.
 
-Both layers are metadata-only: no request bodies, tokens, codes, or
-secrets are ever logged.
+The app's own lines in both layers (the `auth_flow` lines,
+`core_request_log`) are metadata-only: no request bodies, tokens,
+codes, or secrets. The platform layer additionally records each
+request's URL, and two single-purpose credentials travel in URLs —
+the magic-link and invite tokens — so those can sit in Cloudflare's
+log store, and now in its trace store too. That is the standing #66
+decision (`docs/tenancy-and-auth.md`); it also means read access to
+the platform layer can see live emailed-link tokens, and the scoped
+read-only token must be granted with that in mind.
 
 ## Tenancy and tokens
 

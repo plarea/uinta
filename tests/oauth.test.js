@@ -501,6 +501,65 @@ test("auth flow logging: an abandoned flow shows only the steps it reached (#178
   assert.deepEqual(cap.lines.map((l) => l.step), ["authorize_show", "magic_link_requested"]);
 });
 
+test("auth flow logging: a failed email delivery is logged as send_failed, not sent (#178)", async () => {
+  const h = await harness({ EMAIL: { async send() { throw new Error("provider down"); } } });
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const cap = captureAuthFlow();
+  try {
+    const start = await h.call(new Request(authorizeUrl(client.client_id, challenge)));
+    assert.equal(start.status, 302);
+    const next = new URL(start.headers.get("location"), BASE).searchParams.get("next");
+    // The response stays the generic 200 (no state leaks through it);
+    // only the flow line tells the truth about the delivery.
+    const post = await h.call(new Request(`${BASE}/auth/magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "fresh@example.com", next }),
+    }));
+    assert.equal(post.status, 200);
+  } finally {
+    cap.restore();
+  }
+  assert.deepEqual(cap.lines.map((l) => `${l.step}:${l.outcome ?? ""}`), [
+    "authorize_show:redirected_to_connect",
+    "magic_link_requested:send_failed",
+  ]);
+});
+
+test("auth flow logging: a rate-limited link request is logged as rate_limited (#178)", async () => {
+  const h = await harness();
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  // Burn the per-email hourly allowance (5) with plain sign-ins.
+  for (let i = 0; i < 5; i++) {
+    const res = await h.call(new Request(`${BASE}/auth/magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "fresh@example.com" }),
+    }));
+    assert.equal(res.status, 200);
+  }
+  const cap = captureAuthFlow();
+  try {
+    const start = await h.call(new Request(authorizeUrl(client.client_id, challenge)));
+    assert.equal(start.status, 302);
+    const next = new URL(start.headers.get("location"), BASE).searchParams.get("next");
+    const post = await h.call(new Request(`${BASE}/auth/magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "fresh@example.com", next }),
+    }));
+    assert.equal(post.status, 200, "the response is still the generic 200");
+  } finally {
+    cap.restore();
+  }
+  assert.deepEqual(cap.lines.map((l) => `${l.step}:${l.outcome ?? ""}`), [
+    "authorize_show:redirected_to_connect",
+    "magic_link_requested:rate_limited",
+  ]);
+});
+
 test("auth flow logging: a denied consent is the last step of its flow (#178)", async () => {
   const h = await harness();
   const { cookie } = await makeUser(h);

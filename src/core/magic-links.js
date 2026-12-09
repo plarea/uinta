@@ -204,14 +204,19 @@ export async function handleMagicLinkRequest(db, env, request) {
   );
 
   const link = `${baseUrl(env)}/auth/verify?token=${token}`;
+  let sendOutcome = "sent";
   try {
     await sendMagicLinkEmail(env, email, link, db);
   } catch (err) {
     // Delivery failure must not change the response (it would leak
     // account/system state); the user can simply request another link.
+    // It MUST change the flow log line, though: a failed delivery
+    // followed by silence is the silent-drop case the trace exists to
+    // distinguish from "user abandoned the flow" (#178).
+    sendOutcome = "send_failed";
     console.error(`[magic-link] failed to send sign-in email: ${err?.message ?? err}`);
   }
-  if (flowId) logAuthFlowStep("magic_link_requested", { flow_id: flowId, outcome: "sent" });
+  if (flowId) logAuthFlowStep("magic_link_requested", { flow_id: flowId, outcome: sendOutcome });
   return jsonResponse(200, { ok: true });
 }
 

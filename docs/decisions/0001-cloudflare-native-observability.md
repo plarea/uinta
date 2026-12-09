@@ -83,6 +83,12 @@ Two complements ship with it (issue #178):
   verified 2026-12-09): Paid plans include 50 GB ingestion per cycle,
   then $0.25/GB — Toolbox ingests megabytes per month. Sampling rates
   in the wrangler config are the dial if that ever changes.
+* Bad, because the platform layer records request URLs — including
+  the emailed-link tokens (magic-link ≤15 minutes, invites 30 days)
+  that travel in them. That exposure was already accepted for Workers
+  Logs in the #66 decision; tracing adds a second store of the same
+  URLs. The scoped read-only API token (see More Information) must
+  be granted knowing it can read those live credentials.
 * Bad, because platform retention is short (7 days) versus the D1
   log's 90 days; operational debugging is a recent-past activity.
 * Bad, because tracing is in open beta; its shape and pricing can
