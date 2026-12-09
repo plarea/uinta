@@ -58,8 +58,13 @@ run_dry_run() {
   output="$("${WRANGLER_CMD[@]}" deploy --dry-run --config "$cfg" --outdir "$outdir" 2>&1)" || rc=$?
   printf '%s\n' "$output"
   [ "$rc" -eq 0 ] || return "$rc"
-  if printf '%s\n' "$output" | grep "Unexpected fields" | grep -v '"traces"' | grep -q .; then
-    echo "bundle check: wrangler ${WRANGLER_VERSION} does not understand a config field above" >&2
+  # Wrangler groups every unknown key of a table onto one warning
+  # line, so the exception is per key, not per line: any quoted key
+  # other than "traces" fails the check.
+  local others
+  others="$(printf '%s\n' "$output" | grep "Unexpected fields" | grep -o '"[^"]*"' | grep -v '^"traces"$' || true)"
+  if [ -n "$others" ]; then
+    echo "bundle check: wrangler ${WRANGLER_VERSION} does not understand config fields: $others" >&2
     return 1
   fi
 }

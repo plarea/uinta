@@ -751,6 +751,16 @@ test("auth flow logging: an authorize hit that fails to parse still logs when it
   assert.equal(cap.lines[0].flow_id, flowId, "the line carries the id the URL carried");
 });
 
+test("a decision POST with a non-form body and no session is a 400, not a throw (#179)", async () => {
+  const h = await harness();
+  const res = await h.call(new Request(`${BASE}/oauth/authorize`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ decision: "approve" }),
+  }));
+  assert.equal(res.status, 400, "malformed anonymous POST gets the expired-session page");
+});
+
 test("auth flow logging: reusing a redeemed link logs already_used (#178)", async () => {
   const h = await harness();
   const client = await registerClient(h);

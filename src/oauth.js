@@ -285,8 +285,14 @@ async function handleAuthorizeDecision(request, env, helpers) {
   }
   // The form is parsed before the session check so the flow id it
   // carries is available for every decision-step line below, the
-  // expired-session refusal included (#178).
-  const form = await request.formData();
+  // expired-session refusal included (#178). Parsed defensively: a
+  // body that is not a form at all (scanner traffic, a JSON POST)
+  // used to be refused by the session check before formData() ever
+  // ran; keep that 400 instead of throwing.
+  const form = await request.formData().catch(() => null);
+  if (!form) {
+    return authorizeErrorPage(400, "Your sign-in session has expired. Start the connection again from your assistant.");
+  }
   const handle = String(form.get("handle") ?? "");
   // The consent form carries the flow id as a hidden field (#178): the
   // decision POST goes to the bare authorize URL, so this is the only
