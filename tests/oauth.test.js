@@ -796,6 +796,34 @@ test("auth flow logging: reusing a redeemed link logs already_used (#178)", asyn
   assert.deepEqual(verified, ["redirected_to_next", "already_used"]);
 });
 
+test("auth flow logging: a JSON verify logs signed_in_json (#178)", async () => {
+  const h = await harness();
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const cap = captureAuthFlow();
+  try {
+    const start = await h.call(new Request(authorizeUrl(client.client_id, challenge)));
+    const next = new URL(start.headers.get("location"), BASE).searchParams.get("next");
+    await h.call(new Request(`${BASE}/auth/magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "fresh@example.com", next }),
+    }));
+    const mail = h.sent[h.sent.length - 1];
+    const mlToken = /token=(ml_[0-9a-f]+)/.exec(mail.text ?? mail.html)[1];
+    const verify = await h.call(new Request(`${BASE}/auth/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({ token: mlToken }).toString(),
+    }));
+    assert.equal(verify.status, 200, "JSON verify signs in without redirecting");
+  } finally {
+    cap.restore();
+  }
+  const verified = cap.lines.filter((l) => l.step === "magic_link_verified").map((l) => l.outcome);
+  assert.deepEqual(verified, ["signed_in_json"]);
+});
+
 test("auth flow logging: an expired link logs expired (#178)", async () => {
   const h = await harness();
   const client = await registerClient(h);

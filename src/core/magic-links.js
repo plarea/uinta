@@ -402,7 +402,9 @@ async function redeemMagicLink(db, request, registry, env) {
   const nowIso = new Date().toISOString();
   // Flow correlation (#178): from here the flow id is known (it rides
   // in the link's `next`), so every exit — success or refusal — gets
-  // its line. A refusal with no line would read as abandonment.
+  // its line. A refusal with no line would read as abandonment. The
+  // one gap is a throw past this point, which still surfaces as a
+  // platform-level exception under the same request trace.
   const flowId = flowIdFromNext(row.next);
 
   // Single use: claim the link atomically; if someone else claimed it
@@ -481,6 +483,9 @@ async function redeemMagicLink(db, request, registry, env) {
     const { token: apiToken, expiresAt } = await mintDisplayedToken(db, user.id);
     const res = jsonResponse(200, { ok: true, email: row.email, token: apiToken, expires_at: expiresAt });
     res.headers.set("set-cookie", cookie);
+    // Flow correlation (#178): the JSON exit is a completed sign-in
+    // too — without its line the trace reads as an abandoned flow.
+    if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "signed_in_json" });
     return res;
   }
   // Continuation: if this link was requested with a `next`, send the
@@ -499,6 +504,9 @@ async function redeemMagicLink(db, request, registry, env) {
     });
   }
   const { token: apiToken, expiresAt } = await mintDisplayedToken(db, user.id);
+  // Flow correlation (#178): the plain sign-in page is the last exit;
+  // it gets its line like the redirect and JSON exits above.
+  if (flowId) logAuthFlowStep("magic_link_verified", { flow_id: flowId, outcome: "signed_in" });
   const page = htmlResponse(200, pageShell({
     title: "Toolbox sign-in",
     content: `
