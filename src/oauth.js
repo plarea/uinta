@@ -52,7 +52,7 @@ import { DATA_SCOPE, RESOURCE, SCOPES_SUPPORTED, resourceFromEnv, scopeList } fr
 import { first } from "./core/db.js";
 import { ensureUserUid, sha256Hex, userForGrantProps, userRowForGrantProps } from "./core/auth.js";
 import { escapeHtml } from "./core/magic-links.js";
-import { flowIdForParams, logAuthFlowStep, redirectHostOf, validFlowId } from "./core/auth-flow-log.js";
+import { flowIdForParams, flowIdFromParams, logAuthFlowStep, redirectHostOf, validFlowId } from "./core/auth-flow-log.js";
 import { resolveSession } from "./core/sessions.js";
 import { pageShell } from "./core/page-style.js";
 import { parseConfig } from "./core/config.js";
@@ -219,12 +219,25 @@ async function handleAuthorize(request, env) {
 }
 
 async function handleAuthorizeShow(request, env, helpers) {
-  const authRequest = await helpers.parseAuthRequest(request);
-  // Flow correlation (#178): mint a flow id at the first authorize hit
-  // and stamp it onto the authorize URL, so it survives the sign-in
-  // round trip inside `next` and ties the whole connect attempt
-  // together in Workers Logs (core/auth-flow-log.js).
   const url = new URL(request.url);
+  // Flow correlation (#178): the flow id rides on the authorize URL
+  // itself, so it can be read before the request is parsed — a parse
+  // failure (unknown client, unfetchable CIMD metadata) on a hit that
+  // carries an id still gets its line, instead of the trace ending at
+  // the previous step. No id is minted for a failed parse: there is no
+  // flow yet to correlate.
+  const carriedFlowId = flowIdFromParams(url.searchParams);
+  let authRequest;
+  try {
+    authRequest = await helpers.parseAuthRequest(request);
+  } catch (err) {
+    if (carriedFlowId) logAuthFlowStep("authorize_show", { flow_id: carriedFlowId, outcome: "invalid_request" });
+    throw err;
+  }
+  // Mint a flow id at the first authorize hit and stamp it onto the
+  // authorize URL, so it survives the sign-in round trip inside `next`
+  // and ties the whole connect attempt together in Workers Logs
+  // (core/auth-flow-log.js).
   const flowId = flowIdForParams(url.searchParams);
   url.searchParams.set("flow", flowId);
   const resolved = await resolveSession(env.DB, request);

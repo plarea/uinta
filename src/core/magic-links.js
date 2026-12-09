@@ -382,8 +382,23 @@ export async function handleMagicLinkVerify(db, request, registry, env = {}) {
 
 async function redeemMagicLink(db, request, registry, env) {
   const wantsJson = wantsJsonResponse(request);
-  const row = await pendingLinkForToken(db, await tokenFromBody(request));
-  if (!row) return verifyErrorPage(wantsJson);
+  const token = await tokenFromBody(request);
+  const row = await pendingLinkForToken(db, token);
+  if (!row) {
+    // pendingLinkForToken filters out expired and already-used links,
+    // which are the two most common verify failures. Recover the dead
+    // row by hash so the attempt still closes the flow's trace (#178);
+    // without a line it reads as an abandoned flow. The response is
+    // the same generic error either way.
+    if (token) {
+      const dead = await first(db, "SELECT used_at, next FROM core_magic_links WHERE token_hash = ?", await sha256Hex(token));
+      const deadFlowId = flowIdFromNext(dead?.next);
+      if (deadFlowId) {
+        logAuthFlowStep("magic_link_verified", { flow_id: deadFlowId, outcome: dead.used_at ? "already_used" : "expired" });
+      }
+    }
+    return verifyErrorPage(wantsJson);
+  }
   const nowIso = new Date().toISOString();
   // Flow correlation (#178): from here the flow id is known (it rides
   // in the link's `next`), so every exit — success or refusal — gets

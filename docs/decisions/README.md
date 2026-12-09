@@ -34,4 +34,4 @@ whose reasons they never saw.
 
 | ADR | Title | Status |
 | --- | ----- | ------ |
-| [0001](0001-cloudflare-native-observability.md) | Use Cloudflare-native tracing and logs as the operational telemetry layer | accepted |
+| [0001](0001-cloudflare-native-observability.md) | Use Cloudflare-native tracing and logs as the operational telemetry layer | proposed |

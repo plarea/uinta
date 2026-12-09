@@ -26,6 +26,7 @@ import { createLocalDb, applyMigrations } from "../src/local/d1-adapter.js";
 import { createUser, issueToken } from "../src/core/auth.js";
 import { createSession } from "../src/core/sessions.js";
 import { setSetting } from "../src/core/observability.js";
+import { run } from "../src/core/db.js";
 import { createMemoryKv } from "../src/local/kv-stub.js";
 import { registry } from "../src/index.js";
 
@@ -726,6 +727,92 @@ test("auth flow logging: a denied consent is the last step of its flow (#178)", 
     "consent_shown:",
     "consent_decision:denied",
   ]);
+});
+
+test("auth flow logging: an authorize hit that fails to parse still logs when it carries a flow id (#178)", async () => {
+  const h = await harness();
+  const flowId = crypto.randomUUID();
+  const cap = captureAuthFlow();
+  let res, resNoFlow;
+  try {
+    res = await h.call(new Request(
+      `${BASE}/oauth/authorize?response_type=code&client_id=no-such-client&redirect_uri=${encodeURIComponent("https://example.com/callback")}&flow=${flowId}`,
+    ));
+    resNoFlow = await h.call(new Request(
+      `${BASE}/oauth/authorize?response_type=code&client_id=no-such-client&redirect_uri=${encodeURIComponent("https://example.com/callback")}`,
+    ));
+  } finally {
+    cap.restore();
+  }
+  assert.equal(res.status, 400, "unknown client is an error page");
+  assert.equal(resNoFlow.status, 400);
+  // Only the hit that carried an id logs; a failed parse mints nothing.
+  assert.deepEqual(cap.lines.map((l) => `${l.step}:${l.outcome ?? ""}`), ["authorize_show:invalid_request"]);
+  assert.equal(cap.lines[0].flow_id, flowId, "the line carries the id the URL carried");
+});
+
+test("auth flow logging: reusing a redeemed link logs already_used (#178)", async () => {
+  const h = await harness();
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const cap = captureAuthFlow();
+  try {
+    const start = await h.call(new Request(authorizeUrl(client.client_id, challenge)));
+    const next = new URL(start.headers.get("location"), BASE).searchParams.get("next");
+    await h.call(new Request(`${BASE}/auth/magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "fresh@example.com", next }),
+    }));
+    const mail = h.sent[h.sent.length - 1];
+    const mlToken = /token=(ml_[0-9a-f]+)/.exec(mail.text ?? mail.html)[1];
+    const body = new URLSearchParams({ token: mlToken }).toString();
+    const first = await h.call(new Request(`${BASE}/auth/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body,
+    }));
+    assert.equal(first.status, 302, "first redeem signs in");
+    const second = await h.call(new Request(`${BASE}/auth/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body,
+    }));
+    assert.notEqual(second.status, 302, "second redeem is refused");
+  } finally {
+    cap.restore();
+  }
+  const verified = cap.lines.filter((l) => l.step === "magic_link_verified").map((l) => l.outcome);
+  assert.deepEqual(verified, ["redirected_to_next", "already_used"]);
+});
+
+test("auth flow logging: an expired link logs expired (#178)", async () => {
+  const h = await harness();
+  const client = await registerClient(h);
+  const { challenge } = pkce();
+  const cap = captureAuthFlow();
+  try {
+    const start = await h.call(new Request(authorizeUrl(client.client_id, challenge)));
+    const next = new URL(start.headers.get("location"), BASE).searchParams.get("next");
+    await h.call(new Request(`${BASE}/auth/magic-link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "fresh@example.com", next }),
+    }));
+    const mail = h.sent[h.sent.length - 1];
+    const mlToken = /token=(ml_[0-9a-f]+)/.exec(mail.text ?? mail.html)[1];
+    await run(h.db, "UPDATE core_magic_links SET expires_at = ? WHERE email = ?", "2000-01-01T00:00:00.000Z", "fresh@example.com");
+    const verify = await h.call(new Request(`${BASE}/auth/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: mlToken }).toString(),
+    }));
+    assert.notEqual(verify.status, 302, "expired link is refused");
+  } finally {
+    cap.restore();
+  }
+  const verified = cap.lines.filter((l) => l.step === "magic_link_verified").map((l) => l.outcome);
+  assert.deepEqual(verified, ["expired"]);
 });
 
 test("tb_ bearer regression through the provider: /mcp and REST", async () => {

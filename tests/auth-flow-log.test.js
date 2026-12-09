@@ -45,6 +45,11 @@ test("flowIdFromParams / flowIdForParams read or mint", () => {
 test("flowIdFromNext finds the id inside an authorize continuation only", () => {
   assert.equal(flowIdFromNext(`/oauth/authorize?client_id=a&flow=${UUID}`), UUID);
   assert.equal(flowIdFromNext("/connect"), null);
+  // A flow param on a non-authorize continuation is not an authorize
+  // flow and must not be read as one.
+  assert.equal(flowIdFromNext(`/tools?flow=${UUID}`), null);
+  assert.equal(flowIdFromNext(`/connect?flow=${UUID}`), null);
+  assert.equal(flowIdFromNext(`/account?flow=${UUID}`), null);
   assert.equal(flowIdFromNext("/oauth/authorize?client_id=a"), null);
   assert.equal(flowIdFromNext("/oauth/authorize?flow=nope"), null);
   assert.equal(flowIdFromNext(null), null);

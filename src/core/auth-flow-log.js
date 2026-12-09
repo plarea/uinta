@@ -46,7 +46,13 @@ export function flowIdForParams(searchParams) {
 export function flowIdFromNext(next) {
   if (typeof next !== "string" || next.length === 0) return null;
   try {
-    return flowIdFromParams(new URL(next, "https://toolbox.txe.app").searchParams);
+    const url = new URL(next, "https://toolbox.txe.app");
+    // Only an authorize continuation carries a flow id. validateNextPath
+    // also allows /tools, /connect and /account, and a `flow` param
+    // there was never an authorize flow — reading it would emit trace
+    // lines under an id nothing else uses.
+    if (url.pathname !== "/oauth/authorize") return null;
+    return flowIdFromParams(url.searchParams);
   } catch {
     return null;
   }

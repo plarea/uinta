@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: proposed
 date: 2026-12-09
 decision-makers: Tyler (owner)
 ---
@@ -91,6 +91,14 @@ Two complements ship with it (issue #178):
   be granted knowing it can read those live credentials.
 * Bad, because platform retention is short (7 days) versus the D1
   log's 90 days; operational debugging is a recent-past activity.
+* Bad, because the traces half of this decision is inert until the
+  deploy pipeline's wrangler is bumped from 3.114.17 to a 4.x that
+  understands `observability.traces` (issue #180): 3.114.17 warns
+  `Unexpected fields found in observability field: "traces"` and
+  deploys anyway. Workers Logs — including the flow-id lines that
+  close the Grok-shaped gap — work from this change alone; the
+  bundle check fails on any *other* unrecognized config field so a
+  silently-off setting cannot pass unnoticed again.
 * Bad, because tracing is in open beta; its shape and pricing can
   move. The OTel export path is the hedge.
 * Neutral, because the flow-id lines are still hand-rolled — a small,

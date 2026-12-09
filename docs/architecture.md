@@ -181,7 +181,12 @@ Telemetry is deliberately split in two (ADR 0001,
   requests of one connect attempt can be pulled as one story. Read in
   the Cloudflare dashboard (Workers Logs / Traces) or via Cloudflare's
   SQL API with a scoped read-only token. Retention is 7 days;
-  `head_sampling_rate` in the wrangler config is the cost dial.
+  `head_sampling_rate` in the wrangler config is the cost dial. One
+  sequencing caveat: the deploy pipeline's wrangler (3.114.17) does
+  not yet understand `observability.traces`, so the Logs half —
+  including the flow-id lines — is live from this change, while
+  tracing takes effect with the wrangler 4.x bump (issue #180); the
+  bundle check fails on any other unrecognized config field.
 - **Domain telemetry — the D1 request log.** `core_request_log`
   (metadata only) plus its daily rollups power the product-facing
   numbers: the admin overview and error views, per-user daily caps,
